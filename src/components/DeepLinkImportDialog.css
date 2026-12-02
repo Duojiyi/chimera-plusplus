@@ -761,15 +761,17 @@
 }
 .dl-server-rows {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-columns: minmax(72px, min(180px, 38%)) minmax(0, 1fr);
   gap: 4px 14px;
   margin: 0;
   padding: 8px 12px 10px;
 }
 .dl-server-rows dt {
+  min-width: 0;
   color: var(--text-3);
   font-size: var(--fs-xs);
   line-height: 18px;
+  overflow-wrap: anywhere;
 }
 .dl-server-rows dd {
   min-width: 0;
@@ -812,11 +814,13 @@
   .dl-track {
     display: none;
   }
-  .dl-facts {
+  .dl-facts,
+  .dl-server-rows {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }
-  .dl-facts dd {
+  .dl-facts dd,
+  .dl-server-rows dd {
     margin-bottom: 6px;
   }
 }

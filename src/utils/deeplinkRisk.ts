@@ -174,12 +174,14 @@ export function classifyEndpoint(rawUrl: unknown): RiskKind | null {
   // URL 会把 IPv6 主机保留在方括号里
   const bare =
     host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  // DNS FQDN 尾部点（如 localhost.、box.local.）指向同一主机，需先归一再判断
+  const normalized = bare.replace(/\.+$/, "");
 
   if (
-    bare === "localhost" ||
-    bare.endsWith(".localhost") ||
-    bare.endsWith(".local") ||
-    bare.endsWith(".internal") ||
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized.endsWith(".local") ||
+    normalized.endsWith(".internal") ||
     bare === "::1" ||
     bare === "::" ||
     bare === "0.0.0.0"

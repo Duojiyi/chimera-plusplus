@@ -262,6 +262,52 @@ describe("ClaudeAccountsCard · Claude Code", () => {
     expect((await screen.findAllByText(/需要重新登录/))[0]).toBeInTheDocument();
   });
 
+  it("clears stale needsRelogin badge and re-enables actions when fresh quota arrives", async () => {
+    const staleAccounts = structuredClone(accounts);
+    staleAccounts.accounts[1].needsRelogin = true;
+    const recoveredAccounts = structuredClone(accounts);
+    recoveredAccounts.accounts[1].needsRelogin = false;
+
+    api.listCode
+      .mockResolvedValueOnce(staleAccounts)
+      .mockResolvedValue(recoveredAccounts);
+    api.codeQuota
+      .mockResolvedValueOnce(quota)
+      .mockResolvedValueOnce({
+        status: "needs_relogin",
+        windows: [],
+        extraUsage: null,
+        fetchedAt: null,
+      })
+      .mockResolvedValueOnce(quota);
+
+    render(<ClaudeAccountsCard mode="code" />);
+
+    const switchBtn = await screen.findByRole("button", {
+      name: "切换到此账号 个人",
+    });
+    expect(switchBtn).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "并行打开 个人" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "刷新 个人 的额度" }));
+
+    await waitFor(() =>
+      expect(api.codeQuota).toHaveBeenCalledWith("me", true),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "切换到此账号 个人" }),
+      ).not.toBeDisabled(),
+    );
+    expect(
+      screen.getByRole("button", { name: "并行打开 个人" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument();
+    await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(2));
+  });
+
   it("asks before switching while Claude Code runs, then forces on confirm", async () => {
     api.switchCode
       .mockResolvedValueOnce({ status: "claude_running", autoSavedId: null })

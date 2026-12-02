@@ -1,12 +1,20 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
+import { useForm } from "react-hook-form";
 import { describe, expect, it, vi } from "vitest";
+import { Form } from "@/components/ui/form";
 import {
   ImeSafeInput,
   ImeSafeNativeInput,
   normalizeProviderKey,
 } from "@/components/providers/forms/ImeSafeInput";
 import { GenericToolProviderForm } from "@/components/providers/forms/GenericToolProviderForm";
+import {
+  BasicFormFields,
+  MoreInfoFields,
+} from "@/components/providers/forms/BasicFormFields";
+import EndpointSpeedTest from "@/components/providers/forms/EndpointSpeedTest";
+import type { ProviderFormData } from "@/lib/schemas/provider";
 
 describe.each([
   ["ImeSafeInput", ImeSafeInput],
@@ -160,5 +168,98 @@ describe("GenericToolProviderForm IME wiring (Kimi)", () => {
     expect(nameInput).toHaveValue("主线路");
     expect(onDirtyChange).toHaveBeenCalledTimes(1);
     expect(onNameChange).toHaveBeenLastCalledWith("主线路");
+  });
+});
+
+describe("BasicFormFields & MoreInfoFields IME safety (R1B-14)", () => {
+  it("buffers Chinese IME composition on 线路名称 and 备注 until compositionEnd", () => {
+    let latestValues: () => ProviderFormData = () =>
+      ({}) as ProviderFormData;
+
+    function BasicFormHarness() {
+      const form = useForm<ProviderFormData>({
+        defaultValues: {
+          name: "",
+          notes: "",
+          websiteUrl: "",
+          settingsConfig: "{}",
+        },
+      });
+      latestValues = () => form.getValues();
+      return (
+        <Form {...form}>
+          <form>
+            <BasicFormFields form={form} />
+            <MoreInfoFields form={form} />
+          </form>
+        </Form>
+      );
+    }
+
+    render(<BasicFormHarness />);
+
+    const nameInput = screen.getByLabelText("线路名称 *") as HTMLInputElement;
+    fireEvent.compositionStart(nameInput);
+    fireEvent.change(nameInput, { target: { value: "ceshi" } });
+    expect(nameInput).toHaveValue("ceshi");
+    expect(latestValues().name).toBe("");
+
+    fireEvent.compositionEnd(nameInput, { target: { value: "测试线路" } });
+    expect(nameInput).toHaveValue("测试线路");
+    expect(latestValues().name).toBe("测试线路");
+
+    const notesInput = screen.getByLabelText("备注") as HTMLInputElement;
+    fireEvent.compositionStart(notesInput);
+    fireEvent.change(notesInput, { target: { value: "beizhu" } });
+    expect(notesInput).toHaveValue("beizhu");
+    expect(latestValues().notes).toBe("");
+
+    fireEvent.compositionEnd(notesInput, { target: { value: "公司专用" } });
+    expect(notesInput).toHaveValue("公司专用");
+    expect(latestValues().notes).toBe("公司专用");
+  });
+});
+
+describe("EndpointSpeedTest Enter IME composition guard (R1B-14)", () => {
+  it("ignores Enter while IME is composing and submits on normal Enter", () => {
+    const onCustomEndpointsChange = vi.fn();
+
+    render(
+      <EndpointSpeedTest
+        appId="claude"
+        value="https://api.example.com"
+        onChange={vi.fn()}
+        initialEndpoints={[{ url: "https://api.example.com", isCustom: false }]}
+        visible={true}
+        onClose={vi.fn()}
+        autoSelect={false}
+        onAutoSelectChange={vi.fn()}
+        onCustomEndpointsChange={onCustomEndpointsChange}
+      />,
+    );
+
+    const input = screen.getByPlaceholderText(
+      "endpointTest.addEndpointPlaceholder",
+    ) as HTMLInputElement;
+
+    fireEvent.change(input, { target: { value: "https://ime.example.com" } });
+
+    // Composing Enter via isComposing=true must NOT submit
+    const composingEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+    });
+    input.dispatchEvent(composingEvent);
+    expect(screen.queryByText("https://ime.example.com")).not.toBeInTheDocument();
+
+    // Composing Enter via keyCode=229 must NOT submit
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(screen.queryByText("https://ime.example.com")).not.toBeInTheDocument();
+
+    // Regular Enter submits the endpoint
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("https://ime.example.com")).toBeInTheDocument();
   });
 });

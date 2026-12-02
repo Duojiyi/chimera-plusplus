@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { ChevronLeft, Trash2 } from "lucide-react";
 import { FullScreenPanel } from "@/components/common/FullScreenPanel";
+import "@/components/ProviderEditorPage.css";
 import { DisabledReason } from "@/components/ui/help-tip";
 import {
   EditorInUseNotice,

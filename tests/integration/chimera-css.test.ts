@@ -79,3 +79,28 @@ describe("chimera.css — Bug 2 update banner styles", () => {
     expect(block).not.toContain("var(--accent");
   });
 });
+
+describe("DeepLinkImportDialog.css — MCP server rows column cap and mobile collapse (R1B-15)", () => {
+  const dlCss = fs.readFileSync(
+    path.resolve(__dirname, "../../src/components/DeepLinkImportDialog.css"),
+    "utf8",
+  );
+
+  it("caps column 1 width and wraps long MCP field keys without crushing values", () => {
+    const rowsBlock = extractBlock(".dl-server-rows", dlCss);
+    expect(rowsBlock).toContain(
+      "grid-template-columns: minmax(72px, min(180px, 38%)) minmax(0, 1fr)",
+    );
+    const dtBlock = extractBlock(".dl-server-rows dt", dlCss);
+    expect(dtBlock).toContain("min-width: 0");
+    expect(dtBlock).toContain("overflow-wrap: anywhere");
+  });
+
+  it("collapses .dl-server-rows to a single column inside @media (max-width: 640px)", () => {
+    const mediaStart = dlCss.indexOf("@media (max-width: 640px)");
+    expect(mediaStart).toBeGreaterThan(-1);
+    const mediaSlice = dlCss.slice(mediaStart);
+    expect(mediaSlice).toContain(".dl-server-rows");
+    expect(mediaSlice).toContain("grid-template-columns: minmax(0, 1fr)");
+  });
+});

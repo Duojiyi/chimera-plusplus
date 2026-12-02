@@ -451,6 +451,11 @@ function ProviderFormFull({
   });
   const { isSubmitting } = form.formState;
 
+  // Lightweight revision counter bumped when the raw JSON editor writes valid JSON
+  // so Base URL / API Key / Model fields & "获取模型" immediately reflect direct JSON edits
+  // without re-rendering on malformed intermediate keystrokes.
+  const [, setSettingsConfigRev] = useState(0);
+
   // Adapted from farion1231/cc-switch 3817c2b2 (MIT)
   const handleSettingsConfigChange = useCallback(
     (config: string) => {
@@ -460,6 +465,23 @@ function ProviderFormFull({
       form.setValue("settingsConfig", config);
     },
     [form],
+  );
+
+  const handleJsonEditorConfigChange = useCallback(
+    (config: string) => {
+      const changed = form.getValues("settingsConfig") !== config;
+      handleSettingsConfigChange(config);
+      if (!changed) {
+        return;
+      }
+      try {
+        JSON.parse(config);
+      } catch {
+        return;
+      }
+      setSettingsConfigRev((rev) => rev + 1);
+    },
+    [form, handleSettingsConfigChange],
   );
 
   // Event handlers must read the current settingsConfig instead of rebuilding
@@ -2258,6 +2280,7 @@ function ProviderFormFull({
                 showValidation={false}
                 language="json"
                 darkMode={isDarkMode}
+                readOnly={true}
               />
             </div>
           ) : appId === "opencode" &&
@@ -2270,7 +2293,7 @@ function ProviderFormFull({
                 </Label>
                 <JsonEditor
                   value={form.getValues("settingsConfig")}
-                  onChange={handleSettingsConfigChange}
+                  onChange={handleJsonEditorConfigChange}
                   placeholder={`{
   "npm": "@ai-sdk/openai-compatible",
   "options": {
@@ -2291,7 +2314,7 @@ function ProviderFormFull({
             <>
               <CommonConfigEditor
                 value={form.getValues("settingsConfig")}
-                onChange={handleSettingsConfigChange}
+                onChange={handleJsonEditorConfigChange}
                 useCommonConfig={useCommonConfig}
                 onCommonConfigToggle={handleCommonConfigToggle}
                 commonConfigSnippet={commonConfigSnippet}

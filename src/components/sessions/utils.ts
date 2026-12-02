@@ -386,6 +386,9 @@ export const groupSessionsByProviderAndDirectory = (
     providerGroup.sessions.push(session);
 
     const trimmedProjectDir = session.projectDir?.trim() || null;
+    const displayProjectDir = trimmedProjectDir
+      ? stripWindowsPathPrefix(trimmedProjectDir)
+      : null;
     const directoryKey = getSessionDirectoryGroupKey(
       session.providerId,
       trimmedProjectDir,
@@ -396,9 +399,9 @@ export const groupSessionsByProviderAndDirectory = (
     if (!directoryGroup) {
       directoryGroup = {
         key: directoryKey,
-        projectDir: trimmedProjectDir,
-        label: trimmedProjectDir
-          ? getBaseName(trimmedProjectDir) || trimmedProjectDir
+        projectDir: displayProjectDir,
+        label: displayProjectDir
+          ? getBaseName(displayProjectDir) || displayProjectDir
           : unknownDirectoryLabel,
         sessions: [],
       };

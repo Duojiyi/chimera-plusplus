@@ -988,7 +988,7 @@ describe("command palette", () => {
     ]);
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    fireEvent.click(screen.getByText("测速全部线路"));
+    fireEvent.click(await screen.findByText("测速全部线路"));
 
     await waitFor(() => expect(mocks.testEndpoints).toHaveBeenCalledTimes(1));
     expect(mocks.testEndpoints.mock.calls).toEqual([

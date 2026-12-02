@@ -172,6 +172,8 @@ export function ClaudeAccountsCard({
   const quotaSeq = useRef<Map<string, number>>(new Map());
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const codeRef = useRef(code);
+  codeRef.current = code;
   const orderQueue = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
@@ -213,7 +215,47 @@ export function ClaudeAccountsCard({
                   loading: false,
                 }),
               );
-        if (isCurrent()) setQuota((all) => ({ ...all, [key]: next }));
+        if (isCurrent()) {
+          setQuota((all) => ({ ...all, [key]: next }));
+          if (
+            (requestMode === "code" || vault) &&
+            next.view?.status === "fresh" &&
+            codeRef.current?.accounts.some(
+              (account) => account.id === id && account.needsRelogin,
+            )
+          ) {
+            setCode((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    accounts: prev.accounts.map((account) =>
+                      account.id === id
+                        ? { ...account, needsRelogin: false }
+                        : account,
+                    ),
+                  }
+                : prev,
+            );
+            const generation = loadGeneration.current;
+            void claudeAccountsApi
+              .listCode()
+              .then((refreshed) => {
+                if (
+                  !mounted.current ||
+                  modeRef.current !== requestMode ||
+                  generation !== loadGeneration.current ||
+                  pending.current
+                ) {
+                  return;
+                }
+                codeRef.current = refreshed;
+                setCode(refreshed);
+              })
+              .catch(() => {
+                // Keep optimistic needsRelogin=false update on transient list failure.
+              });
+          }
+        }
       } catch {
         if (isCurrent())
           setQuota((all) => ({
@@ -276,6 +318,7 @@ export function ClaudeAccountsCard({
       if (mode === "code") {
         const result = await claudeAccountsApi.listCode();
         if (stale()) return;
+        codeRef.current = result;
         setCode(result);
         if (result.supported) readQuotas(result.accounts, false);
       } else {
@@ -288,6 +331,7 @@ export function ClaudeAccountsCard({
         // Saved subscription identities are shared with Claude Code.
         const vault = await claudeAccountsApi.listCode();
         if (stale()) return;
+        codeRef.current = vault;
         setCode(vault);
         if (vault?.supported) readQuotas(vault.accounts, true);
         const status = await claudeAccountsApi

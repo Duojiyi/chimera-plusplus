@@ -115,4 +115,38 @@ describe("JsonEditor external sync does not echo back into onChange", () => {
     await waitFor(() => expect(second).toHaveBeenCalled());
     expect(first).not.toHaveBeenCalled();
   });
+
+  it("formats the CodeMirror document directly even when the parent does not re-render value (R1B-13)", async () => {
+    const onChange = vi.fn();
+    const unformatted = '{"a":1,"b":{"c":2}}';
+
+    // Mirrors OpenCode in ProviderForm where onChange writes to RHF without re-rendering value.
+    render(<JsonEditor value={unformatted} onChange={onChange} />);
+
+    await waitFor(() =>
+      expect(document.querySelector(".cm-editor")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "格式化" }));
+
+    const expected = JSON.stringify({ a: 1, b: { c: 2 } }, null, 2);
+    const editorEl = document.querySelector(".cm-editor") as HTMLElement;
+    const view = EditorView.findFromDOM(editorEl);
+    expect(view?.state.doc.toString()).toBe(expected);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(expected);
+  });
+
+  it("hides the Format button when readOnly is true (R1B-13)", async () => {
+    const onChange = vi.fn();
+    render(<JsonEditor value='{"a":1}' onChange={onChange} readOnly={true} />);
+
+    await waitFor(() =>
+      expect(document.querySelector(".cm-editor")).toBeTruthy(),
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "格式化" }),
+    ).not.toBeInTheDocument();
+  });
 });

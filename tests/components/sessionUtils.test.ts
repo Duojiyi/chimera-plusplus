@@ -201,6 +201,43 @@ describe("session utils", () => {
     expect(groups[1].directories[0].label).toBe("docs");
   });
 
+  it("strips Windows verbatim path prefixes from directoryGroup.projectDir and label", () => {
+    const sessions: SessionMeta[] = [
+      {
+        providerId: "codex",
+        sessionId: "verbatim-first",
+        projectDir: "\\\\?\\D:\\demo\\project",
+      },
+      {
+        providerId: "codex",
+        sessionId: "plain-second",
+        projectDir: "D:\\demo\\project",
+      },
+      {
+        providerId: "claude",
+        sessionId: "unc-verbatim",
+        projectDir: "\\\\?\\UNC\\fileserver\\team\\repo",
+      },
+    ];
+
+    const groups = groupSessionsByProviderAndDirectory(sessions, "未知目录");
+
+    expect(groups).toHaveLength(2);
+    expect(groups[0].directories).toHaveLength(1);
+    expect(groups[0].directories[0]).toMatchObject({
+      projectDir: "D:\\demo\\project",
+      label: "project",
+    });
+    expect(groups[0].directories[0].projectDir).not.toContain("\\\\?\\");
+    expect(
+      groups[0].directories[0].sessions.map((session) => session.sessionId),
+    ).toEqual(["verbatim-first", "plain-second"]);
+    expect(groups[1].directories[0]).toMatchObject({
+      projectDir: "//fileserver\\team\\repo",
+      label: "repo",
+    });
+  });
+
   it("uses an unknown directory group for sessions without project directories", () => {
     const sessions: SessionMeta[] = [
       {

@@ -98,12 +98,26 @@ wire_api = "responses"
   });
 
   it("does not rewrite reserved built-in providers", () => {
-    const input = `model_provider = "openai"
+    for (const reserved of [
+      "openai",
+      "amazon-bedrock",
+      "amazon-bedrock-runtime",
+      "gcp",
+      "ollama",
+      "lmstudio",
+    ]) {
+      const input = `model_provider = "${reserved}"
 model = "gpt-5"
+
+[model_providers.${reserved}]
+name = "${reserved}"
 `;
 
-    expect(setCodexRemoteCompaction(input, true, "OpenAI")).toBe(input);
-    expect(isCodexRemoteCompactionEnabled(input)).toBe(false);
+      expect(setCodexRemoteCompaction(input, true, "Custom"), reserved).toBe(
+        input,
+      );
+      expect(isCodexRemoteCompactionEnabled(input), reserved).toBe(false);
+    }
   });
 });
 

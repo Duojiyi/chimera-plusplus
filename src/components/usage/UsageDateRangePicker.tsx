@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   CalendarDays,
@@ -24,6 +24,7 @@ type DraftField = "start" | "end";
 // Adapted from farion1231/cc-switch 8b2f3432, 0ed12410, 69e4995d (MIT)
 const PRESETS: UsageRangePreset[] = ["today", "1d", "7d", "14d", "30d"];
 const DEFAULT_MIN_USAGE_DATE = "2020-01-01";
+const MAX_CUSTOM_RANGE_SECONDS = 30 * 86400;
 
 interface UsageDateRangePickerProps {
   selection: UsageRangeSelection;
@@ -176,6 +177,7 @@ export function UsageDateRangePicker({
     start: null,
     end: null,
   });
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const minTs =
     parseLocalDayStart(minDate) ?? parseLocalDayStart(DEFAULT_MIN_USAGE_DATE)!;
@@ -284,15 +286,40 @@ export function UsageDateRangePicker({
 
   const handleApply = () => {
     setError(null);
+
+    let resolvedStart = draftStart;
+    if (dateText.start !== null) {
+      const parsedStart = parseDateInput(dateText.start, "start");
+      if (parsedStart == null) {
+        setError(t("usage.invalidTimeRange", "请选择完整的开始/结束时间"));
+        return;
+      }
+      resolvedStart = parsedStart;
+    }
+
+    let resolvedEnd = draftEnd;
+    if (!draftLiveEnd && dateText.end !== null) {
+      const parsedEnd = parseDateInput(dateText.end, "end");
+      if (parsedEnd == null) {
+        setError(t("usage.invalidTimeRange", "请选择完整的开始/结束时间"));
+        return;
+      }
+      resolvedEnd = parsedEnd;
+    }
+
     // Clamp typed dates on confirm so digit-by-digit year input is never interrupted mid-edit.
-    const start = clampTs(draftStart);
+    const start = clampTs(resolvedStart);
     const end = draftLiveEnd
-      ? draftEnd
-      : draftEnd < minTs
+      ? resolvedEnd
+      : resolvedEnd < minTs
         ? clampTs(getDayBoundaryTs(fromTs(minTs), "end"))
-        : clampTs(draftEnd);
+        : clampTs(resolvedEnd);
     if (start > end) {
       setError(t("usage.invalidTimeRangeOrder", "开始时间不能晚于结束时间"));
+      return;
+    }
+    if (end - start > MAX_CUSTOM_RANGE_SECONDS) {
+      setError(t("usage.timeRangeTooLarge", "时间范围过大，请缩小范围"));
       return;
     }
     onApply({
@@ -379,7 +406,10 @@ export function UsageDateRangePicker({
             onFocus={() => {
               if (!isEndLive) setActiveField(field);
             }}
-            onBlur={() => setDateText((prev) => ({ ...prev, [field]: null }))}
+            onBlur={(e) => {
+              if (e.relatedTarget === confirmButtonRef.current) return;
+              setDateText((prev) => ({ ...prev, [field]: null }));
+            }}
             readOnly={isEndLive}
           />
           <Input
@@ -460,6 +490,7 @@ export function UsageDateRangePicker({
                   setDraftLiveEnd(live);
                   if (live) {
                     setDraftEnd(Math.floor(Date.now() / 1000));
+                    setDateText((prev) => ({ ...prev, end: null }));
                     setActiveField("start");
                   }
                 }}
@@ -482,6 +513,7 @@ export function UsageDateRangePicker({
                 {t("common.cancel")}
               </Button>
               <Button
+                ref={confirmButtonRef}
                 type="button"
                 size="sm"
                 className="flex-1"

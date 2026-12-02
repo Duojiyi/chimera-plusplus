@@ -116,7 +116,11 @@ import {
   type OperationRecord,
 } from "./chimeraUtils";
 import { DisabledReason, HelpTip } from "@/components/ui/help-tip";
-import { CodexModelPicker } from "@/components/providers/CodexModelPicker";
+const CodexModelPicker = lazy(() =>
+  import("@/components/providers/CodexModelPicker").then(
+    ({ CodexModelPicker }) => ({ default: CodexModelPicker }),
+  ),
+);
 import {
   ANTHROPIC_AUTH_HELP,
   ANTHROPIC_AUTH_OPTIONS,
@@ -179,7 +183,6 @@ import { useSettingsQuery } from "@/lib/query/queries";
 import appIcon from "@/assets/icons/app-icon.png";
 import "./chimera.css";
 import "./theme/v3/recovery.css";
-import "./components/ProviderEditorPage.css";
 import "@/theme/v3/shell.css";
 import { TOOL_SECTIONS, TOOLS_WITH_ACCOUNTS } from "./views/ToolSectionNav";
 import { version as APP_VERSION } from "../package.json";
@@ -249,7 +252,11 @@ import {
   ProviderLineTable,
 } from "@/components/ProviderLineTable";
 import { StationSignboard } from "@/components/StationSignboard";
-import { CommandPalette } from "@/components/CommandPalette";
+const CommandPalette = lazy(() =>
+  import("@/components/CommandPalette").then(({ CommandPalette }) => ({
+    default: CommandPalette,
+  })),
+);
 import { LineBadge } from "@/components/LineBadge";
 import { AppGlyph } from "@/components/AppGlyph";
 const OfficialAccountsView = lazy(() =>
@@ -1242,6 +1249,7 @@ export default function ChimeraApp({
       Boolean(draft.original) &&
       draft.original?.id === activeProvider?.id,
   ) => {
+    void import("./components/ProviderEditorPage.css");
     editorOpenSeqRef.current += 1;
     editorRef.current = draft;
     editorReturnFocusRef.current = document.activeElement as HTMLElement | null;
@@ -3683,86 +3691,97 @@ export default function ChimeraApp({
           </div>
         )}
       </main>
-      <CommandPalette
-        isOpen={cmdPaletteOpen}
-        onClose={() => setCmdPaletteOpen(false)}
-        providers={providers}
-        currentProviderId={currentId}
-        lineName={lineName}
-        pages={nav
-          .filter(([id]) => canNavigate(id))
-          .map(([id, label, icon]) => ({ id, label, icon }))}
-        onSwitchProvider={(id) => {
-          const target = providers.find((item) => item.id === id);
-          if (target) void activateCodexLine(target);
-          else void switchProvider(id);
-        }}
-        onNavigate={(targetView) => setView(targetView as View)}
-        onAddProvider={() => {
-          if (editor) {
-            toast.info("请先保存或关闭当前正在编辑的线路");
-            return;
-          }
-          openEditor(
-            providerDraft(null, providers.length ? NEW_LINE_NAME : "默认线路"),
-          );
-        }}
-        onSpeedTestAll={() => {
-          if (editor) {
-            toast.info("请先保存或关闭当前正在编辑的线路");
-            return;
-          }
-          setView("providers");
-          setSpeedTestRequested(true);
-        }}
-        onRefresh={loadProviders}
-        onEditProvider={(id) => {
-          if (editor) {
-            toast.info("请先保存或关闭当前正在编辑的线路");
-            return;
-          }
-          const provider = providers.find((item) => item.id === id);
-          if (provider) openEditor(providerDraft(provider));
-        }}
-      />
+      {cmdPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            isOpen={cmdPaletteOpen}
+            onClose={() => setCmdPaletteOpen(false)}
+            providers={providers}
+            currentProviderId={currentId}
+            lineName={lineName}
+            pages={nav
+              .filter(([id]) => canNavigate(id))
+              .map(([id, label, icon]) => ({ id, label, icon }))}
+            onSwitchProvider={(id) => {
+              const target = providers.find((item) => item.id === id);
+              if (target) void activateCodexLine(target);
+              else void switchProvider(id);
+            }}
+            onNavigate={(targetView) => setView(targetView as View)}
+            onAddProvider={() => {
+              if (editor) {
+                toast.info("请先保存或关闭当前正在编辑的线路");
+                return;
+              }
+              openEditor(
+                providerDraft(
+                  null,
+                  providers.length ? NEW_LINE_NAME : "默认线路",
+                ),
+              );
+            }}
+            onSpeedTestAll={() => {
+              if (editor) {
+                toast.info("请先保存或关闭当前正在编辑的线路");
+                return;
+              }
+              setView("providers");
+              setSpeedTestRequested(true);
+            }}
+            onRefresh={loadProviders}
+            onEditProvider={(id) => {
+              if (editor) {
+                toast.info("请先保存或关闭当前正在编辑的线路");
+                return;
+              }
+              const provider = providers.find((item) => item.id === id);
+              if (provider) openEditor(providerDraft(provider));
+            }}
+          />
+        </Suspense>
+      )}
       {/* The other tools fill one field from the list; Codex also edits its
           mapping rows there. The 当前 tag compares IDs without a 1M marker. */}
       {editor && models && modelPickerOpen && editorAppId !== "codex" && (
-        <CodexModelPicker
-          models={models}
-          defaultModel={claudeModelValue(editor, modelPickTarget)}
-          target={claudeModelFieldLabel(modelPickTarget)}
-          refetching={fetchingModels}
-          onPick={(model) => {
-            setEditor(
-              editorAppId === "claude"
-                ? withClaudeModel(editor, modelPickTarget, model)
-                : { ...editor, model },
-            );
-            setModelPickerOpen(false);
-          }}
-          onRefetch={() => void fetchModels({ refetch: true })}
-          onClose={() => setModelPickerOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <CodexModelPicker
+            models={models}
+            defaultModel={claudeModelValue(editor, modelPickTarget)}
+            target={claudeModelFieldLabel(modelPickTarget)}
+            refetching={fetchingModels}
+            onPick={(model) => {
+              setEditor(
+                editorAppId === "claude"
+                  ? withClaudeModel(editor, modelPickTarget, model)
+                  : { ...editor, model },
+              );
+              setModelPickerOpen(false);
+            }}
+            onRefetch={() => void fetchModels({ refetch: true })}
+            onClose={() => setModelPickerOpen(false)}
+          />
+        </Suspense>
       )}
       {editor && models && modelPickerOpen && editorAppId === "codex" && (
-        <CodexModelPicker
-          models={models}
-          defaultModel={editor.model}
-          rows={editor.catalogModels}
-          suggestedModel={suggestedModel}
-          refetching={fetchingModels}
-          onPick={(model, rows) => {
-            setEditor({ ...editor, model, catalogModels: rows });
-            setModelPickerOpen(false);
-          }}
-          onApply={(rows) => {
-            setEditor({ ...editor, catalogModels: rows });
-            setModelPickerOpen(false);
-          }}
-          onRefetch={() => void fetchModels({ refetch: true })}
-          onClose={() => setModelPickerOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <CodexModelPicker
+            models={models}
+            defaultModel={editor.model}
+            rows={editor.catalogModels}
+            suggestedModel={suggestedModel}
+            refetching={fetchingModels}
+            onPick={(model, rows) => {
+              setEditor({ ...editor, model, catalogModels: rows });
+              setModelPickerOpen(false);
+            }}
+            onApply={(rows) => {
+              setEditor({ ...editor, catalogModels: rows });
+              setModelPickerOpen(false);
+            }}
+            onRefetch={() => void fetchModels({ refetch: true })}
+            onClose={() => setModelPickerOpen(false)}
+          />
+        </Suspense>
       )}
       {pendingEditorDiscard && (
         <ConfirmDiscardEditor

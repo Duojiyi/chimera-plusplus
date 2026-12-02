@@ -19,6 +19,7 @@ import {
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { IconPicker } from "@/components/IconPicker";
 import { getIconMetadata } from "@/icons/extracted/metadata";
+import { ImeSafeNativeInput } from "./ImeSafeInput";
 import type { UseFormReturn } from "react-hook-form";
 import type { ProviderFormData } from "@/lib/schemas/provider";
 
@@ -64,8 +65,13 @@ export function BasicFormFields({
             <FormItem className="editor-field space-y-0">
               <FormLabel className="editor-field-label">线路名称 *</FormLabel>
               <FormControl>
-                <input
-                  {...field}
+                <ImeSafeNativeInput
+                  name={field.name}
+                  value={field.value ?? ""}
+                  onValueChange={field.onChange}
+                  onBlur={field.onBlur}
+                  ref={field.ref}
+                  disabled={field.disabled}
                   autoComplete="off"
                   spellCheck={false}
                   placeholder="例如 默认线路或备用线路"
@@ -173,8 +179,13 @@ export function MoreInfoFields({
                 {t("provider.notes", { defaultValue: "备注" })}
               </FormLabel>
               <FormControl>
-                <input
-                  {...field}
+                <ImeSafeNativeInput
+                  name={field.name}
+                  value={field.value ?? ""}
+                  onValueChange={field.onChange}
+                  onBlur={field.onBlur}
+                  ref={field.ref}
+                  disabled={field.disabled}
                   autoComplete="off"
                   placeholder={t("provider.notesPlaceholder", {
                     defaultValue: "例如：公司专用账号",

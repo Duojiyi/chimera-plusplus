@@ -248,14 +248,25 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
 
   // 格式化处理函数
   const handleFormat = () => {
-    if (!viewRef.current) return;
+    if (readOnly || !viewRef.current) return;
 
     const currentValue = viewRef.current.state.doc.toString();
     if (!currentValue.trim()) return;
 
     try {
       const formatted = formatJSON(currentValue);
-      onChange(formatted);
+      if (formatted !== currentValue) {
+        const transaction = viewRef.current.state.update({
+          changes: {
+            from: 0,
+            to: viewRef.current.state.doc.length,
+            insert: formatted,
+          },
+          annotations: ExternalSync.of(true),
+        });
+        viewRef.current.dispatch(transaction);
+      }
+      onChangeRef.current(formatted);
       toast.success(t("common.formatSuccess", { defaultValue: "格式化成功" }), {
         closeButton: true,
       });
@@ -283,7 +294,7 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
         style={{ width: "100%", height: isFullHeight ? undefined : "auto" }}
         className={isFullHeight ? "flex-1 min-h-0" : ""}
       />
-      {language === "json" && (
+      {!readOnly && language === "json" && (
         <button
           type="button"
           onClick={handleFormat}

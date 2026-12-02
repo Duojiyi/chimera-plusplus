@@ -248,4 +248,57 @@ describe("UsageDateRangePicker full-day selection", () => {
       liveEndTime: false,
     });
   });
+
+  it("rejects empty or incomplete date text on confirm instead of applying stale draft dates", () => {
+    const onApply = renderOpen({
+      preset: "custom",
+      customStartDate: toTs(new Date(2026, 5, 10, 0, 0, 0)),
+      customEndDate: toTs(new Date(2026, 5, 12, 23, 59, 59)),
+    });
+    const [startInput, endInput] =
+      document.querySelectorAll<HTMLInputElement>('input[type="date"]');
+
+    fireEvent.change(startInput, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("请选择完整的开始/结束时间")).toBeInTheDocument();
+
+    fireEvent.change(startInput, { target: { value: "0002-11-18" } });
+    fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("请选择完整的开始/结束时间")).toBeInTheDocument();
+
+    fireEvent.change(startInput, { target: { value: "2026-06-10" } });
+    fireEvent.change(endInput, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("请选择完整的开始/结束时间")).toBeInTheDocument();
+  });
+
+  it("enforces the 30-day maximum custom range and allows inclusive 30-day spans", () => {
+    const onApply = renderOpen({
+      preset: "custom",
+      customStartDate: toTs(new Date(2026, 4, 1, 0, 0, 0)),
+      customEndDate: toTs(new Date(2026, 5, 15, 23, 59, 59)),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("时间范围过大，请缩小范围")).toBeInTheDocument();
+
+    // 2026-05-24 00:00:00 .. 2026-06-22 23:59:59 is exactly 30 inclusive days (29*86400 + 86399 <= 30*86400).
+    const [startInput, endInput] =
+      document.querySelectorAll<HTMLInputElement>('input[type="date"]');
+    fireEvent.change(startInput, { target: { value: "2026-05-24" } });
+    fireEvent.change(endInput, { target: { value: "2026-06-22" } });
+    fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith({
+      preset: "custom",
+      customStartDate: toTs(new Date(2026, 4, 24, 0, 0, 0)),
+      customEndDate: toTs(new Date(2026, 5, 22, 23, 59, 59)),
+      liveEndTime: false,
+    });
+  });
 });

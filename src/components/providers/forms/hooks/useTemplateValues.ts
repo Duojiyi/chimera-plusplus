@@ -1,5 +1,5 @@
 // Adapted from farion1231/cc-switch 3817c2b2 (MIT)
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type {
   ProviderPreset,
   TemplateValueConfig,
@@ -177,6 +177,8 @@ export function useTemplateValues({
   getSettingsConfig,
 }: UseTemplateValuesProps) {
   const [templateValues, setTemplateValues] = useState<TemplateValueMap>({});
+  const templateValuesRef = useRef<TemplateValueMap>({});
+  templateValuesRef.current = templateValues;
 
   // 获取当前选中的预设
   const selectedPreset = useMemo(() => {
@@ -213,8 +215,10 @@ export function useTemplateValues({
           },
         ]),
       );
+      templateValuesRef.current = initialValues;
       setTemplateValues(initialValues);
     } else {
+      templateValuesRef.current = {};
       setTemplateValues({});
     }
   }, [selectedPreset]);
@@ -231,32 +235,32 @@ export function useTemplateValues({
         return;
       }
 
-      setTemplateValues((prev) => {
-        const prevEntry = prev[key];
-        const nextEntry: TemplateValueConfig = {
-          ...config,
-          ...(prevEntry ?? {}),
-          editorValue: value,
-        };
-        const nextValues: TemplateValueMap = {
-          ...prev,
-          [key]: nextEntry,
-        };
+      const prev = templateValuesRef.current;
+      const prevEntry = prev[key];
+      const nextEntry: TemplateValueConfig = {
+        ...config,
+        ...(prevEntry ?? {}),
+        editorValue: value,
+      };
+      const nextValues: TemplateValueMap = {
+        ...prev,
+        [key]: nextEntry,
+      };
 
-        // 应用模板值到配置
-        try {
-          const configString = applyTemplateValuesToConfigString(
-            selectedPreset.settingsConfig,
-            getSettingsConfig?.() ?? settingsConfig,
-            nextValues,
-          );
-          onConfigChange(configString);
-        } catch (err) {
-          console.error("更新模板值失败:", err);
-        }
+      templateValuesRef.current = nextValues;
+      setTemplateValues(nextValues);
 
-        return nextValues;
-      });
+      // 应用模板值到配置（保持 React state updater 纯净，在事件处理体中通知外部）
+      try {
+        const configString = applyTemplateValuesToConfigString(
+          selectedPreset.settingsConfig,
+          getSettingsConfig?.() ?? settingsConfig,
+          nextValues,
+        );
+        onConfigChange(configString);
+      } catch (err) {
+        console.error("更新模板值失败:", err);
+      }
     },
     [selectedPreset, getSettingsConfig, settingsConfig, onConfigChange],
   );

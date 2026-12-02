@@ -33,8 +33,17 @@ export const TIER_I18N_KEYS: Record<string, string> = {
   gemini_pro: "subscription.geminiPro",
   gemini_flash: "subscription.geminiFlash",
   gemini_flash_lite: "subscription.geminiFlashLite",
+  // Antigravity (agy) 官方订阅分组
+  agy_gemini_five_hour: "subscription.agyGeminiFiveHour",
+  agy_gemini_weekly: "subscription.agyGeminiWeekly",
+  agy_gemini_argon_weekly: "subscription.agyGeminiArgonWeekly",
+  agy_third_party_five_hour: "subscription.agyThirdPartyFiveHour",
+  agy_third_party_weekly: "subscription.agyThirdPartyWeekly",
   // Token Plan（five_hour 已在上方官方映射中）
   weekly_limit: "subscription.sevenDay",
+  // Kimi 新套餐月总额度与月编程额度
+  kimi_monthly_total: "subscription.kimiMonthlyTotal",
+  kimi_monthly_code: "subscription.kimiMonthlyCode",
   // 火山方舟 Agent Plan / Coding Plan 的月窗口
   monthly: "subscription.monthly",
   // GitHub Copilot
@@ -209,10 +218,8 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     );
   }
 
-  // 成功获取数据
-  const tiers = (quota.tiers || []).filter(
-    (tier) => tier.name in TIER_I18N_KEYS,
-  );
+  // 成功获取数据（未知 tier 名称回退显示 tier.name，避免未来新档位渲染为空白）
+  const tiers = (quota.tiers || []).filter((tier) => Boolean(tier.name.trim()));
   if (tiers.length === 0) return null;
 
   // ── inline 模式：紧凑两行显示 ──

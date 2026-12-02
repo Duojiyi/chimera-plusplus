@@ -26,6 +26,10 @@ describe("classifyEndpoint", () => {
       "http://[::1]:8080/",
       "http://box.local/",
       "http://0.0.0.0/",
+      "http://localhost./v1",
+      "http://sub.localhost./",
+      "http://box.local./",
+      "http://metadata.google.internal./",
     ]) {
       expect(classifyEndpoint(url), url).toBe("privateEndpoint");
     }
@@ -34,6 +38,7 @@ describe("classifyEndpoint", () => {
   it("leaves public endpoints alone", () => {
     for (const url of [
       "https://api.anthropic.com/v1",
+      "https://api.anthropic.com./v1",
       "https://gateway.example.com/claude/v1",
       // 172.x 只有 16-31 属于私网，边界两侧都要判对
       "http://172.15.0.1/",
