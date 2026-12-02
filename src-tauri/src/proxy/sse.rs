@@ -10,6 +10,15 @@ pub(crate) fn limit_sse_frames<E: std::error::Error + Send + 'static>(
     limit_sse_frames_with_limit(stream, crate::security_limits::MAX_SSE_FRAME_BYTES)
 }
 
+#[inline]
+fn is_sse_block_boundary(tail: u32) -> bool {
+    tail & 0xffff == 0x0a0a
+        || tail & 0xffff == 0x0d0d
+        || tail & 0x00ff_ffff == 0x0a0d0a
+        || tail & 0x00ff_ffff == 0x0d0a0a
+        || tail == 0x0d0a0d0a
+}
+
 pub(crate) fn limit_sse_frames_with_limit<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     limit: usize,
@@ -37,7 +46,7 @@ pub(crate) fn limit_sse_frames_with_limit<E: std::error::Error + Send + 'static>
                 }
                 frame_bytes += 1;
                 tail = (tail << 8) | u32::from(*byte);
-                if tail & 0xffff == 0x0a0a || tail == 0x0d0a0d0a {
+                if is_sse_block_boundary(tail) {
                     yield Ok(bytes.slice(start..index + 1));
                     start = index + 1;
                     frame_bytes = 0;
@@ -151,12 +160,7 @@ impl SseBuffer {
             }
             self.frame_bytes += 1;
             self.tail = (self.tail << 8) | u32::from(*byte);
-            let is_boundary = self.tail & 0xffff == 0x0a0a
-                || self.tail & 0xffff == 0x0d0d
-                || self.tail & 0x00ff_ffff == 0x0a0d0a
-                || self.tail & 0x00ff_ffff == 0x0d0a0a
-                || self.tail == 0x0d0a0d0a;
-            if is_boundary {
+            if is_sse_block_boundary(self.tail) {
                 append_utf8_safe(
                     &mut self.buffer,
                     &mut self.utf8_remainder,
@@ -665,5 +669,39 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SSE frame exceeds"));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_resets_across_all_whatwg_blank_line_delimiters() {
+        use super::limit_sse_frames_with_limit;
+        use bytes::Bytes;
+        use futures::{stream, StreamExt};
+
+        // Five frames using every WHATWG blank-line delimiter (\r\r, \n\r\n, \r\n\n, \n\n, \r\n\r\n).
+        // Each individual frame is <= 10 bytes, while total stream is 44 bytes.
+        let input = "data:a\r\rdata:b\n\r\ndata:c\r\n\ndata:d\n\ndata:e\r\n\r\n";
+        for chunk_size in [1, 2, 3, input.len()] {
+            let chunks: Vec<_> = input
+                .as_bytes()
+                .chunks(chunk_size)
+                .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)))
+                .collect();
+            let output: Vec<_> = limit_sse_frames_with_limit(stream::iter(chunks), 10)
+                .collect()
+                .await;
+            let mut buffer = String::new();
+            let mut remainder = Vec::new();
+            let mut frames = Vec::new();
+            for chunk in output {
+                append_utf8_safe(&mut buffer, &mut remainder, &chunk.unwrap());
+                while let Some(frame) = take_sse_block(&mut buffer) {
+                    frames.push(frame);
+                }
+                assert!(buffer.len() <= 10);
+            }
+            assert_eq!(frames, ["data:a", "data:b", "data:c", "data:d", "data:e"]);
+            assert!(buffer.is_empty());
+            assert!(remainder.is_empty());
+        }
     }
 }

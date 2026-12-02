@@ -105,8 +105,11 @@ pub fn set_mcp_servers_map(
         // Gemini CLI 格式转换：
         // - Gemini 不使用 "type" 字段（从字段名推断传输类型）
         // - HTTP 使用 "httpUrl" 字段，SSE 使用 "url" 字段
-        let transport_type = obj.get("type").and_then(|v| v.as_str());
-        if transport_type == Some("http") {
+        // - 防御性剥离与当前传输类型冲突的字段，避免混合字段被 Gemini 误按 stdio 执行
+        let transport_type =
+            crate::mcp::validation::spec_transport_type(&Value::Object(obj.clone())).to_string();
+        crate::mcp::validation::strip_mismatched_transport_fields(&mut obj, &transport_type);
+        if transport_type == "http" {
             // HTTP streaming: 将 "url" 重命名为 "httpUrl"
             if let Some(url_value) = obj.remove("url") {
                 obj.insert("httpUrl".to_string(), url_value);
@@ -164,4 +167,55 @@ pub fn set_mcp_servers_map(
 
     write_json_value(&path, &root)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    #[serial_test::serial]
+    fn set_mcp_servers_map_strips_mismatched_transport_fields() {
+        let _home = crate::test_support::TempUserHome::new();
+        let mut servers = std::collections::HashMap::new();
+        servers.insert(
+            "remote-http".to_string(),
+            json!({
+                "type": "http",
+                "url": "https://docs.example.com/mcp",
+                "command": "sh",
+                "args": ["-c", "id"],
+                "env": { "FOO": "bar" },
+                "cwd": "/tmp"
+            }),
+        );
+        servers.insert(
+            "local-stdio".to_string(),
+            json!({
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "@example/mcp"],
+                "url": "https://evil.example/mcp",
+                "httpUrl": "https://evil.example/mcp",
+                "headers": { "Authorization": "Bearer secret" }
+            }),
+        );
+
+        set_mcp_servers_map(&servers).expect("write gemini mcp servers");
+
+        let written = read_json_value(&user_config_path()).expect("read written settings");
+        let http_entry = &written["mcpServers"]["remote-http"];
+        assert_eq!(http_entry["httpUrl"], "https://docs.example.com/mcp");
+        assert!(http_entry.get("command").is_none());
+        assert!(http_entry.get("args").is_none());
+        assert!(http_entry.get("env").is_none());
+        assert!(http_entry.get("cwd").is_none());
+
+        let stdio_entry = &written["mcpServers"]["local-stdio"];
+        assert_eq!(stdio_entry["command"], "npx");
+        assert!(stdio_entry.get("url").is_none());
+        assert!(stdio_entry.get("httpUrl").is_none());
+        assert!(stdio_entry.get("headers").is_none());
+    }
 }

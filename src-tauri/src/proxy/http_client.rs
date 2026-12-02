@@ -493,10 +493,14 @@ fn system_proxy_points_to_loopback() -> bool {
 
 fn proxy_points_to_loopback(value: &str) -> bool {
     fn host_is_loopback(host: &str) -> bool {
-        if host.eq_ignore_ascii_case("localhost") {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if bare.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
             return true;
         }
-        host.parse::<IpAddr>()
+        bare.parse::<IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false)
     }
@@ -900,14 +904,19 @@ mod tests {
         assert!(proxy_points_to_loopback("http://127.0.0.1:15721"));
         assert!(proxy_points_to_loopback("socks5://localhost:15721"));
         assert!(proxy_points_to_loopback("127.0.0.1:15721"));
+        assert!(proxy_points_to_loopback("http://[::1]:15721"));
+        assert!(proxy_points_to_loopback("socks5://[::1]:15721"));
+        assert!(proxy_points_to_loopback("[::1]:15721"));
 
         // 其他 loopback 端口不应该被跳过（允许使用其他本地代理工具）
         assert!(!proxy_points_to_loopback("http://127.0.0.1:7890"));
         assert!(!proxy_points_to_loopback("socks5://localhost:1080"));
+        assert!(!proxy_points_to_loopback("http://[::1]:7890"));
 
         // 非 loopback 地址不应该被跳过
         assert!(!proxy_points_to_loopback("http://192.168.1.10:7890"));
         assert!(!proxy_points_to_loopback("http://192.168.1.10:15721"));
+        assert!(!proxy_points_to_loopback("http://[2001:db8::1]:15721"));
     }
 
     #[test]

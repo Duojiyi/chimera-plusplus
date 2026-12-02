@@ -1310,6 +1310,7 @@ async fn handle_responses_for_app(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let is_compaction = super::providers::codex_compaction::is_compaction_request(&body);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
     // Captured before `body` is moved into the forwarder: the flat-name →
     // {namespace, name} map used to restore the native Responses upstream's
@@ -1425,6 +1426,7 @@ async fn handle_responses_for_app(
                                         connection_guard2,
                                         bridge2,
                                         result2.xai_native_responses,
+                                        is_compaction && !result2.codex_official_auth_passthrough,
                                         tool_ctx2,
                                         namespace_restore_map,
                                     )
@@ -1503,6 +1505,7 @@ async fn handle_responses_for_app(
         connection_guard,
         codex_bridge,
         result.xai_native_responses,
+        is_compaction && !result.codex_official_auth_passthrough,
         codex_tool_context,
         namespace_restore_map,
     )
@@ -1524,6 +1527,7 @@ async fn respond_on_codex_bridge(
     connection_guard: Option<ActiveConnectionGuard>,
     bridge: Option<CodexUpstreamProtocol>,
     xai_native_responses: bool,
+    synthesize_native_compaction: bool,
     tool_context: transform_codex_chat::CodexToolContext,
     namespace_restore_map: std::collections::HashMap<
         String,
@@ -1558,6 +1562,10 @@ async fn respond_on_codex_bridge(
         Some(CodexUpstreamProtocol::Native) | None => {}
     }
 
+    if synthesize_native_compaction {
+        return handle_codex_native_compaction(response, ctx, state, connection_guard).await;
+    }
+
     // Native Responses passthrough to a strict gateway (xAI): the request-side
     // flatten (in the forwarder) turned Codex `namespace` tools into flat
     // function tools, so the upstream returns flat function-call names. Restore
@@ -1581,6 +1589,146 @@ async fn respond_on_codex_bridge(
     process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard).await
 }
 
+/// 原生 Responses 第三方上游的 Codex V2 远程压缩响应合成：
+/// - 未压缩 SSE 流用 `create_native_compaction_sse_stream` 在 `response.completed` 前补发 compaction 条目；
+/// - 非流式 JSON 响应解析后追加 compaction 输出条目；
+/// - 错误响应和压缩过的 SSE 流退回通用透传，避免破坏错误体或压缩字节流。
+async fn handle_codex_native_compaction(
+    response: super::hyper_client::ProxyResponse,
+    ctx: &RequestContext,
+    state: &ProxyState,
+    connection_guard: Option<ActiveConnectionGuard>,
+) -> Result<axum::response::Response, ProxyError> {
+    let status = response.status();
+    if !status.is_success() {
+        return process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard)
+            .await;
+    }
+
+    if response.is_sse() {
+        if get_content_encoding(response.headers()).is_some() {
+            return process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard)
+                .await;
+        }
+
+        let mut response_headers = response.headers().clone();
+        strip_hop_by_hop_response_headers(&mut response_headers);
+        response_headers.remove(http::header::CONTENT_LENGTH);
+
+        let mut builder = axum::response::Response::builder().status(status);
+        for (key, value) in &response_headers {
+            builder = builder.header(key, value);
+        }
+
+        let compaction_stream =
+            super::providers::codex_compaction::create_native_compaction_sse_stream(
+                response.bytes_stream(),
+            );
+        let usage_collector =
+            create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+        let logged_stream = create_logged_passthrough_stream(
+            compaction_stream,
+            ctx.tag,
+            usage_collector,
+            ctx.streaming_timeout_config(),
+            connection_guard,
+        );
+
+        let body = axum::body::Body::from_stream(logged_stream);
+        return builder.body(body).map_err(|e| {
+            log::error!("[{}] 构建原生 Responses 压缩流式响应失败: {e}", ctx.tag);
+            ProxyError::Internal(format!("Failed to build streaming response: {e}"))
+        });
+    }
+
+    let _connection_guard = connection_guard;
+    let body_timeout =
+        if ctx.app_config.auto_failover_enabled && ctx.app_config.non_streaming_timeout > 0 {
+            std::time::Duration::from_secs(ctx.app_config.non_streaming_timeout as u64)
+        } else {
+            std::time::Duration::ZERO
+        };
+    let (mut response_headers, status, body_bytes) =
+        read_decoded_body(response, ctx.tag, body_timeout).await?;
+    strip_hop_by_hop_response_headers(&mut response_headers);
+
+    let (rewritten_bytes, is_json) = match serde_json::from_slice::<Value>(&body_bytes) {
+        Ok(mut value) => {
+            super::providers::codex_compaction::apply_native_compaction_to_response(&mut value);
+            if let Some(usage) =
+                TokenUsage::from_codex_response_auto(&value).filter(TokenUsage::has_billable_tokens)
+            {
+                let model = value
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| ctx.outbound_model.clone())
+                    .unwrap_or_else(|| ctx.request_model.clone());
+                let request_model = ctx.request_model.clone();
+                let outbound_model = ctx
+                    .outbound_model
+                    .clone()
+                    .unwrap_or_else(|| ctx.request_model.clone());
+                let app_type_str = ctx.app_type_str;
+                tokio::spawn({
+                    let state = state.clone();
+                    let provider_id = ctx.provider.id.clone();
+                    let session_id = ctx.usage_session_id();
+                    let latency_ms = ctx.latency_ms();
+                    async move {
+                        log_usage(
+                            &state,
+                            &provider_id,
+                            app_type_str,
+                            &model,
+                            &request_model,
+                            &outbound_model,
+                            usage,
+                            latency_ms,
+                            None,
+                            false,
+                            status.as_u16(),
+                            session_id,
+                        )
+                        .await;
+                    }
+                });
+            }
+            match serde_json::to_vec(&value) {
+                Ok(bytes) => (Bytes::from(bytes), true),
+                Err(e) => {
+                    log::error!("[{}] 序列化原生 Responses 压缩响应失败: {e}", ctx.tag);
+                    (body_bytes, false)
+                }
+            }
+        }
+        Err(_) => (body_bytes, false),
+    };
+
+    strip_entity_headers_for_rebuilt_body(&mut response_headers);
+    if is_json {
+        response_headers.remove(axum::http::header::CONTENT_TYPE);
+    }
+
+    let mut builder = axum::response::Response::builder().status(status);
+    for (key, value) in response_headers.iter() {
+        builder = builder.header(key, value);
+    }
+    if is_json {
+        builder = builder.header(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+    }
+    builder
+        .body(axum::body::Body::from(rewritten_bytes))
+        .map_err(|e| {
+            log::error!("[{}] 构建原生 Responses 压缩响应失败: {e}", ctx.tag);
+            ProxyError::Internal(format!("Failed to build response: {e}"))
+        })
+}
+
 /// 原生 Responses 透传到官方以外的上游：流式响应补齐函数调用的身份与迟到的
 /// 参数（`responses_late_arguments`）。错误体、非流式响应走通用透传，用量按同一套配置统计。
 // Adapted from farion1231/cc-switch 9c2a2b9d (MIT)
@@ -1591,7 +1739,10 @@ async fn handle_codex_late_arguments_repair(
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> Result<axum::response::Response, ProxyError> {
     let status = response.status();
-    if !status.is_success() || !response.is_sse() {
+    if !status.is_success()
+        || !response.is_sse()
+        || get_content_encoding(response.headers()).is_some()
+    {
         return process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard)
             .await;
     }
@@ -1682,6 +1833,7 @@ async fn handle_responses_compact_for_app(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let is_compaction = super::providers::codex_compaction::is_compaction_request(&body);
     let codex_tool_context = transform_codex_chat::build_codex_tool_context_from_request(&body);
     let namespace_restore_map = transform_codex_responses_namespace::namespace_restore_map(&body);
 
@@ -1784,6 +1936,7 @@ async fn handle_responses_compact_for_app(
                                         connection_guard2,
                                         bridge2,
                                         result2.xai_native_responses,
+                                        is_compaction && !result2.codex_official_auth_passthrough,
                                         tool_ctx2,
                                         namespace_restore_map,
                                     )
@@ -1857,6 +2010,7 @@ async fn handle_responses_compact_for_app(
         connection_guard,
         codex_bridge,
         result.xai_native_responses,
+        is_compaction && !result.codex_official_auth_passthrough,
         codex_tool_context,
         namespace_restore_map,
     )
@@ -4806,5 +4960,214 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         ] {
             assert!(!is_codex_responses_stream_endpoint(endpoint), "{endpoint}");
         }
+    }
+
+    #[tokio::test]
+    async fn respond_on_codex_bridge_synthesizes_native_compaction_for_sse_and_json() {
+        use crate::database::Database;
+        use crate::proxy::handler_context::tests::usage_context;
+        use crate::proxy::hyper_client::ProxyResponse;
+        use crate::proxy::providers::codex_compaction::decode_compaction_summary;
+        use crate::proxy::response_processor::tests::build_state;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use bytes::Bytes;
+        use serde_json::Value;
+        use std::sync::Arc;
+
+        let db = Arc::new(Database::memory().unwrap());
+        let state = build_state(db.clone());
+        let ctx = usage_context(&db, "codex", false).await;
+
+        // 1. Uncompressed SSE compaction response: strips Content-Length and injects compaction item.
+        let sse_body = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"checkpoint summary\"}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\"}]}}\n\n",
+        );
+        let mut sse_headers = HeaderMap::new();
+        sse_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        sse_headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&sse_body.len().to_string()).unwrap(),
+        );
+        let upstream_sse =
+            ProxyResponse::buffered(StatusCode::OK, sse_headers, Bytes::from(sse_body));
+
+        let resp_sse = super::respond_on_codex_bridge(
+            upstream_sse,
+            &ctx,
+            &state,
+            true,
+            true,
+            None,
+            Some(super::CodexUpstreamProtocol::Native),
+            false,
+            true,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .expect("compaction SSE response");
+        assert!(resp_sse
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .is_none());
+        let out_sse = axum::body::to_bytes(resp_sse.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let out_text = String::from_utf8(out_sse.to_vec()).unwrap();
+        assert!(
+            out_text.contains("\"type\":\"compaction\""),
+            "synthesized compaction item missing from SSE:\n{out_text}"
+        );
+        let compaction_event: Value = out_text
+            .split("\n\n")
+            .filter_map(|block| {
+                block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
+            })
+            .find(|ev| ev.pointer("/item/type").and_then(Value::as_str) == Some("compaction"))
+            .expect("compaction output_item.done event");
+        assert_eq!(
+            decode_compaction_summary(
+                compaction_event["item"]["encrypted_content"]
+                    .as_str()
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("checkpoint summary")
+        );
+
+        // 2. Non-streaming JSON compaction response: appends compaction output item.
+        let json_body = serde_json::to_vec(&json!({
+            "id": "resp_2",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "json checkpoint" }]
+            }]
+        }))
+        .unwrap();
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let upstream_json =
+            ProxyResponse::buffered(StatusCode::OK, json_headers, Bytes::from(json_body));
+        let resp_json = super::respond_on_codex_bridge(
+            upstream_json,
+            &ctx,
+            &state,
+            false,
+            false,
+            None,
+            Some(super::CodexUpstreamProtocol::Native),
+            false,
+            true,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .expect("compaction JSON response");
+        let out_json_bytes = axum::body::to_bytes(resp_json.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let out_json: Value = serde_json::from_slice(&out_json_bytes).unwrap();
+        let output = out_json["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[1]["type"], "compaction");
+        assert_eq!(
+            decode_compaction_summary(output[1]["encrypted_content"].as_str().unwrap()).as_deref(),
+            Some("json checkpoint")
+        );
+
+        // 3. Official passthrough (synthesize_native_compaction = false) leaves body untouched.
+        let raw_official = serde_json::to_vec(&json!({
+            "id": "resp_3",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "official" }]
+            }]
+        }))
+        .unwrap();
+        let mut official_headers = HeaderMap::new();
+        official_headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let resp_official = super::respond_on_codex_bridge(
+            ProxyResponse::buffered(StatusCode::OK, official_headers, Bytes::from(raw_official)),
+            &ctx,
+            &state,
+            false,
+            false,
+            None,
+            Some(super::CodexUpstreamProtocol::Native),
+            false,
+            false,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .expect("official passthrough response");
+        let out_official: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_official.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out_official["output"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn codex_late_arguments_repair_bypasses_compressed_sse_streams() {
+        use crate::database::Database;
+        use crate::proxy::handler_context::tests::usage_context;
+        use crate::proxy::hyper_client::ProxyResponse;
+        use crate::proxy::response_processor::tests::build_state;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use bytes::Bytes;
+        use std::sync::Arc;
+
+        let db = Arc::new(Database::memory().unwrap());
+        let state = build_state(db.clone());
+        let ctx = usage_context(&db, "codex", false).await;
+
+        // Raw opaque gzip bytes (not valid UTF-8 SSE) must pass through untouched.
+        let gzip_bytes = Bytes::from_static(&[0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let upstream = ProxyResponse::buffered(StatusCode::OK, headers, gzip_bytes.clone());
+
+        let resp = super::handle_codex_late_arguments_repair(upstream, &ctx, &state, None)
+            .await
+            .expect("compressed SSE passthrough");
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let out = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(out, gzip_bytes);
     }
 }

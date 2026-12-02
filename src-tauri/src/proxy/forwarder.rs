@@ -82,6 +82,7 @@ pub struct ForwardResult {
     /// passthrough and native streams to the Chat converter.
     pub codex_bridge: Option<super::codex_url::CodexUpstreamProtocol>,
     pub xai_native_responses: bool,
+    pub codex_official_auth_passthrough: bool,
     /// 活跃连接 RAII guard：随响应一起流转到 response_processor / handle_claude_transform，
     /// 最终被 move 进流式 body future（或非流式响应作用域），覆盖整个响应生命周期。
     pub(crate) connection_guard: Option<ActiveConnectionGuard>,
@@ -125,6 +126,7 @@ pub(crate) struct Forwarded {
     pub outbound_model: Option<String>,
     pub codex_bridge: Option<super::codex_url::CodexUpstreamProtocol>,
     pub xai_native_responses: bool,
+    pub codex_official_auth_passthrough: bool,
 }
 
 pub struct ForwardError {
@@ -346,6 +348,42 @@ impl RequestForwarder {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_with_half_open_guard(
+        &self,
+        app_type: &AppType,
+        method: &http::Method,
+        provider: &Provider,
+        endpoint: &str,
+        body: &Value,
+        headers: &http::HeaderMap,
+        extensions: &Extensions,
+        adapter: &dyn ProviderAdapter,
+        attempted_codex_protocol: &mut Option<super::codex_url::CodexUpstreamProtocol>,
+        half_open_breaker: Option<&Arc<CircuitBreaker>>,
+    ) -> Result<Forwarded, ProxyError> {
+        let mut permit_guard = half_open_breaker
+            .cloned()
+            .and_then(|breaker| HalfOpenPermitGuard::new(breaker, true));
+        let result = self
+            .forward(
+                app_type,
+                method,
+                provider,
+                endpoint,
+                body,
+                headers,
+                extensions,
+                adapter,
+                attempted_codex_protocol,
+            )
+            .await;
+        if let Some(permit_guard) = permit_guard.as_mut() {
+            permit_guard.disarm();
+        }
+        result
+    }
+
     /// 成功转发后的统一记账（熔断器、当前供应商、成功统计、带版本校验的故障转移切换）。
     // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
     async fn finish_rectified_success(
@@ -399,6 +437,7 @@ impl RequestForwarder {
             outbound_model,
             codex_bridge,
             xai_native_responses,
+            codex_official_auth_passthrough,
         } = forwarded;
         ForwardResult {
             response,
@@ -407,6 +446,7 @@ impl RequestForwarder {
             outbound_model,
             codex_bridge,
             xai_native_responses,
+            codex_official_auth_passthrough,
             connection_guard: None,
         }
     }
@@ -689,32 +729,31 @@ impl RequestForwarder {
             // 转发请求（每个 Provider 只尝试一次，重试由客户端控制）。
             // 若该 future 在 await 点被取消（客户端断连），guard 会在 Drop 中
             // 归还 HalfOpen 探测名额；正常返回后先解除 guard，再走既有记账。
-            let mut attempted_codex_protocol = None;
-            let forward_result = {
-                let mut permit_guard = HalfOpenPermitGuard::new(
+            // 首次转发与全部 6 条整流器重试路径共用同一个 guard 包装。
+            let half_open_breaker = if used_half_open_permit {
+                Some(
                     self.router
                         .get_or_create_circuit_breaker(&format!("{app_type_str}:{}", provider.id))
                         .await,
-                    used_half_open_permit,
-                );
-                let result = self
-                    .forward(
-                        app_type,
-                        &method,
-                        provider,
-                        endpoint,
-                        &provider_body,
-                        &headers,
-                        &extensions,
-                        adapter.as_ref(),
-                        &mut attempted_codex_protocol,
-                    )
-                    .await;
-                if let Some(permit_guard) = permit_guard.as_mut() {
-                    permit_guard.disarm();
-                }
-                result
+                )
+            } else {
+                None
             };
+            let mut attempted_codex_protocol = None;
+            let forward_result = self
+                .forward_with_half_open_guard(
+                    app_type,
+                    &method,
+                    provider,
+                    endpoint,
+                    &provider_body,
+                    &headers,
+                    &extensions,
+                    adapter.as_ref(),
+                    &mut attempted_codex_protocol,
+                    half_open_breaker.as_ref(),
+                )
+                .await;
             match forward_result {
                 Ok(forwarded) => {
                     return Ok(self
@@ -751,7 +790,7 @@ impl RequestForwarder {
                             );
                             let mut retry_codex_protocol = None;
                             match self
-                                .forward(
+                                .forward_with_half_open_guard(
                                     app_type,
                                     &method,
                                     provider,
@@ -761,6 +800,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     &mut retry_codex_protocol,
+                                    half_open_breaker.as_ref(),
                                 )
                                 .await
                             {
@@ -829,7 +869,7 @@ impl RequestForwarder {
 
                             let mut retry_codex_protocol = None;
                             match self
-                                .forward(
+                                .forward_with_half_open_guard(
                                     app_type,
                                     &method,
                                     provider,
@@ -839,6 +879,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     &mut retry_codex_protocol,
+                                    half_open_breaker.as_ref(),
                                 )
                                 .await
                             {
@@ -895,7 +936,7 @@ impl RequestForwarder {
                         );
                         let mut retry_codex_protocol = None;
                         match self
-                            .forward(
+                            .forward_with_half_open_guard(
                                 app_type,
                                 &method,
                                 provider,
@@ -905,6 +946,7 @@ impl RequestForwarder {
                                 &extensions,
                                 adapter.as_ref(),
                                 &mut retry_codex_protocol,
+                                half_open_breaker.as_ref(),
                             )
                             .await
                         {
@@ -923,6 +965,9 @@ impl RequestForwarder {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-032] 压缩重试仍失败: {retry_err}"
                                 );
+                                provider_body = retry_body;
+                                attempted_codex_protocol =
+                                    retry_codex_protocol.or(attempted_codex_protocol);
                                 e = retry_err;
                             }
                         }
@@ -984,7 +1029,7 @@ impl RequestForwarder {
                             );
                             let mut retry_codex_protocol = None;
                             match self
-                                .forward(
+                                .forward_with_half_open_guard(
                                     app_type,
                                     &method,
                                     provider,
@@ -994,6 +1039,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     &mut retry_codex_protocol,
+                                    half_open_breaker.as_ref(),
                                 )
                                 .await
                             {
@@ -1014,6 +1060,7 @@ impl RequestForwarder {
                                     log::warn!(
                                         "[{app_type_str}] [RECT-022] Responses 密文整流重试仍失败: {retry_err}"
                                     );
+                                    provider_body = opaque_body;
                                     if agent_task
                                         && self
                                             .opaque_state_retry_rejection(
@@ -1021,7 +1068,7 @@ impl RequestForwarder {
                                                 provider,
                                                 retry_codex_protocol,
                                                 false,
-                                                &opaque_body,
+                                                &provider_body,
                                                 &retry_err,
                                             )
                                             .is_some()
@@ -1092,7 +1139,7 @@ impl RequestForwarder {
                                 // 使用同一供应商重试（不计入熔断器）
                                 let mut retry_codex_protocol = None;
                                 match self
-                                    .forward(
+                                    .forward_with_half_open_guard(
                                         app_type,
                                         &method,
                                         provider,
@@ -1102,6 +1149,7 @@ impl RequestForwarder {
                                         &extensions,
                                         adapter.as_ref(),
                                         &mut retry_codex_protocol,
+                                        half_open_breaker.as_ref(),
                                     )
                                     .await
                                 {
@@ -1225,7 +1273,7 @@ impl RequestForwarder {
                             // 使用同一供应商重试（不计入熔断器）
                             let mut retry_codex_protocol = None;
                             match self
-                                .forward(
+                                .forward_with_half_open_guard(
                                     app_type,
                                     &method,
                                     provider,
@@ -1235,6 +1283,7 @@ impl RequestForwarder {
                                     &extensions,
                                     adapter.as_ref(),
                                     &mut retry_codex_protocol,
+                                    half_open_breaker.as_ref(),
                                 )
                                 .await
                             {
@@ -2912,6 +2961,7 @@ impl RequestForwarder {
                 outbound_model,
                 codex_bridge: codex_protocol,
                 xai_native_responses,
+                codex_official_auth_passthrough,
             })
         } else {
             let status_code = status.as_u16();
@@ -6027,5 +6077,254 @@ value"
         };
 
         assert!(fwd.media_retry_should_trigger("Codex", false, &body, &error));
+    }
+
+    #[tokio::test]
+    async fn rectifier_retry_cancellation_releases_half_open_permit() {
+        use axum::http::StatusCode as AxumStatus;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let retry_entered = Arc::new(Notify::new());
+        let router = axum::Router::new().fallback({
+            let hits = hits.clone();
+            let retry_entered = retry_entered.clone();
+            move || {
+                let hits = hits.clone();
+                let retry_entered = retry_entered.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            AxumStatus::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": { "message": "Invalid request" }
+                            })),
+                        )
+                    } else {
+                        retry_entered.notify_one();
+                        std::future::pending::<(AxumStatus, axum::Json<Value>)>().await
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        forwarder.max_attempts = 2;
+
+        // Put provider-1's circuit breaker into HalfOpen with 1 probe permit.
+        let breaker = forwarder
+            .router
+            .get_or_create_circuit_breaker("codex:provider-1")
+            .await;
+        breaker
+            .update_config(super::super::circuit_breaker::CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_seconds: 0,
+                error_rate_threshold: 1.0,
+                min_requests: 1,
+            })
+            .await;
+        breaker.record_failure(false).await;
+        assert!(breaker.is_available().await);
+
+        let provider1 = Provider::with_id(
+            "provider-1".to_string(),
+            "Primary".to_string(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-test" },
+                "config": format!(
+                    "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n"
+                )
+            }),
+            None,
+        );
+        let provider2 = Provider::with_id(
+            "provider-2".to_string(),
+            "Backup".to_string(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-test" },
+                "config": format!(
+                    "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n"
+                )
+            }),
+            None,
+        );
+
+        // Request triggers compaction tool_choice retry on 400.
+        let request_body = json!({
+            "model": "gpt-5.4",
+            "tools": [{ "type": "function", "name": "shell" }],
+            "input": [
+                { "type": "message", "role": "user", "content": "hi" },
+                { "type": "compaction_trigger" }
+            ]
+        });
+
+        let forward_task = tokio::spawn(async move {
+            let _ = forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    "/responses",
+                    request_body,
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    vec![provider1, provider2],
+                )
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), retry_entered.notified())
+            .await
+            .expect("compaction rectifier retry must reach upstream");
+        // Simulate client disconnect while awaiting the rectifier retry.
+        forward_task.abort();
+        let _ = forward_task.await;
+
+        // Permit must have been released on drop so another HalfOpen probe is allowed.
+        let probe = breaker.allow_request().await;
+        assert!(
+            probe.allowed && probe.used_half_open_permit,
+            "HalfOpen permit leaked on rectifier retry cancellation"
+        );
+        breaker.release_half_open_permit();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn compaction_fallthrough_to_opaque_state_keeps_rectified_body() {
+        use axum::http::StatusCode as AxumStatus;
+        use std::sync::Mutex;
+
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().fallback({
+            let seen_bodies = seen_bodies.clone();
+            move |axum::Json(body): axum::Json<Value>| {
+                let seen_bodies = seen_bodies.clone();
+                async move {
+                    let attempt = {
+                        let mut guard = seen_bodies.lock().unwrap();
+                        guard.push(body);
+                        guard.len()
+                    };
+                    match attempt {
+                        // 1. Reject initial compaction request (which carries tool_choice: "none").
+                        1 => (
+                            AxumStatus::BAD_REQUEST,
+                            axum::Json(json!({ "error": { "message": "Invalid request" } })),
+                        ),
+                        // 2. Reject compaction retry due to foreign encrypted_content.
+                        2 => (
+                            AxumStatus::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": "invalid_encrypted_content",
+                                    "message": "The encrypted content for item rs_foreign could not be verified."
+                                }
+                            })),
+                        ),
+                        // 3. Accept once both tool_choice is removed and foreign reasoning is stripped.
+                        _ => (
+                            AxumStatus::OK,
+                            axum::Json(json!({
+                                "id": "resp_ok",
+                                "status": "completed",
+                                "output": [{
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{ "type": "output_text", "text": "summary ok" }]
+                                }]
+                            })),
+                        ),
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        let provider = Provider::with_id(
+            "provider-1".to_string(),
+            "ThirdParty".to_string(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-test" },
+                "config": format!(
+                    "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n"
+                )
+            }),
+            None,
+        );
+
+        let request_body = json!({
+            "model": "gpt-5.4",
+            "tools": [{ "type": "function", "name": "shell" }],
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_foreign",
+                    "summary": [],
+                    "encrypted_content": "gAAAAABforeign-encrypted-blob"
+                },
+                { "type": "message", "role": "user", "content": "hi" },
+                { "type": "compaction_trigger" }
+            ]
+        });
+
+        let result = match forwarder
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/responses",
+                request_body,
+                HeaderMap::new(),
+                Extensions::new(),
+                vec![provider],
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => panic!(
+                "fallthrough retry should succeed on attempt 3: {}",
+                err.error
+            ),
+        };
+        assert_eq!(result.response.status(), StatusCode::OK);
+        server.abort();
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "expected initial + compaction retry + opaque retry"
+        );
+        assert_eq!(bodies[0]["tool_choice"], "none");
+        assert!(bodies[1].get("tool_choice").is_none());
+        // Attempt 3 (OpaqueState after Compaction fallthrough) must keep tool_choice removed
+        // AND strip the foreign encrypted reasoning item.
+        assert!(
+            bodies[2].get("tool_choice").is_none(),
+            "fallthrough must not re-introduce rejected tool_choice: {}",
+            bodies[2]
+        );
+        let input3 = bodies[2]["input"].as_array().unwrap();
+        assert!(
+            !input3
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+            "opaque reasoning item must be stripped on fallthrough: {}",
+            bodies[2]
+        );
     }
 }

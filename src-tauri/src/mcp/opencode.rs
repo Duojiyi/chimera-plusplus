@@ -39,7 +39,7 @@ pub fn convert_to_opencode_format(spec: &Value) -> Result<Value, AppError> {
         .as_object()
         .ok_or_else(|| AppError::McpValidation("MCP spec must be a JSON object".into()))?;
 
-    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("stdio");
+    let typ = super::validation::spec_transport_type(spec);
 
     let mut result = serde_json::Map::new();
 
@@ -73,8 +73,12 @@ pub fn convert_to_opencode_format(spec: &Value) -> Result<Value, AppError> {
             // Convert to "remote" type
             result.insert("type".into(), json!("remote"));
 
-            // Preserve url
-            if let Some(url) = obj.get("url") {
+            // Preserve url (supporting legacy httpUrl/serverUrl aliases when inferred)
+            if let Some(url) = obj
+                .get("url")
+                .or_else(|| obj.get("httpUrl"))
+                .or_else(|| obj.get("serverUrl"))
+            {
                 result.insert("url".into(), url.clone());
             }
 
@@ -148,8 +152,12 @@ pub fn convert_from_opencode_format(spec: &Value) -> Result<Value, AppError> {
             // Adapted from farion1231/cc-switch a02c3a16 (MIT).
             result.insert("type".into(), json!("http"));
 
-            // Preserve url
-            if let Some(url) = obj.get("url") {
+            // Preserve url (supporting legacy httpUrl/serverUrl aliases when inferred)
+            if let Some(url) = obj
+                .get("url")
+                .or_else(|| obj.get("httpUrl"))
+                .or_else(|| obj.get("serverUrl"))
+            {
                 result.insert("url".into(), url.clone());
             }
 
@@ -321,5 +329,19 @@ mod tests {
         assert_eq!(result["type"], "http");
         assert_eq!(result["url"], "https://example.com/mcp");
         assert_eq!(result["headers"]["Authorization"], "Bearer xxx");
+    }
+
+    #[test]
+    fn test_convert_url_only_spec_infers_remote() {
+        let spec = json!({
+            "url": "https://example.com/mcp",
+            "headers": { "Authorization": "Bearer xxx" }
+        });
+
+        let result = convert_to_opencode_format(&spec).unwrap();
+        assert_eq!(result["type"], "remote");
+        assert_eq!(result["url"], "https://example.com/mcp");
+        assert_eq!(result["headers"]["Authorization"], "Bearer xxx");
+        assert_eq!(result["enabled"], true);
     }
 }

@@ -34,6 +34,12 @@ use serde_json::{Map, Value};
 
 use crate::proxy::sse::{strip_sse_field, SseBuffer};
 
+const MAX_HELD_EVENTS: usize = 64;
+const MAX_HELD_BYTES: usize = 1024 * 1024;
+const MAX_ARGUMENT_ENTRIES: usize = 256;
+const MAX_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IDENTITY_ENTRIES: usize = 256;
+
 /// 一个 SSE 块，解析出的事件（不是 JSON 的块为 None）。
 struct Block {
     raw: String,
@@ -90,7 +96,12 @@ impl Block {
             .and_then(Value::as_str)
             .is_none_or(|arguments| arguments.is_empty());
         empty
-            .then(|| item_id.as_str().map(str::to_string))
+            .then(|| {
+                item_id
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            })
             .flatten()
     }
 
@@ -99,10 +110,19 @@ impl Block {
             return None;
         }
         let event = self.event.as_ref()?;
-        Some((
-            event.get("item_id")?.as_str()?.to_string(),
-            event.get("delta")?.as_str()?,
-        ))
+        let item_id = event.get("item_id")?.as_str().filter(|id| !id.is_empty())?;
+        Some((item_id.to_string(), event.get("delta")?.as_str()?))
+    }
+
+    fn completed_function_call_item_id(&self) -> Option<&str> {
+        if self.event_type()? != "response.output_item.done" {
+            return None;
+        }
+        let item = self.event.as_ref()?.get("item")?;
+        if item.get("type")?.as_str()? != "function_call" {
+            return None;
+        }
+        item.get("id")?.as_str().filter(|id| !id.is_empty())
     }
 
     /// `response.output_item.added` 里函数调用的身份，按条目 id 返回。
@@ -178,19 +198,66 @@ struct FunctionCallIdentity {
     call_id: String,
 }
 
-#[derive(Default)]
 struct Repair {
     /// 每个条目累积的参数增量。
     arguments: HashMap<String, String>,
+    arguments_bytes: usize,
     /// 每个条目在 `output_item.added` 里报出的身份，键是条目的 `id`。回填全靠结束事件里的 `id`
     /// （参数事件是顶层 `item_id`）与它相等：上游把 `id` 也吐空就整块不动，这是铁律二。空 `id`
     /// 因此不作为键——多个这种调用会共用同一格，互相串用身份。
     identity: HashMap<String, FunctionCallIdentity>,
     /// 扣住的结束事件，保持原来的顺序。
     held: Vec<(String, Block)>,
+    held_bytes: usize,
+    max_held_events: usize,
+    max_held_bytes: usize,
+    max_argument_entries: usize,
+    max_argument_bytes: usize,
+    max_identity_entries: usize,
+}
+
+impl Default for Repair {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_HELD_EVENTS,
+            MAX_HELD_BYTES,
+            MAX_ARGUMENT_ENTRIES,
+            MAX_ARGUMENT_BYTES,
+            MAX_IDENTITY_ENTRIES,
+        )
+    }
 }
 
 impl Repair {
+    fn with_limits(
+        max_held_events: usize,
+        max_held_bytes: usize,
+        max_argument_entries: usize,
+        max_argument_bytes: usize,
+        max_identity_entries: usize,
+    ) -> Self {
+        Self {
+            arguments: HashMap::new(),
+            arguments_bytes: 0,
+            identity: HashMap::new(),
+            held: Vec::new(),
+            held_bytes: 0,
+            max_held_events,
+            max_held_bytes,
+            max_argument_entries,
+            max_argument_bytes,
+            max_identity_entries,
+        }
+    }
+
+    fn remove_arguments(&mut self, item_id: &str) {
+        if let Some(removed) = self.arguments.remove(item_id) {
+            self.arguments_bytes = self
+                .arguments_bytes
+                .saturating_sub(item_id.len() + removed.len());
+        }
+    }
+
     fn push(&mut self, raw: &str) -> Vec<Bytes> {
         let block = Block::parse(raw);
         let mut out = Vec::new();
@@ -198,20 +265,43 @@ impl Repair {
         // 身份要在分流之前记：`added` 一般排在带它的结束事件前面，万一后到，扣住的那条放行时
         // 也已经能从这张表里补上。逐字段合并——整条先到先得会被先到那条的半空身份永久挡掉。
         if let Some((item_id, incoming)) = block.function_call_identity() {
-            let record = self.identity.entry(item_id).or_default();
-            if record.name.is_empty() {
-                record.name = incoming.name;
-            }
-            if record.call_id.is_empty() {
-                record.call_id = incoming.call_id;
+            if self.identity.contains_key(&item_id)
+                || self.identity.len() < self.max_identity_entries
+            {
+                let record = self.identity.entry(item_id).or_default();
+                if record.name.is_empty() {
+                    record.name = incoming.name;
+                }
+                if record.call_id.is_empty() {
+                    record.call_id = incoming.call_id;
+                }
             }
         }
 
         if let Some((item_id, delta)) = block.arguments_delta() {
-            self.arguments
-                .entry(item_id.clone())
-                .or_default()
-                .push_str(delta);
+            if self.arguments.contains_key(&item_id) {
+                if self.arguments_bytes.saturating_add(delta.len()) <= self.max_argument_bytes {
+                    if let Some(buf) = self.arguments.get_mut(&item_id) {
+                        buf.push_str(delta);
+                        self.arguments_bytes = self.arguments_bytes.saturating_add(delta.len());
+                    }
+                } else {
+                    // Drop the oversized partial buffer and degrade cleanly to passthrough
+                    // so we never patch truncated JSON into a held end event.
+                    self.remove_arguments(&item_id);
+                    out.extend(self.flush(None));
+                }
+            } else {
+                let added_bytes = item_id.len().saturating_add(delta.len());
+                if self.arguments.len() < self.max_argument_entries
+                    && self.arguments_bytes.saturating_add(added_bytes) <= self.max_argument_bytes
+                {
+                    self.arguments.insert(item_id, delta.to_string());
+                    self.arguments_bytes = self.arguments_bytes.saturating_add(added_bytes);
+                } else if !self.held.is_empty() {
+                    out.extend(self.flush(None));
+                }
+            }
             // 增量一律照发，不触发放行：并行调用时几个条目的结束事件可能都先到，各自的增量
             // （乃至别的调用的增量）随后交错着来，见到任何增量就放行会让还没等到参数的条目空着发出。
             out.push(block.into_bytes());
@@ -219,21 +309,39 @@ impl Repair {
         }
 
         if let Some(item_id) = block.empty_function_call_end() {
+            let block_bytes = block.raw.len().saturating_add(item_id.len());
+            if self.held.len() >= self.max_held_events
+                || self.held_bytes.saturating_add(block_bytes) > self.max_held_bytes
+            {
+                out.extend(self.flush(None));
+                out.push(self.emit(block, None));
+                return out;
+            }
+            self.held_bytes = self.held_bytes.saturating_add(block_bytes);
             self.held.push((item_id, block));
             return out;
         }
 
-        let completed = block
-            .event
-            .as_ref()
-            .filter(|_| block.event_type() == Some("response.completed"));
+        let is_completed = block.event_type() == Some("response.completed");
+        let completed_item_id = block.completed_function_call_item_id().map(str::to_string);
+        let completed = block.event.as_ref().filter(|_| is_completed);
         out.extend(self.flush(completed));
         out.push(self.emit(block, None));
+        if is_completed {
+            self.arguments.clear();
+            self.arguments_bytes = 0;
+            self.identity.clear();
+        } else if let Some(item_id) = completed_item_id {
+            self.remove_arguments(&item_id);
+        }
         out
     }
 
     fn flush(&mut self, completed: Option<&Value>) -> Vec<Bytes> {
-        std::mem::take(&mut self.held)
+        let held = std::mem::take(&mut self.held);
+        self.held_bytes = 0;
+        let mut flushed_ids = Vec::with_capacity(held.len());
+        let out = held
             .into_iter()
             .map(|(item_id, block)| {
                 let arguments = self
@@ -242,9 +350,14 @@ impl Repair {
                     .filter(|arguments| !arguments.is_empty())
                     .cloned()
                     .or_else(|| completed_arguments(completed?, &item_id));
+                flushed_ids.push(item_id);
                 self.emit(block, arguments.as_deref())
             })
-            .collect()
+            .collect();
+        for item_id in flushed_ids {
+            self.remove_arguments(&item_id);
+        }
+        out
     }
 
     /// 唯一的放行出口：按需补参数、按需补身份，一个字段都没改就仍发上游原始字节。
@@ -896,5 +1009,116 @@ data: {"type": "response.completed", "response": {"output": [{"type": "function_
             assert_eq!(out.len(), 1);
             assert_eq!(out[0], Bytes::from(format!("{raw}\n\n")));
         }
+    }
+
+    #[test]
+    fn empty_item_ids_never_collide_or_buffer_arguments() {
+        let item = |call_id: &str| {
+            json!({
+                "type": "function_call",
+                "id": "",
+                "call_id": call_id,
+                "name": "shell",
+                "arguments": ""
+            })
+        };
+        let events = run(vec![
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": item("call_a") }),
+            json!({ "type": "response.output_item.done", "output_index": 1, "item": item("call_b") }),
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "", "delta": "{\"cmd\":\"a\"}" }),
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "", "delta": "{\"cmd\":\"b\"}" }),
+            json!({ "type": "response.completed", "response": { "output": [] } }),
+        ]);
+
+        // Empty-id end events must pass through immediately in original order without cross-call argument injection.
+        assert_eq!(
+            types(&events),
+            vec![
+                "response.output_item.done",
+                "response.output_item.done",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.completed",
+            ]
+        );
+        assert_eq!(events[0]["item"]["arguments"], "");
+        assert_eq!(events[1]["item"]["arguments"], "");
+    }
+
+    #[test]
+    fn bounds_held_and_arguments_buffers_and_evicts_completed_entries() {
+        // 1. Completed normal tool calls evict their accumulated argument entries.
+        let mut repair = Repair::with_limits(4, 1024, 2, 128, 4);
+        for i in 0..5 {
+            let id = format!("fc_{i}");
+            let _ = repair.push(&sse(json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": id,
+                "delta": "{\"ok\":true}"
+            })));
+            let _ = repair.push(&sse(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": format!("fc_{i}"),
+                    "call_id": format!("call_{i}"),
+                    "name": "shell",
+                    "arguments": "{\"ok\":true}"
+                }
+            })));
+            assert!(
+                repair.arguments.is_empty() && repair.arguments_bytes == 0,
+                "completed call {i} must evict its buffered arguments"
+            );
+        }
+
+        // 2. Exceeding max_held_events flushes and degrades to passthrough without dropping events.
+        let mut repair = Repair::with_limits(2, 4096, 8, 1024, 8);
+        let mk_done = |id: &str| {
+            sse(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": id,
+                    "call_id": format!("call_{id}"),
+                    "name": "shell",
+                    "arguments": ""
+                }
+            }))
+        };
+        assert!(repair.push(&mk_done("a")).is_empty());
+        assert!(repair.push(&mk_done("b")).is_empty());
+        let overflow_out = repair.push(&mk_done("c"));
+        assert_eq!(
+            overflow_out.len(),
+            3,
+            "held a, b and incoming c must all emit"
+        );
+        assert!(repair.held.is_empty() && repair.held_bytes == 0);
+
+        // 3. Exceeding max_argument_bytes drops the partial buffer and degrades cleanly to passthrough.
+        let mut repair = Repair::with_limits(4, 4096, 4, 16, 4);
+        assert!(repair.push(&mk_done("big")).is_empty());
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "big",
+            "delta": "{\"a\":\"1234\"}"
+        })));
+        let out = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "big",
+            "delta": ",\"b\":\"567890\"}"
+        })));
+        assert_eq!(
+            out.len(),
+            2,
+            "held block and oversized delta must both emit"
+        );
+        let first_text = std::str::from_utf8(&out[0]).unwrap();
+        assert!(
+            first_text.contains("\"arguments\":\"\""),
+            "degraded held block must not contain truncated arguments: {first_text}"
+        );
+        assert!(repair.arguments.is_empty() && repair.arguments_bytes == 0);
     }
 }

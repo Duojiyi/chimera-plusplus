@@ -52,7 +52,6 @@ pub(crate) fn is_compaction_request(body: &Value) -> bool {
         .is_some_and(|items| items.iter().any(is_compaction_trigger))
 }
 
-#[allow(dead_code)]
 pub(crate) fn encode_compaction_summary(summary: &str) -> String {
     format!(
         "{CCSWITCH_COMPACTION_PREFIX}{}",
@@ -117,7 +116,6 @@ pub(crate) fn compaction_prompt_item() -> Value {
 }
 
 /// 压缩回合要交回 Codex 的唯一一个 compaction 条目。
-#[allow(dead_code)]
 pub(crate) fn compaction_output_item(summary: &str) -> Value {
     json!({
         "type": "compaction",
@@ -127,7 +125,6 @@ pub(crate) fn compaction_output_item(summary: &str) -> Value {
 }
 
 /// 从本回合的输出条目里取摘要正文：所有 assistant message 的文字按顺序拼起来。
-#[allow(dead_code)]
 pub(crate) fn summary_from_output_items<'a>(items: impl IntoIterator<Item = &'a Value>) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for item in items {
@@ -154,19 +151,43 @@ pub(crate) fn summary_from_output_items<'a>(items: impl IntoIterator<Item = &'a 
     parts.join("\n\n")
 }
 
-/// 转换来的压缩回合（Chat 的 `finish_reason`、Anthropic 的 `stop_reason`）能不能交回
-/// 压缩条目：返回 None 表示摘要写完了，否则是 `response.incomplete` 要带的原因。
-#[allow(dead_code)]
-pub(crate) fn compaction_incomplete_reason(finish_reason: Option<&str>) -> Option<String> {
-    let reason = finish_reason.map(str::trim).filter(|r| !r.is_empty())?;
-    match reason.to_ascii_lowercase().as_str() {
-        "stop" | "end_turn" | "stop_sequence" => None,
-        "length" | "max_tokens" | "model_context_window_exceeded" => {
-            Some("max_output_tokens".to_string())
-        }
-        // OpenAI 的 content_filter、智谱的 sensitive、Anthropic 的 refusal。
-        "content_filter" | "sensitive" | "refusal" => Some("content_filter".to_string()),
-        _ => Some(reason.to_string()),
+/// 为非流式原生 Responses 第三方上游的压缩回合补上 compaction 输出条目。
+pub(crate) fn apply_native_compaction_to_response(response: &mut Value) {
+    let status = response
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    if status != "completed" {
+        return;
+    }
+    if response
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+        })
+    {
+        return;
+    }
+    let summary = response
+        .get("output")
+        .and_then(Value::as_array)
+        .map(summary_from_output_items)
+        .unwrap_or_default();
+    if summary.is_empty() {
+        response["status"] = json!("failed");
+        response["error"] = json!({
+            "type": "compaction_summary_empty",
+            "message": "Upstream returned no summary text for the compaction turn"
+        });
+        return;
+    }
+    let item = compaction_output_item(&summary);
+    match response.get_mut("output").and_then(Value::as_array_mut) {
+        Some(output) => output.push(item),
+        None => response["output"] = json!([item]),
     }
 }
 
@@ -313,7 +334,6 @@ pub(crate) fn scrub_ccswitch_state_for_official(body: &mut Value) -> bool {
 
 /// 原生 Responses 第三方上游的压缩回合：上游只回了普通消息，在 `response.completed`
 /// 之前补上唯一一个 compaction 条目。
-#[allow(dead_code)]
 pub(crate) fn create_native_compaction_sse_stream<E>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send
@@ -399,6 +419,21 @@ impl NativeCompactionState {
             .unwrap_or("completed");
         if status == "incomplete" {
             return vec![response_event("response.incomplete", response)];
+        }
+        let already_has_compaction = self
+            .done_items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+            || response
+                .get("output")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+                });
+        if already_has_compaction {
+            return vec![response_event("response.completed", response)];
         }
 
         let mut summary = summary_from_output_items(&self.done_items);
@@ -552,5 +587,40 @@ mod tests {
                 .as_deref(),
             Some("summary text")
         );
+    }
+
+    #[test]
+    fn apply_native_compaction_to_non_streaming_response_appends_compaction_item() {
+        let mut resp = json!({
+            "id": "resp_1",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "non-stream summary" }]
+            }]
+        });
+        apply_native_compaction_to_response(&mut resp);
+        let output = resp["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[1]["type"], "compaction");
+        assert_eq!(
+            decode_compaction_summary(output[1]["encrypted_content"].as_str().unwrap()).as_deref(),
+            Some("non-stream summary")
+        );
+
+        // Idempotent: a response that already carries a compaction item is not duplicated.
+        apply_native_compaction_to_response(&mut resp);
+        assert_eq!(resp["output"].as_array().unwrap().len(), 2);
+
+        // Empty summary turns into a failed compaction response.
+        let mut empty_resp = json!({
+            "id": "resp_2",
+            "status": "completed",
+            "output": []
+        });
+        apply_native_compaction_to_response(&mut empty_resp);
+        assert_eq!(empty_resp["status"], "failed");
+        assert_eq!(empty_resp["error"]["type"], "compaction_summary_empty");
     }
 }

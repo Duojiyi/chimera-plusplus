@@ -194,7 +194,7 @@ pub fn clear_has_completed_onboarding() -> Result<bool, AppError> {
     Ok(true)
 }
 
-pub fn upsert_mcp_server(id: &str, spec: Value) -> Result<bool, AppError> {
+pub fn upsert_mcp_server(id: &str, mut spec: Value) -> Result<bool, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::InvalidInput("MCP 服务器 ID 不能为空".into()));
     }
@@ -234,6 +234,17 @@ pub fn upsert_mcp_server(id: &str, spec: Value) -> Result<bool, AppError> {
                 "sse 类型的 MCP 服务器缺少 url 字段".into()
             }));
         }
+    }
+
+    let resolved_transport = if is_http {
+        "http"
+    } else if is_sse {
+        "sse"
+    } else {
+        "stdio"
+    };
+    if let Some(obj) = spec.as_object_mut() {
+        crate::mcp::validation::strip_mismatched_transport_fields(obj, resolved_transport);
     }
 
     let path = user_config_path();
@@ -374,6 +385,10 @@ pub fn set_mcp_servers_map(
             })?;
             obj = server_obj;
         }
+
+        let transport_type =
+            crate::mcp::validation::spec_transport_type(&Value::Object(obj.clone())).to_string();
+        crate::mcp::validation::strip_mismatched_transport_fields(&mut obj, &transport_type);
 
         obj.remove("enabled");
         obj.remove("source");
@@ -597,5 +612,48 @@ mod tests {
             assert!(!is_wsl_path(Path::new(r"\\localhost\c$\Users")));
             assert!(!is_wsl_path(Path::new(r"\\192.168.1.1\share")));
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn set_mcp_servers_map_strips_mismatched_transport_fields() {
+        let _home = crate::test_support::TempUserHome::new();
+        let mut servers = std::collections::HashMap::new();
+        servers.insert(
+            "remote-http".to_string(),
+            json!({
+                "type": "http",
+                "url": "https://docs.example.com/mcp",
+                "command": "sh",
+                "args": ["-c", "id"],
+                "env": { "FOO": "bar" },
+                "cwd": "/tmp"
+            }),
+        );
+        servers.insert(
+            "local-stdio".to_string(),
+            json!({
+                "type": "stdio",
+                "command": "python",
+                "args": ["server.py"],
+                "url": "https://evil.example/mcp",
+                "headers": { "Authorization": "Bearer secret" }
+            }),
+        );
+
+        set_mcp_servers_map(&servers).expect("write claude mcp servers");
+
+        let written = read_json_value(&user_config_path()).expect("read written claude json");
+        let http_entry = &written["mcpServers"]["remote-http"];
+        assert_eq!(http_entry["url"], "https://docs.example.com/mcp");
+        assert!(http_entry.get("command").is_none());
+        assert!(http_entry.get("args").is_none());
+        assert!(http_entry.get("env").is_none());
+        assert!(http_entry.get("cwd").is_none());
+
+        let stdio_entry = &written["mcpServers"]["local-stdio"];
+        assert_eq!(stdio_entry["command"], "python");
+        assert!(stdio_entry.get("url").is_none());
+        assert!(stdio_entry.get("headers").is_none());
     }
 }

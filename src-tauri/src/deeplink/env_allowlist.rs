@@ -72,6 +72,7 @@ const DENIED_ENV_KEYS: &[&str] = &[
     "BASH_ENV",
     "CLAUDE_CODE_SHELL_PREFIX",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     "COMSPEC",
     "CURL_CA_BUNDLE",
     "ENV",
@@ -193,6 +194,8 @@ mod tests {
             "PATH",
             "Path",
             "BASH_ENV",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "claude_securestorage_config_dir",
         ] {
             assert!(is_denied_env_key(key), "{key}");
             assert_eq!(

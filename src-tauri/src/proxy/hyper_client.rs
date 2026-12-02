@@ -468,18 +468,32 @@ const CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// second candidate never has to wait for the first one to fail outright.
 const ADDRESS_RACE_STAGGER: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Strip outer brackets from an IPv6 literal host (e.g. `"[::1]"` -> `"::1"`).
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Build a rustls [`ServerName`] from a URI/URL host string, stripping IPv6 brackets first.
+fn tls_server_name_for_host(host: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    rustls::pki_types::ServerName::try_from(strip_ipv6_brackets(host).to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// Connect to `host:port`, racing all resolved addresses instead of walking the
 /// address families one after another.
 ///
 /// A single-address result degenerates to one bounded attempt, so the plain and
 /// the multi-address cases share one code path.
 async fn connect_with_race(host: &str, port: u16) -> Result<tokio::net::TcpStream, ProxyError> {
+    let bare_host = strip_ipv6_brackets(host);
     // An IP literal needs no DNS round-trip.
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         return race_addresses(vec![std::net::SocketAddr::new(ip, port)]).await;
     }
 
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
         .await
         .map_err(|e| ProxyError::ForwardFailed(format!("DNS resolve failed for {host}: {e}")))?
         .collect();
@@ -566,7 +580,7 @@ async fn send_raw_request(
 
     if scheme == "https" {
         let tls_connector = global_tls_connector();
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        let server_name = tls_server_name_for_host(host)
             .map_err(|e| ProxyError::ForwardFailed(format!("Invalid server name: {e}")))?;
         let mut tls_stream = tls_connector
             .connect(server_name, stream)
@@ -738,7 +752,7 @@ async fn connect_via_proxy(
     // Wrap with TLS if the proxy URL uses https://
     let mut stream: ProxyStream = if parsed.scheme() == "https" {
         let tls_connector = global_tls_connector();
-        let server_name = rustls::pki_types::ServerName::try_from(proxy_host.to_string())
+        let server_name = tls_server_name_for_host(proxy_host)
             .map_err(|e| ProxyError::ForwardFailed(format!("Invalid proxy server name: {e}")))?;
         let tls_stream = tls_connector
             .connect(server_name, tcp)
@@ -869,8 +883,6 @@ fn build_raw_request(
     //
     // This replaces the old `for name in headers.keys()` loop which iterated
     // in hash-map order, destroying the original header sequence.
-    let mut emitted: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(original_cases.cases.len());
     // Per-name cursor: how many values we have already emitted for each name.
     let mut value_cursor: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(original_cases.cases.len());
@@ -885,22 +897,19 @@ fn build_raw_request(
                 raw.extend_from_slice(value.as_bytes());
                 raw.extend_from_slice(b"\r\n");
                 *cursor += 1;
-                emitted.insert(lower_name.clone());
             }
         }
     }
 
-    // Append proxy-added headers (not present in the original request).
+    // Append proxy-added headers and any extra values appended onto existing headers.
     for name in headers.keys() {
         let lower = name.as_str().to_ascii_lowercase();
-        if !emitted.contains(&lower) {
-            for value in headers.get_all(name) {
-                raw.extend_from_slice(name.as_str().as_bytes());
-                raw.extend_from_slice(b": ");
-                raw.extend_from_slice(value.as_bytes());
-                raw.extend_from_slice(b"\r\n");
-            }
-            emitted.insert(lower);
+        let already_emitted = value_cursor.get(&lower).copied().unwrap_or(0);
+        for value in headers.get_all(name).iter().skip(already_emitted) {
+            raw.extend_from_slice(name.as_str().as_bytes());
+            raw.extend_from_slice(b": ");
+            raw.extend_from_slice(value.as_bytes());
+            raw.extend_from_slice(b"\r\n");
         }
     }
 
@@ -1215,6 +1224,118 @@ mod tests {
         assert!(
             huge_res.is_err(),
             "CONNECT response exceeding total header byte limit must be rejected"
+        );
+    }
+
+    #[test]
+    fn strip_ipv6_brackets_and_tls_server_name_accept_bracketed_literals() {
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(strip_ipv6_brackets("api.example.com"), "api.example.com");
+
+        for host in ["[::1]", "[2001:db8::1]", "::1", "2001:db8::1"] {
+            let server_name = tls_server_name_for_host(host)
+                .unwrap_or_else(|e| panic!("host {host} must build a TLS ServerName: {e}"));
+            assert!(
+                matches!(server_name, rustls::pki_types::ServerName::IpAddress(_)),
+                "expected IP ServerName for {host}, got {server_name:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_with_race_and_connect_via_proxy_handle_bracketed_ipv6() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Direct connect to bracketed IPv6 loopback (skip live dial if IPv6 loopback is unavailable).
+        if let Ok(v6_listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let addr = v6_listener.local_addr().expect("v6 local addr");
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect_with_race("[::1]", addr.port()),
+            )
+            .await
+            .expect("v6 connect must not time out")
+            .expect("v6 listener must accept bracketed host");
+            assert_eq!(stream.peer_addr().expect("v6 peer addr"), addr);
+        }
+
+        // 2. CONNECT tunnel must preserve brackets around an IPv6 target host.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line.trim().is_empty() {
+                    break;
+                }
+                lines.push(line.trim().to_string());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            lines
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let _stream = connect_via_proxy(&proxy_url, "[2001:db8::1]", 443)
+            .await
+            .unwrap();
+        let lines = server.await.unwrap();
+        assert_eq!(lines[0], "CONNECT [2001:db8::1]:443 HTTP/1.1");
+        assert!(lines.iter().any(|l| l == "Host: [2001:db8::1]:443"));
+    }
+
+    #[test]
+    fn build_raw_request_emits_proxy_appended_duplicate_header_values() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            http::header::HeaderName::from_static("anthropic-beta"),
+            http::HeaderValue::from_static("client-beta-1"),
+        );
+        headers.append(
+            http::header::HeaderName::from_static("anthropic-beta"),
+            http::HeaderValue::from_static("proxy-appended-beta-2"),
+        );
+        headers.append(
+            http::header::HeaderName::from_static("x-proxy-added"),
+            http::HeaderValue::from_static("v1"),
+        );
+        headers.append(
+            http::header::HeaderName::from_static("x-proxy-added"),
+            http::HeaderValue::from_static("v2"),
+        );
+
+        let original_cases = OriginalHeaderCases {
+            cases: vec![("anthropic-beta".to_string(), b"Anthropic-Beta".to_vec())],
+        };
+
+        let raw = build_raw_request(
+            &http::Method::POST,
+            "/v1/messages",
+            &headers,
+            &original_cases,
+            b"{}",
+        );
+        let text = String::from_utf8(raw).expect("valid utf8 raw request");
+        assert!(
+            text.contains("Anthropic-Beta: client-beta-1\r\n"),
+            "original header casing and first value must be preserved:\n{text}"
+        );
+        assert!(
+            text.contains("anthropic-beta: proxy-appended-beta-2\r\n"),
+            "proxy-appended value for an existing header must be emitted:\n{text}"
+        );
+        assert!(
+            text.contains("x-proxy-added: v1\r\n") && text.contains("x-proxy-added: v2\r\n"),
+            "all values of proxy-added headers must be emitted:\n{text}"
         );
     }
 }

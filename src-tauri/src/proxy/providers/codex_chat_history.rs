@@ -240,10 +240,7 @@ impl CodexChatHistoryStore {
 impl CodexChatHistoryInner {
     /// Cached response `response_id` as seen from `scope`.
     fn response(&self, response_id: &str, scope: &str) -> Option<&CachedResponse> {
-        self.responses
-            .get(response_id)
-            .filter(|response| response.scope == scope)
-            .or_else(|| self.responses.get(&scoped_response_key(response_id, scope)))
+        self.responses.get(&scoped_response_key(response_id, scope))
     }
 
     fn insert_calls(
@@ -253,16 +250,10 @@ impl CodexChatHistoryInner {
         calls: Vec<(String, Value)>,
     ) -> usize {
         // Upstreams that omit the chat id all map to the same response id
-        // (`resp_ccswitch`); keep each session's calls under its own key.
-        let response_key = if self
-            .responses
-            .get(response_id)
-            .is_some_and(|response| response.scope != scope)
-        {
-            scoped_response_key(response_id, scope)
-        } else {
-            response_id.to_string()
-        };
+        // (`resp_ccswitch`); always key by `(response_id, scope)` so LRU
+        // eviction of another session never splits one session across bare and
+        // scoped keys.
+        let response_key = scoped_response_key(response_id, scope);
         let response_id = response_key.as_str();
         if !self.responses.contains_key(response_id) {
             self.response_order.push_back(response_id.to_string());
@@ -1305,5 +1296,63 @@ mod tests {
         let err = bounded.next().await.unwrap().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(bounded.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_does_not_split_session_across_bare_and_scoped_keys() {
+        let history = CodexChatHistoryStore::default();
+
+        // 1. Session A records under shared fallback id "resp_ccswitch".
+        history
+            .record_response(
+                &json!({"id": "resp_ccswitch", "output": [numbered_call("call_a", "A reasoning")]}),
+                Some("session_a"),
+            )
+            .await;
+
+        // 2. Session B starts streaming under the same fallback id ("output_item.done").
+        assert!(
+            history
+                .record_call_item(
+                    Some("resp_ccswitch"),
+                    &numbered_call("call_b", "B reasoning"),
+                    Some("session_b"),
+                )
+                .await
+        );
+
+        // 3. Evict Session A's entry via LRU while keeping Session B's entry alive.
+        for i in 0..(MAX_CACHED_RESPONSES - 1) {
+            history
+                .record_response(
+                    &json!({
+                        "id": format!("resp_pad_{i}"),
+                        "output": [numbered_call(&format!("call_pad_{i}"), "pad")]
+                    }),
+                    Some("session_pad"),
+                )
+                .await;
+        }
+
+        // 4. Session B finishes streaming ("response.completed") with the same call_id.
+        history
+            .record_response(
+                &json!({"id": "resp_ccswitch", "output": [numbered_call("call_b", "B reasoning final")]}),
+                Some("session_b"),
+            )
+            .await;
+
+        // 5. Fallback replay (no previous_response_id) must still treat Session B's call as unique.
+        let mut request = replayed_history("call_b");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_b"))
+                .await,
+            1
+        );
+        assert_eq!(
+            request["input"][0]["reasoning_content"],
+            "B reasoning final"
+        );
     }
 }

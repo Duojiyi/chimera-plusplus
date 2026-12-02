@@ -274,11 +274,13 @@ impl GeminiShadowStore {
     pub fn clear_session(&self, provider_id: &str, session_id: &str) -> bool {
         let key = GeminiShadowKey::new(provider_id, session_id);
         let mut inner = self.write_inner();
-        let removed = inner.sessions.remove(&key).is_some();
-        if removed {
+        let removed_session = inner.sessions.remove(&key).is_some();
+        if removed_session {
             Self::remove_key_from_order(&mut inner.session_order, &key);
         }
-        removed
+        let removed_signatures =
+            Self::remove_signatures_where(&mut inner, |sig_key| sig_key.session == key);
+        removed_session || removed_signatures > 0
     }
 
     /// Remove all sessions for a provider.
@@ -295,6 +297,9 @@ impl GeminiShadowStore {
             inner.sessions.remove(key);
             Self::remove_key_from_order(&mut inner.session_order, key);
         }
+        Self::remove_signatures_where(&mut inner, |sig_key| {
+            sig_key.session.provider_id == provider_id
+        });
         keys.len()
     }
 
@@ -326,8 +331,30 @@ impl GeminiShadowStore {
 
     fn remove_signature(inner: &mut GeminiShadowInner, key: &GeminiSignatureKey) {
         if let Some(signature) = inner.signatures.remove(key) {
-            inner.signature_bytes -= Self::signature_entry_size(key, &signature);
+            inner.signature_bytes = inner
+                .signature_bytes
+                .saturating_sub(Self::signature_entry_size(key, &signature));
         }
+    }
+
+    #[allow(dead_code)]
+    fn remove_signatures_where(
+        inner: &mut GeminiShadowInner,
+        mut predicate: impl FnMut(&GeminiSignatureKey) -> bool,
+    ) -> usize {
+        let keys: Vec<_> = inner
+            .signatures
+            .keys()
+            .filter(|key| predicate(key))
+            .cloned()
+            .collect();
+        for key in &keys {
+            Self::remove_signature(inner, key);
+        }
+        if !keys.is_empty() {
+            inner.signature_order.retain(|key| !predicate(key));
+        }
+        keys.len()
     }
 
     fn cache_signatures(
@@ -642,5 +669,78 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(store.get_session("provider-a", "session-2", []).is_none());
         assert!(store.get_session("provider-b", "session-3", []).is_some());
+    }
+
+    #[test]
+    fn clear_session_and_provider_remove_cached_signatures_and_reclaim_bytes() {
+        let store = GeminiShadowStore::with_signature_limits(8, 4, 16, 4096);
+        store.record_assistant_turn(
+            "provider-a",
+            "session-1",
+            json!({"idx": 1}),
+            vec![GeminiToolCallMeta::new(
+                Some("call-1"),
+                "Glob",
+                json!({}),
+                Some("sig-a-1"),
+            )],
+        );
+        store.record_assistant_turn(
+            "provider-a",
+            "session-2",
+            json!({"idx": 2}),
+            vec![GeminiToolCallMeta::new(
+                Some("call-2"),
+                "Glob",
+                json!({}),
+                Some("sig-a-2"),
+            )],
+        );
+        store.record_assistant_turn(
+            "provider-b",
+            "session-3",
+            json!({"idx": 3}),
+            vec![GeminiToolCallMeta::new(
+                Some("call-3"),
+                "Glob",
+                json!({}),
+                Some("sig-b-3"),
+            )],
+        );
+
+        let bytes_before = store.read_inner().signature_bytes;
+        assert!(bytes_before > 0);
+
+        // Clearing session-1 must remove its signatures and decrement signature_bytes.
+        assert!(store.clear_session("provider-a", "session-1"));
+        assert!(store
+            .get_session("provider-a", "session-1", ["call-1"])
+            .is_none());
+        let bytes_after_session = store.read_inner().signature_bytes;
+        assert!(bytes_after_session < bytes_before);
+        assert_eq!(store.read_inner().signature_order.len(), 2);
+
+        // Clearing provider-a must remove session-2's signatures while preserving provider-b.
+        assert_eq!(store.clear_provider("provider-a"), 1);
+        assert!(store
+            .get_session("provider-a", "session-2", ["call-2"])
+            .is_none());
+        assert_eq!(store.read_inner().signatures.len(), 1);
+        assert_eq!(store.read_inner().signature_order.len(), 1);
+        let remaining_bytes = store.read_inner().signature_bytes;
+        assert!(remaining_bytes > 0 && remaining_bytes < bytes_after_session);
+        assert_eq!(
+            store
+                .get_session("provider-b", "session-3", ["call-3"])
+                .unwrap()
+                .thought_signatures["call-3"],
+            "sig-b-3"
+        );
+
+        // Clearing provider-b reclaims signature_bytes down to zero.
+        assert_eq!(store.clear_provider("provider-b"), 1);
+        assert_eq!(store.read_inner().signatures.len(), 0);
+        assert_eq!(store.read_inner().signature_order.len(), 0);
+        assert_eq!(store.read_inner().signature_bytes, 0);
     }
 }

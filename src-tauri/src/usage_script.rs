@@ -195,8 +195,9 @@ pub async fn execute_usage_script(
         validate_base_url(base_url)?;
     }
 
-    // 3. 在独立作用域中提取 request 配置（确保 Runtime/Context 在 await 前释放）
-    let request_config = {
+    // 3. 在阻塞线程池中提取 request 配置（避免慢/死循环脚本阻塞 Tokio 异步工作线程）
+    let script_for_request = script_with_vars.clone();
+    let request_config = tokio::task::spawn_blocking(move || {
         let runtime = Runtime::new().map_err(|e| {
             AppError::localized(
                 "usage_script.runtime_create_failed",
@@ -215,7 +216,7 @@ pub async fn execute_usage_script(
 
         context.with(|ctx| {
             // 执行用户代码，获取配置对象
-            let config: rquickjs::Object = ctx.eval(script_with_vars.clone()).map_err(|e| {
+            let config: rquickjs::Object = ctx.eval(script_for_request).map_err(|e| {
                 AppError::localized(
                     "usage_script.config_parse_failed",
                     format!("解析配置失败: {e}"),
@@ -259,8 +260,16 @@ pub async fn execute_usage_script(
                 })?;
 
             Ok::<_, AppError>(request_json)
-        })?
-    }; // Runtime 和 Context 在这里被 drop
+        })
+    })
+    .await
+    .map_err(|e| {
+        AppError::localized(
+            "usage_script.worker_failed",
+            format!("执行 JS 任务失败: {e}"),
+            format!("JS worker task failed: {e}"),
+        )
+    })??;
 
     // 4. 解析 request 配置
     let request: RequestConfig = serde_json::from_str(&request_config).map_err(|e| {
@@ -277,8 +286,8 @@ pub async fn execute_usage_script(
     // 6. 发送 HTTP 请求
     let response_data = send_http_request(&request, timeout_secs).await?;
 
-    // 7. 在独立作用域中执行 extractor（确保 Runtime/Context 在函数结束前释放）
-    let result: Value = {
+    // 7. 在阻塞线程池中执行 extractor（避免慢/死循环脚本阻塞 Tokio 异步工作线程）
+    let result: Value = tokio::task::spawn_blocking(move || {
         let runtime = Runtime::new().map_err(|e| {
             AppError::localized(
                 "usage_script.runtime_create_failed",
@@ -297,7 +306,7 @@ pub async fn execute_usage_script(
 
         context.with(|ctx| {
             // 重新 eval 获取配置对象
-            let config: rquickjs::Object = ctx.eval(script_with_vars.clone()).map_err(|e| {
+            let config: rquickjs::Object = ctx.eval(script_with_vars).map_err(|e| {
                 AppError::localized(
                     "usage_script.config_reparse_failed",
                     format!("重新解析配置失败: {e}"),
@@ -367,8 +376,16 @@ pub async fn execute_usage_script(
                     format!("JSON parse failed: {e}"),
                 )
             })
-        })?
-    }; // Runtime 和 Context 在这里被 drop
+        })
+    })
+    .await
+    .map_err(|e| {
+        AppError::localized(
+            "usage_script.worker_failed",
+            format!("执行 JS 任务失败: {e}"),
+            format!("JS worker task failed: {e}"),
+        )
+    })??;
 
     // 8. 验证返回值格式
     validate_result(&result)?;
@@ -1339,6 +1356,61 @@ mod tests {
                 .iter()
                 .any(|(addr, port)| addr == "127.0.0.1" && *port == info.port),
             "stopped custom-port ProxyServer should be removed from monitored listeners"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_usage_script_does_not_block_tokio_worker_thread() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let app = axum::Router::new().route(
+            "/quota",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "remaining": 42 })) }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Both JS passes busy-wait ~150ms each; on a current_thread runtime a concurrent
+        // 20ms timer can only complete before execute_usage_script finishes if QuickJS runs
+        // on Tokio's blocking pool rather than the async worker thread.
+        let script = r#"(() => {
+            const start = Date.now();
+            while (Date.now() - start < 150) {}
+            return {
+                request: { url: "{{baseUrl}}/quota", method: "GET" },
+                extractor: (r) => {
+                    const t0 = Date.now();
+                    while (Date.now() - t0 < 150) {}
+                    return { isValid: true, remaining: r.remaining };
+                }
+            };
+        })()"#;
+
+        let script_done = Arc::new(AtomicBool::new(false));
+        let script_done_for_timer = Arc::clone(&script_done);
+        let timer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            !script_done_for_timer.load(Ordering::SeqCst)
+        });
+
+        let result = execute_usage_script(script, "sk-test", &base_url, 5, None, None, None)
+            .await
+            .expect("script should succeed");
+        script_done.store(true, Ordering::SeqCst);
+
+        let timer_fired_while_js_ran = timer_task.await.unwrap();
+        server.abort();
+        assert_eq!(result["remaining"], 42);
+        assert!(
+            timer_fired_while_js_ran,
+            "Tokio worker thread was blocked during QuickJS evaluation"
         );
     }
 }

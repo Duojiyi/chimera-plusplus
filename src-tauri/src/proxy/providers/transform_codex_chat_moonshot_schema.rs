@@ -1,7 +1,7 @@
 use serde_json::{json, Map, Value};
 use url::Url;
 
-const MOONSHOT_HOST_SUFFIXES: &[&str] = &["moonshot.cn", "moonshot.ai", "kimi.com"];
+const MOONSHOT_HOST_SUFFIXES: &[&str] = &["moonshot.cn", "moonshot.ai", "kimi.com", "kimi.ai"];
 
 const SINGLE_SCHEMA_KEYWORDS: &[&str] = &[
     "items",
@@ -174,6 +174,8 @@ mod tests {
             "https://api.moonshot.ai/v1/",
             "https://api.kimi.com/coding/v1",
             "https://API.KIMI.COM/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://API.KIMI.AI/coding/v1",
             " https://api.moonshot.cn/v1/chat/completions ",
         ] {
             assert!(upstream_requires_ref_sibling_all_of(url), "{url}");
@@ -183,6 +185,7 @@ mod tests {
             "https://api.x.ai/v1",
             "https://kimi-relay.example.com/v1",
             "https://api.kimi.com.evil.net/v1",
+            "https://api.kimi.ai.evil.net/v1",
             "https://notmoonshot.cn/v1",
             "api.moonshot.cn/v1",
             "",

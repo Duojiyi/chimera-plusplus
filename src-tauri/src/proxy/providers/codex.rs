@@ -435,7 +435,7 @@ pub fn should_send_codex_chat_prompt_cache_key(provider: &Provider) -> bool {
 
     match url.host_str() {
         Some("api.openai.com") => true,
-        Some("api.kimi.com") => {
+        Some("api.kimi.com" | "api.kimi.ai") => {
             let path = url.path().trim_end_matches('/');
             path == "/coding" || path.starts_with("/coding/")
         }
@@ -1947,6 +1947,14 @@ base_url = "https://api.kimi.com/coding/v1"
 wire_api = "responses"
 "#
         }));
+        let kimi_global = create_provider(json!({
+            "config": r#"
+model_provider = "custom"
+[model_providers.custom]
+base_url = "https://api.kimi.ai/coding/v1"
+wire_api = "responses"
+"#
+        }));
         let openai = create_provider(json!({
             "base_url": "https://api.openai.com/v1"
         }));
@@ -1955,6 +1963,7 @@ wire_api = "responses"
         }));
 
         assert!(should_send_codex_chat_prompt_cache_key(&kimi));
+        assert!(should_send_codex_chat_prompt_cache_key(&kimi_global));
         assert!(should_send_codex_chat_prompt_cache_key(&openai));
         assert!(!should_send_codex_chat_prompt_cache_key(&unknown));
     }

@@ -1221,15 +1221,18 @@ pub fn create_logged_passthrough_stream_with_model_rewrite(
                     break;
                 }
                 None => {
+                    if !utf8_remainder.is_empty() {
+                        buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
+                        utf8_remainder.clear();
+                    }
+                    let tail = std::mem::take(&mut buffer);
                     if rewrite_active {
-                        if !utf8_remainder.is_empty() {
-                            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
-                            utf8_remainder.clear();
-                        }
-                        let tail = std::mem::take(&mut buffer);
                         if !tail.trim().is_empty() {
-                            let client_model = force_model.as_deref().unwrap_or("");
                             let body = tail.trim_end_matches(['\r', '\n']);
+                            if inspect_sse_events {
+                                inspect_sse_event_block(tag, body, &collector).await;
+                            }
+                            let client_model = force_model.as_deref().unwrap_or("");
                             let trailing = &tail[body.len()..];
                             let mut out =
                                 super::model_mapper::rewrite_anthropic_sse_event_block(
@@ -1241,6 +1244,9 @@ pub fn create_logged_passthrough_stream_with_model_rewrite(
                         } else if !tail.is_empty() {
                             yield Ok(Bytes::from(tail));
                         }
+                    } else if inspect_sse_events && !tail.trim().is_empty() {
+                        let body = tail.trim_end_matches(['\r', '\n']);
+                        inspect_sse_event_block(tag, body, &collector).await;
                     }
                     // 流正常结束
                     break;
@@ -2119,5 +2125,91 @@ pub(crate) mod tests {
         assert!(!emitted.contains("grok-4.5-build-free"));
         assert!(emitted.contains("\"text\":\"中文\""));
         assert!(!emitted.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn logged_passthrough_stream_inspects_trailing_eof_sse_block_in_both_modes() {
+        // 1. Passthrough mode (rewrite_active = false): final message_delta lacks trailing \n\n.
+        let sse_passthrough = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":42,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":19}}",
+        );
+        let collected_pt = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector_pt = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(crate::proxy::handler_config::claude_stream_usage_event_filter),
+            {
+                let collected = collected_pt.clone();
+                move |events, _| {
+                    *collected.lock().unwrap() = events;
+                }
+            },
+        );
+        let stream_pt = create_logged_passthrough_stream_with_model_rewrite(
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                sse_passthrough.as_bytes(),
+            ))]),
+            "Claude",
+            Some(collector_pt),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        );
+        futures::pin_mut!(stream_pt);
+        while let Some(chunk) = stream_pt.next().await {
+            chunk.expect("passthrough chunk");
+        }
+        let events_pt = collected_pt.lock().unwrap().clone();
+        let usage_pt =
+            TokenUsage::from_claude_stream_events(&events_pt).expect("passthrough usage");
+        assert_eq!(usage_pt.input_tokens, 42);
+        assert_eq!(usage_pt.output_tokens, 19);
+
+        // 2. Rewrite-active mode (rewrite_active = true at EOF): single unterminated message_start block.
+        let sse_rewrite = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"model\":\"upstream-model\",\"usage\":{\"input_tokens\":77,\"output_tokens\":3}}}",
+        );
+        let collected_rw = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector_rw = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(crate::proxy::handler_config::claude_stream_usage_event_filter),
+            {
+                let collected = collected_rw.clone();
+                move |events, _| {
+                    *collected.lock().unwrap() = events;
+                }
+            },
+        );
+        let stream_rw = create_logged_passthrough_stream_with_model_rewrite(
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                sse_rewrite.as_bytes(),
+            ))]),
+            "Claude",
+            Some(collector_rw),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            Some("client-model".to_string()),
+        );
+        futures::pin_mut!(stream_rw);
+        let mut out_rw = Vec::new();
+        while let Some(chunk) = stream_rw.next().await {
+            out_rw.extend_from_slice(&chunk.expect("rewrite chunk"));
+        }
+        let emitted_rw = String::from_utf8(out_rw).unwrap();
+        assert!(emitted_rw.contains("\"model\":\"client-model\""));
+        let events_rw = collected_rw.lock().unwrap().clone();
+        assert_eq!(events_rw.len(), 1);
+        let usage_rw = TokenUsage::from_claude_stream_events(&events_rw).expect("rewrite usage");
+        assert_eq!(usage_rw.model.as_deref(), Some("upstream-model"));
+        assert_eq!(usage_rw.input_tokens, 77);
     }
 }

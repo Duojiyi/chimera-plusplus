@@ -3268,6 +3268,13 @@ impl ProxyService {
         if !config.enabled || !config.auto_failover_enabled {
             return Ok(false);
         }
+        let queue = self
+            .db
+            .get_failover_queue(app_type)
+            .map_err(|error| error.to_string())?;
+        if !queue.is_empty() && !queue.iter().any(|item| item.provider_id == provider_id) {
+            return Ok(false);
+        }
         Ok(self
             .hot_switch_provider_inner(app_type, provider_id)
             .await?
@@ -4266,14 +4273,16 @@ impl ProxyService {
     }
 
     /// 移出故障转移队列：DB 清掉它的健康状态，运行中的路由也丢掉它的熔断器，
-    /// 再加回队列时路由和卡片显示的一样是健康的。
+    /// 同时推进路由版本号使任何在途的故障转移不会再切回已被移出的供应商。
     // Adapted from farion1231/cc-switch bd3d3880 (MIT)
     pub async fn remove_from_failover_queue(
         &self,
         app_type: &str,
         provider_id: &str,
     ) -> Result<(), crate::error::AppError> {
+        let _switch_guard = self.lock_switch_for_app(app_type).await;
         self.db.remove_from_failover_queue(app_type, provider_id)?;
+        self.advance_route_revision(app_type);
         self.forget_circuit_breakers(app_type, Some(provider_id))
             .await;
         Ok(())
@@ -9777,6 +9786,54 @@ experimental_bearer_token = "PROXY_MANAGED"
         assert_eq!(
             crate::settings::get_current_provider(&AppType::Claude).as_deref(),
             Some("b")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn removing_provider_from_failover_queue_invalidates_inflight_failover() {
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().unwrap());
+        let app = "claude";
+        for id in ["a", "b"] {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.into(), id.into(), json!({"env": {}}), None),
+            )
+            .unwrap();
+            db.add_to_failover_queue(app, id).unwrap();
+        }
+        db.set_current_provider(app, "a").unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some("a")).unwrap();
+        let mut config = db.get_proxy_config_for_app(app).await.unwrap();
+        config.enabled = true;
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let service = ProxyService::new(db.clone());
+        let rev_before = service.route_revision(app);
+
+        // User removes "b" from the failover queue while a failover attempt to "b" is in flight.
+        service
+            .remove_from_failover_queue(app, "b")
+            .await
+            .expect("remove b from failover queue");
+        let rev_after = service.route_revision(app);
+        assert_ne!(rev_after, rev_before);
+
+        // Neither the stale revision nor even the current revision may activate removed provider "b".
+        assert!(!service
+            .finish_failover_switch_for_revision(app, "b", Some(rev_before))
+            .await
+            .expect("stale revision check"));
+        assert!(!service
+            .finish_failover_switch_for_revision(app, "b", Some(rev_after))
+            .await
+            .expect("removed provider membership check"));
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+            Some("a")
         );
     }
 }

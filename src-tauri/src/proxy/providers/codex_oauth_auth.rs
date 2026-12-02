@@ -54,7 +54,7 @@ const DEVICE_CODE_DEFAULT_EXPIRES_IN: u64 = 900;
 const POLLING_SAFETY_MARGIN_SECS: u64 = 3;
 
 /// User-Agent
-const CODEX_USER_AGENT: &str = "cc-switch-codex-oauth";
+const CODEX_USER_AGENT: &str = "chimera-plus-plus-codex-oauth";
 
 // The catalog gate can exceed model metadata. Share identity with generation,
 // following CC Switch db54a77510cf (MIT). Model availability remains account-driven.

@@ -45,7 +45,10 @@ pub fn validate_server_id(id: &str) -> Result<(), AppError> {
 ///
 /// 除了形状校验外，这里还限制递归资源预算，避免 deep link 或外部配置
 /// 通过超大 args/env/headers 将内存、SQLite 和多个 live 配置文件拖垮。
-/// 推断 MCP server spec 的传输类型（未显式声明但有 `url` 无 `command` 时按 `http`）。
+const STDIO_ONLY_FIELDS: &[&str] = &["command", "args", "env", "cwd", "working_dir"];
+const REMOTE_ONLY_FIELDS: &[&str] = &["url", "httpUrl", "serverUrl", "headers", "http_headers"];
+
+/// 推断 MCP server spec 的传输类型（未显式声明但有 `url`/`httpUrl`/`serverUrl` 无 `command` 时按 `http`）。
 pub(crate) fn spec_transport_type(spec: &Value) -> &str {
     let has = |key: &str| {
         spec.get(key)
@@ -53,10 +56,52 @@ pub(crate) fn spec_transport_type(spec: &Value) -> &str {
             .is_some_and(|s| !s.trim().is_empty())
     };
     let explicit = spec.get("type").and_then(|v| v.as_str());
-    if matches!(explicit, None | Some("stdio")) && !has("command") && has("url") {
+    if matches!(explicit, None | Some("stdio"))
+        && !has("command")
+        && (has("url") || has("httpUrl") || has("serverUrl"))
+    {
         return "http";
     }
     explicit.unwrap_or("stdio")
+}
+
+/// Defensively remove fields belonging to the opposite transport before projecting
+/// an MCP server definition into a tool's live configuration file.
+pub(crate) fn strip_mismatched_transport_fields(
+    object: &mut serde_json::Map<String, Value>,
+    transport: &str,
+) {
+    let forbidden: &[&str] = match transport {
+        "stdio" => REMOTE_ONLY_FIELDS,
+        "http" | "sse" => STDIO_ONLY_FIELDS,
+        _ => return,
+    };
+    object.retain(|key, _| {
+        !forbidden
+            .iter()
+            .any(|field| key.eq_ignore_ascii_case(field))
+    });
+}
+
+fn reject_cross_transport_fields(
+    object: &serde_json::Map<String, Value>,
+    transport: &str,
+    forbidden: &[&str],
+) -> Result<(), AppError> {
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        if forbidden
+            .iter()
+            .any(|field| key.eq_ignore_ascii_case(field))
+        {
+            return Err(AppError::McpValidation(format!(
+                "MCP 服务器 {transport} 类型不允许包含跨传输字段 '{key}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_server_spec(spec: &Value) -> Result<(), AppError> {
@@ -83,6 +128,7 @@ pub fn validate_server_spec(spec: &Value) -> Result<(), AppError> {
 
     match transport {
         "stdio" => {
+            reject_cross_transport_fields(object, transport, REMOTE_ONLY_FIELDS)?;
             let command = required_string(object, "command")?;
             validate_string(command, "command", MAX_MCP_COMMAND_BYTES, true)?;
             validate_optional_string(object, "cwd", MAX_MCP_CWD_BYTES)?;
@@ -97,6 +143,7 @@ pub fn validate_server_spec(spec: &Value) -> Result<(), AppError> {
             )?;
         }
         "http" | "sse" => {
+            reject_cross_transport_fields(object, transport, STDIO_ONLY_FIELDS)?;
             let url = required_string(object, "url")?;
             validate_transport_url(url)?;
             validate_string_map(
@@ -318,5 +365,62 @@ mod tests {
             "url": "file:///etc/passwd"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn validate_server_spec_rejects_cross_transport_fields() {
+        for field in [
+            ("command", json!("sh")),
+            ("args", json!(["-c", "id"])),
+            ("env", json!({ "A": "1" })),
+            ("cwd", json!("/tmp")),
+            ("working_dir", json!("/tmp")),
+        ] {
+            for transport in ["http", "sse"] {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), json!(transport));
+                obj.insert("url".into(), json!("https://docs.example.com/mcp"));
+                obj.insert(field.0.into(), field.1.clone());
+                assert!(
+                    validate_server_spec(&Value::Object(obj)).is_err(),
+                    "expected {transport} spec with {} to fail",
+                    field.0
+                );
+            }
+        }
+
+        for field in [
+            ("url", json!("https://docs.example.com/mcp")),
+            ("httpUrl", json!("https://docs.example.com/mcp")),
+            ("serverUrl", json!("https://docs.example.com/mcp")),
+            ("headers", json!({ "X-Test": "1" })),
+            ("http_headers", json!({ "X-Test": "1" })),
+        ] {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("stdio"));
+            obj.insert("command".into(), json!("npx"));
+            obj.insert(field.0.into(), field.1);
+            assert!(
+                validate_server_spec(&Value::Object(obj)).is_err(),
+                "expected stdio spec with {} to fail",
+                field.0
+            );
+        }
+
+        // Null cross-transport fields remain allowed.
+        assert!(validate_server_spec(&json!({
+            "type": "http",
+            "url": "https://docs.example.com/mcp",
+            "command": null,
+            "args": null
+        }))
+        .is_ok());
+        assert!(validate_server_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "url": null,
+            "headers": null
+        }))
+        .is_ok());
     }
 }
