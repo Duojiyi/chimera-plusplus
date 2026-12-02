@@ -68,6 +68,7 @@ mod sync_utils;
 #[cfg(test)]
 mod test_support;
 mod tool_registry;
+mod window_fit;
 mod workbuddy_config;
 
 mod tray;
@@ -430,6 +431,7 @@ fn handle_deeplink_url(
                 let _ = window.set_skip_taskbar(false);
             }
             let _ = window.unminimize();
+            window_fit::fit_to_work_area(&window);
             let _ = window.show();
             let _ = window.set_focus();
             #[cfg(target_os = "linux")]
@@ -551,6 +553,7 @@ fn handle_second_instance(
     #[cfg(not(target_os = "windows"))]
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
+        window_fit::fit_to_work_area(&window);
         let _ = window.show();
         let _ = window.set_focus();
         #[cfg(target_os = "linux")]
@@ -824,6 +827,7 @@ pub fn run() {
                         {
                             let _ = window.set_skip_taskbar(false);
                         }
+                        window_fit::fit_to_work_area(&window);
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
@@ -1788,6 +1792,9 @@ pub fn run() {
                 // 仅 Linux 生效：解决 Wayland 下系统窗口按钮不可用的问题
                 #[cfg(target_os = "linux")]
                 let _ = window.set_decorations(!settings.use_app_window_controls);
+                // window-state 插件恢复的位置可能压在任务栏 / Dock 下，或保留损坏的极小尺寸，
+                // 首次显示（或静默启动待唤回）前统一修正并收回工作区。
+                window_fit::fit_to_work_area(&window);
                 if settings.silent_startup && !settings.show_in_tray {
                     log::warn!("静默启动需要托盘图标，当前已关闭托盘，改为显示主窗口");
                 }
@@ -2309,13 +2316,21 @@ pub fn run() {
             let app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 save_window_state_before_exit(&app_handle);
-                cleanup_before_exit(&app_handle).await;
+                let completed = run_exit_cleanup_with_timeout(
+                    EXIT_CLEANUP_TIMEOUT,
+                    cleanup_before_exit(&app_handle),
+                )
+                .await;
                 // 先于 std::process::exit 显式移除托盘图标。
                 // 进程直接退出时 Tauri 运行时不走正常 Drop 流程，
                 // 不会向 Windows Shell 发送 NIM_DELETE，导致已退出的进程
                 // 注册的图标仍残留在系统托盘（鼠标悬停 Shell 才会重绘发现进程已死）。
                 remove_tray_icon_before_exit(&app_handle);
-                log::info!("清理完成，退出应用");
+                if completed {
+                    log::info!("清理完成，退出应用");
+                } else {
+                    log::warn!("退出清理超时，继续退出应用");
+                }
 
                 // 短暂等待确保所有 I/O 操作（如数据库写入）刷新到磁盘
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2337,6 +2352,7 @@ pub fn run() {
                             let _ = window.set_skip_taskbar(false);
                         }
                         let _ = window.unminimize();
+                        window_fit::fit_to_work_area(&window);
                         let _ = window.show();
                         let _ = window.set_focus();
                         tray::apply_tray_policy(app_handle, true);
@@ -2364,6 +2380,7 @@ pub fn run() {
                             // 确保主窗口可见
                             if let Some(window) = app_handle.get_webview_window("main") {
                                 let _ = window.unminimize();
+                                window_fit::fit_to_work_area(&window);
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
@@ -2384,6 +2401,24 @@ pub fn run() {
 // ============================================================
 // 应用退出清理
 // ============================================================
+
+/// 退出清理总看门狗上限：防止代理停止或 Live 配置恢复卡死导致应用无法退出。
+const EXIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn run_exit_cleanup_with_timeout<F>(timeout: std::time::Duration, cleanup: F) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    if tokio::time::timeout(timeout, cleanup).await.is_ok() {
+        true
+    } else {
+        log::warn!(
+            "应用退出清理超过 {} 秒仍未完成，已触发看门狗超时并跳过剩余清理",
+            timeout.as_secs()
+        );
+        false
+    }
+}
 
 /// 应用退出前的清理工作
 ///
@@ -2999,6 +3034,20 @@ mod tests {",
         assert_eq!(
             classify_exit_request(Some(1)),
             ExitRequestAction::CleanupAndExit
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_cleanup_watchdog_bounds_hung_cleanup_and_passes_fast_cleanup() {
+        assert!(
+            super::run_exit_cleanup_with_timeout(std::time::Duration::from_secs(1), async {}).await
+        );
+        assert!(
+            !super::run_exit_cleanup_with_timeout(
+                std::time::Duration::from_millis(30),
+                std::future::pending::<()>(),
+            )
+            .await
         );
     }
 

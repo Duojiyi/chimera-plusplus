@@ -82,6 +82,18 @@ pub(crate) fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<Pa
     homes
 }
 
+// Adapted from openai/codex codex-rs/core/src/config/mod.rs &
+// codex-rs/state/src/sqlite.rs (`SqliteConfig::with_local_logs_home`) (Apache-2.0, modified)
+/// Resolve every candidate SQLite home for session deletion, including
+/// `log_dir` from `config.toml` where Codex places `logs_2.sqlite` when set.
+pub(crate) fn codex_runtime_db_homes(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
+    let mut homes = codex_sqlite_homes(config_dir, config_text);
+    if let Some(log_dir) = log_dir_from_codex_config(config_dir, config_text) {
+        push_unique_path(&mut homes, log_dir);
+    }
+    homes
+}
+
 /// Resolve every candidate `state_5.sqlite` path, one per SQLite home.
 pub(crate) fn codex_state_db_paths(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
     codex_sqlite_homes(config_dir, config_text)
@@ -155,6 +167,20 @@ fn sqlite_home_from_codex_config(config_text: &str) -> Option<PathBuf> {
         return None;
     }
     Some(resolve_user_path(raw))
+}
+
+fn log_dir_from_codex_config(config_dir: &Path, config_text: &str) -> Option<PathBuf> {
+    let doc = config_text.parse::<DocumentMut>().ok()?;
+    let raw = doc.get("log_dir")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = resolve_user_path(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    })
 }
 
 fn sqlite_home_from_env() -> Option<PathBuf> {
@@ -261,5 +287,51 @@ mod tests {
             .unwrap();
         assert_eq!(id, "t1");
         drop(writer);
+    }
+
+    #[test]
+    fn runtime_db_homes_include_log_dir_without_affecting_state_db_paths() {
+        let temp = tempdir().expect("tempdir");
+        let sqlite_home = temp.path().join("sqlite-home");
+        let log_dir = temp.path().join("custom-logs");
+        let config_text = format!(
+            "sqlite_home = '{}'\nlog_dir = '{}'\n",
+            sqlite_home.display(),
+            log_dir.display()
+        );
+
+        assert_eq!(
+            codex_runtime_db_homes(temp.path(), &config_text),
+            vec![
+                temp.path().to_path_buf(),
+                sqlite_home.clone(),
+                log_dir.clone()
+            ]
+        );
+        // `state_5.sqlite` never lives in `log_dir`, so state DB paths stay focused.
+        assert_eq!(
+            codex_state_db_paths(temp.path(), &config_text),
+            vec![
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+                sqlite_home.join(CODEX_STATE_DB_FILENAME),
+            ]
+        );
+
+        // Relative `log_dir` resolves under `config_dir`.
+        assert_eq!(
+            codex_runtime_db_homes(temp.path(), "log_dir = 'rel-logs'\n"),
+            vec![temp.path().to_path_buf(), temp.path().join("rel-logs")]
+        );
+
+        // Deduplicates when `log_dir` matches `config_dir` or is blank.
+        let same = format!("log_dir = '{}'\n", temp.path().display());
+        assert_eq!(
+            codex_runtime_db_homes(temp.path(), &same),
+            vec![temp.path().to_path_buf()]
+        );
+        assert_eq!(
+            codex_runtime_db_homes(temp.path(), "log_dir = '   '\n"),
+            vec![temp.path().to_path_buf()]
+        );
     }
 }

@@ -483,8 +483,16 @@ fn scan_existing_codex_history_provider_ids(
     ids
 }
 
-/// Codex's own local-model providers.
-const CODEX_BUILTIN_PROVIDER_IDS: &[&str] = &["ollama", "lmstudio", "oss", "amazon-bedrock"];
+/// Codex's own built-in model providers (local and cloud built-ins).
+/// Adapted from openai/codex `codex-rs/model-provider-info/src/lib.rs` (Apache-2.0).
+const CODEX_BUILTIN_PROVIDER_IDS: &[&str] = &[
+    "ollama",
+    "lmstudio",
+    "oss",
+    "amazon-bedrock",
+    "amazon-bedrock-runtime",
+    "gcp",
+];
 
 /// Provider ids whose history this recovery must leave alone: Codex's built-ins
 /// plus every provider table and profile provider defined in `config.toml`.
@@ -2647,6 +2655,9 @@ base_url = "https://proxy.example/v1"
             "profile-only",
             "ollama",
             "lmstudio",
+            "amazon-bedrock",
+            "amazon-bedrock-runtime",
+            "gcp",
         ] {
             fs::write(
                 session_dir.join(format!("{provider_id}.jsonl")),

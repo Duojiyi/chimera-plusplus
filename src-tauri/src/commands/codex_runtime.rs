@@ -492,8 +492,7 @@ fn process_install_mode(source: &str) -> String {
 fn codex_is_running(installed: &codex_win_engine::InstalledWindowsCodex) -> Result<bool, String> {
     let root = Path::new(&installed.path);
     if installed.source == "portable" {
-        let exe = portable_app_exe(root)?;
-        return portable_is_running(&exe);
+        return portable_is_running(root);
     }
     codex_win_engine::codex_running_for_root(root)
         .map_err(|error| format!("无法读取 Codex 进程状态: {error}"))
@@ -1081,19 +1080,78 @@ fn direct_portable_command(
     Ok(command)
 }
 
+// Adapted from Wangnov/Codex-App-Manager c8999c36 (MIT):
+// Launch portable Codex with USERPROFILE as cwd when available so user
+// artifacts are not written into the portable installation directory.
+fn portable_launch_working_dir_from(
+    userprofile: Option<std::ffi::OsString>,
+    fallback: &Path,
+) -> PathBuf {
+    userprofile
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+fn portable_launch_working_dir(fallback: &Path) -> PathBuf {
+    portable_launch_working_dir_from(std::env::var_os("USERPROFILE"), fallback)
+}
+
+const LOOPBACK_NO_PROXY_ENTRIES: &[&str] = &["127.0.0.1", "localhost", "::1"];
+
+/// Merge loopback bypass entries into existing `NO_PROXY`/`no_proxy` values
+/// without dropping user-configured exclusions so Codex reaches Chimera++'s
+/// local proxy takeover even when a Windows system HTTP proxy is enabled.
+fn merge_loopback_no_proxy(existing_upper: Option<&str>, existing_lower: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = trimmed.trim_start_matches('[').trim_end_matches(']');
+        let already = entries.iter().any(|existing| {
+            let existing_norm = existing.trim_start_matches('[').trim_end_matches(']');
+            existing_norm.eq_ignore_ascii_case(normalized)
+        });
+        if !already {
+            entries.push(trimmed.to_string());
+        }
+    };
+    for source in [existing_upper, existing_lower].into_iter().flatten() {
+        for item in source.split(',') {
+            push_unique(item);
+        }
+    }
+    for required in LOOPBACK_NO_PROXY_ENTRIES {
+        push_unique(required);
+    }
+    entries.join(",")
+}
+
+fn apply_loopback_no_proxy(command: &mut Command) {
+    let existing_upper = std::env::var("NO_PROXY").ok();
+    let existing_lower = std::env::var("no_proxy").ok();
+    let merged = merge_loopback_no_proxy(existing_upper.as_deref(), existing_lower.as_deref());
+    command.env("NO_PROXY", &merged).env("no_proxy", &merged);
+}
+
 fn configure_portable_command(
     program: impl AsRef<std::ffi::OsStr>,
     working_dir: &Path,
     codex_home: &Path,
     options: codex_win_engine::LaunchOptions<'_>,
 ) -> Command {
+    let launch_dir = portable_launch_working_dir(working_dir);
     let mut command = Command::new(program);
     command
-        .current_dir(working_dir)
+        .current_dir(&launch_dir)
         .env("CODEX_HOME", codex_home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    apply_loopback_no_proxy(&mut command);
     if options.disable_codex_self_updates {
         command.env("CODEX_SPARKLE_ENABLED", "false");
     }
@@ -1161,7 +1219,9 @@ enum StartupVerdict {
     },
 }
 
-const STARTUP_BUDGET: Duration = Duration::from_secs(30);
+// Extended startup budget (adapted from Wangnov/Codex-App-Manager 82887d87, MIT)
+// to accommodate cold Electron launches and in-root self-relaunch handoffs.
+const STARTUP_BUDGET: Duration = Duration::from_secs(90);
 const STARTUP_STABLE_FOR: Duration = Duration::from_secs(3);
 const STARTUP_POLL: Duration = Duration::from_millis(250);
 
@@ -1170,7 +1230,7 @@ const STARTUP_EXITED_MESSAGE: &str =
     "Codex 启动后立即退出。请在“Codex 管理”中运行诊断，必要时执行“修复”。";
 const STARTUP_NOT_STARTED_MESSAGE: &str =
     "Codex 没有启动起来。请在“Codex 管理”中运行诊断，必要时执行“修复”。";
-const STARTUP_SLOW_NOTICE: &str = "Codex 已经启动，但 30 秒内还没有出现稳定的主窗口，可能仍在加载。请稍候查看 Codex 窗口；一直没有出现时，请在“Codex 管理”中运行诊断。";
+const STARTUP_SLOW_NOTICE: &str = "Codex 已经启动，但 90 秒内还没有出现稳定的主窗口，可能仍在加载。请稍候查看 Codex 窗口；一直没有出现时，请在“Codex 管理”中运行诊断。";
 
 /// The startup decision, free of clocks and processes so it can be tested.
 /// A dialog fails at once; a main window must stay up for `stable_for`;
@@ -1269,14 +1329,29 @@ fn portable_app_exe(root: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "找不到 Codex 便携版主程序，请检查安装目录".to_string())
 }
 
+// Adapted from Wangnov/Codex-App-Manager 81347979 (MIT):
+// Match any desktop GUI entry (`ChatGPT.exe` / `Codex.exe`) directly under
+// `root` or `root\app` so Electron in-root self-relaunch handoffs stay tracked,
+// while excluding bundled `resources\codex.exe` CLI and sandbox helper services.
 #[cfg(any(windows, test))]
-fn matches_portable_image(candidate: &Path, expected: &Path) -> bool {
-    normalized_windows_path(candidate) == normalized_windows_path(expected)
+fn matches_portable_app_entry(candidate: &Path, root: &Path) -> bool {
+    let candidate = normalized_windows_path(candidate);
+    let root = normalized_windows_path(root);
+    if candidate.is_empty() || root.is_empty() {
+        return false;
+    }
+    let Some(suffix) = candidate.strip_prefix(&root) else {
+        return false;
+    };
+    matches!(
+        suffix,
+        r"\chatgpt.exe" | r"\codex.exe" | r"\app\chatgpt.exe" | r"\app\codex.exe"
+    )
 }
 
 #[cfg(windows)]
 mod portable_process {
-    use super::{matches_portable_image, Path};
+    use super::{matches_portable_app_entry, Path};
     use std::{
         ffi::OsString,
         os::windows::{
@@ -1298,6 +1373,11 @@ mod portable_process {
         // ERROR_INVALID_PARAMETER (87), ERROR_GEN_FAILURE (31), ERROR_PARTIAL_COPY (299):
         // commonly returned when a process exits between snapshot and image query.
         matches!(error.raw_os_error(), Some(87 | 31 | 299))
+    }
+
+    fn is_portable_app_exe_name(name: &std::ffi::OsStr) -> bool {
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        matches!(lower.as_str(), "chatgpt.exe" | "codex.exe")
     }
 
     pub(super) fn image_path(pid: u32) -> std::io::Result<Option<std::path::PathBuf>> {
@@ -1327,12 +1407,12 @@ mod portable_process {
         Ok(Some(OsString::from_wide(&buffer[..size as usize]).into()))
     }
 
-    fn image_matches(pid: u32, exe: &Path) -> std::io::Result<bool> {
-        Ok(image_path(pid)?.is_some_and(|image| matches_portable_image(&image, exe)))
+    fn image_matches_root(pid: u32, root: &Path) -> std::io::Result<bool> {
+        Ok(image_path(pid)?.is_some_and(|image| matches_portable_app_entry(&image, root)))
     }
 
-    pub(super) fn matching_pids(exe: &Path) -> Result<Vec<u32>, String> {
-        fn snapshot(snapshot: HANDLE, exe: &Path) -> std::io::Result<Vec<u32>> {
+    pub(super) fn matching_pids_in_root(root: &Path) -> Result<Vec<u32>, String> {
+        fn snapshot(snapshot: HANDLE, root: &Path) -> std::io::Result<Vec<u32>> {
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
@@ -1346,11 +1426,8 @@ mod portable_process {
                     .position(|&unit| unit == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = OsString::from_wide(&entry.szExeFile[..length]);
-                if exe.file_name().is_some_and(|exe_name| {
-                    name.to_string_lossy().to_lowercase()
-                        == exe_name.to_string_lossy().to_lowercase()
-                }) {
-                    if let Ok(true) = image_matches(entry.th32ProcessID, exe) {
+                if is_portable_app_exe_name(&name) {
+                    if let Ok(true) = image_matches_root(entry.th32ProcessID, root) {
                         pids.push(entry.th32ProcessID);
                     }
                 }
@@ -1364,13 +1441,13 @@ mod portable_process {
                 return Err(std::io::Error::last_os_error());
             }
             let _snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-            snapshot(raw, exe)
+            snapshot(raw, root)
         })();
         result.map_err(|error| format!("无法读取 Codex 进程列表：{error}"))
     }
 
-    pub(super) fn running(exe: &Path) -> Result<bool, String> {
-        fn snapshot(snapshot: HANDLE, exe: &Path) -> std::io::Result<bool> {
+    pub(super) fn running_in_root(root: &Path) -> Result<bool, String> {
+        fn snapshot(snapshot: HANDLE, root: &Path) -> std::io::Result<bool> {
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
@@ -1384,11 +1461,8 @@ mod portable_process {
                     .position(|&unit| unit == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = OsString::from_wide(&entry.szExeFile[..length]);
-                if exe.file_name().is_some_and(|exe_name| {
-                    name.to_string_lossy().to_lowercase()
-                        == exe_name.to_string_lossy().to_lowercase()
-                }) {
-                    match image_matches(entry.th32ProcessID, exe) {
+                if is_portable_app_exe_name(&name) {
+                    match image_matches_root(entry.th32ProcessID, root) {
                         Ok(true) => return Ok(true),
                         Ok(false) => {}
                         Err(error) => probe_error = Some(error),
@@ -1408,30 +1482,31 @@ mod portable_process {
                 return Err(std::io::Error::last_os_error());
             }
             let _snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-            snapshot(raw, exe)
+            snapshot(raw, root)
         })();
         result.map_err(|error| format!("无法读取 Codex 进程状态：{error}"))
     }
 }
 
-fn portable_is_running(exe: &Path) -> Result<bool, String> {
+fn portable_is_running(root: &Path) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        portable_process::running(exe)
+        portable_process::running_in_root(root)
     }
     #[cfg(not(windows))]
     {
-        let _ = exe;
+        let _ = root;
         Err("Codex 进程检查仅支持 Windows".to_string())
     }
 }
 
-/// A portable launcher owns one specific payload, while an MSIX app owns
-/// its package directory and can run a payload in a nested directory.
+/// A portable install owns any desktop GUI entry (`ChatGPT.exe` / `Codex.exe`
+/// directly under its root or `app\`), while an MSIX app owns its entire
+/// package directory.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 enum StartupImage<'a> {
-    PortableExe(&'a Path),
+    PortableRoot(&'a Path),
     MsixRoot(&'a Path),
 }
 
@@ -1439,7 +1514,7 @@ enum StartupImage<'a> {
 impl StartupImage<'_> {
     fn owns_image(self, image: &Path) -> bool {
         match self {
-            Self::PortableExe(exe) => matches_portable_image(image, exe),
+            Self::PortableRoot(root) => matches_portable_app_entry(image, root),
             Self::MsixRoot(root) => path_within_root(image, root),
         }
     }
@@ -1503,7 +1578,7 @@ fn visit_codex_windows(
 fn codex_startup_probe(target: StartupImage<'_>) -> Result<StartupProbe, String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let running = match target {
-        StartupImage::PortableExe(exe) => portable_is_running(exe)?,
+        StartupImage::PortableRoot(root) => portable_is_running(root)?,
         StartupImage::MsixRoot(root) => codex_win_engine::codex_running_for_root(root)
             .map_err(|error| format!("无法读取 Codex 进程状态：{error}"))?,
     };
@@ -1547,8 +1622,9 @@ fn launch_portable_with_codex_home(
     codex_home: &Path,
     options: codex_win_engine::LaunchOptions<'_>,
 ) -> Result<LaunchReport, String> {
+    let root = Path::new(&target.installed.path);
     let (mut command, layout) = prepare_portable_launch(target, codex_home, options)?;
-    let exe = portable_app_exe(Path::new(&target.installed.path))?;
+    let _ = portable_app_exe(root)?;
     let mut launcher = command
         .spawn()
         .map_err(|error| format!("Codex 免安装版启动失败: {error}"))?;
@@ -1557,7 +1633,7 @@ fn launch_portable_with_codex_home(
         wait_for_portable_launcher(&mut launcher, launcher_deadline)?;
     }
     let verdict = wait_for_startup(|| {
-        let probe = codex_startup_probe(StartupImage::PortableExe(&exe))?;
+        let probe = codex_startup_probe(StartupImage::PortableRoot(root))?;
         // With CDP the renderer must also be attachable, or skin and model
         // injection would silently miss this instance.
         let renderer_pending = probe == StartupProbe::MainWindow
@@ -1596,14 +1672,10 @@ fn wait_for_portable_launcher(
     }
 }
 
-fn launch_msix_with_codex_home(
+fn build_msix_launch_command(
     codex_home: &Path,
     options: codex_win_engine::LaunchOptions<'_>,
-) -> Result<(), String> {
-    if options.remote_debugging_port.is_some() {
-        return Err("MSIX 启动暂不支持通过环境注入远程调试参数".to_string());
-    }
-
+) -> Command {
     // Shell activation normally happens in a separate process and therefore
     // cannot see a temporary Rust-side environment change. Start the shell
     // activation from PowerShell with CODEX_HOME explicitly present so the
@@ -1631,6 +1703,7 @@ Start-Process ("shell:AppsFolder\" + $pkg.PackageFamilyName + "!" + $id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    apply_loopback_no_proxy(&mut command);
     if options.disable_codex_self_updates {
         command.env("CODEX_SPARKLE_ENABLED", "false");
     }
@@ -1640,6 +1713,18 @@ Start-Process ("shell:AppsFolder\" + $pkg.PackageFamilyName + "!" + $id)
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    command
+}
+
+fn launch_msix_with_codex_home(
+    codex_home: &Path,
+    options: codex_win_engine::LaunchOptions<'_>,
+) -> Result<(), String> {
+    if options.remote_debugging_port.is_some() {
+        return Err("MSIX 启动暂不支持通过环境注入远程调试参数".to_string());
+    }
+
+    let command = build_msix_launch_command(codex_home, options);
 
     let output = crate::process_utils::output_with_timeout(
         command,
@@ -1676,7 +1761,10 @@ pub(crate) fn launch_codex_with_config(
     match launch_codex_checked(target, options)?.verdict {
         StartupVerdict::Ready => Ok(()),
         StartupVerdict::Slow => {
-            log::warn!("Codex 已启动但 30 秒内未出现稳定主窗口，按已启动处理");
+            log::warn!(
+                "Codex 已启动但 {} 秒内未出现稳定主窗口，按已启动处理",
+                STARTUP_BUDGET.as_secs()
+            );
             Ok(())
         }
         StartupVerdict::Failed { message, .. } => Err(message),
@@ -1813,14 +1901,15 @@ pub(crate) fn close_codex_for_restart(
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-            let exe = portable_app_exe(Path::new(&installed.path))?;
+            let root = Path::new(&installed.path);
+            let _ = portable_app_exe(root)?;
             // Include hidden ownerless windows so tray-minimized portable Codex receives WM_CLOSE.
-            visit_codex_windows(StartupImage::PortableExe(&exe), true, |hwnd| {
+            visit_codex_windows(StartupImage::PortableRoot(root), true, |hwnd| {
                 unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             })?;
             // Wait up to 10s for graceful shutdown before falling back to path-pinned termination.
             if !wait_for_codex_stopped_for(installed, 40)? {
-                for pid in portable_process::matching_pids(&exe)? {
+                for pid in portable_process::matching_pids_in_root(root)? {
                     crate::process_utils::terminate_process_tree(pid);
                 }
                 if !wait_for_codex_stopped_for(installed, 80)? {
@@ -4350,10 +4439,26 @@ mod tests {
             command.get_program(),
             root.join("LaunchCodex.exe").as_os_str()
         );
-        assert_eq!(command.get_current_dir(), Some(root));
+        let expected_cwd = super::portable_launch_working_dir(root);
+        assert_eq!(command.get_current_dir(), Some(expected_cwd.as_path()));
         assert!(command
             .get_envs()
             .any(|(key, value)| { key == "CODEX_HOME" && value == Some(home.as_os_str()) }));
+        let no_proxy = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                key.eq_ignore_ascii_case("NO_PROXY")
+                    .then(|| value.and_then(|v| v.to_str()).unwrap_or_default())
+            })
+            .expect("NO_PROXY should be injected");
+        for required in ["127.0.0.1", "localhost", "::1"] {
+            assert!(
+                no_proxy
+                    .split(',')
+                    .any(|entry| entry.eq_ignore_ascii_case(required)),
+                "NO_PROXY missing {required}: {no_proxy}"
+            );
+        }
         assert!(command.get_envs().any(|(key, value)| {
             key == "CODEX_SPARKLE_ENABLED" && value == Some(std::ffi::OsStr::new("false"))
         }));
@@ -4507,17 +4612,111 @@ mod tests {
     }
 
     #[test]
-    fn startup_probe_matches_msix_package_and_portable_payload_differently() {
+    fn startup_probe_matches_msix_package_and_portable_root_differently() {
         use super::StartupImage;
 
         let package = Path::new(r"C:\Program Files\WindowsApps\OpenAI.Codex_123");
         let payload = package.join("app").join("Codex.exe");
+        let relaunched = package.join("app").join("ChatGPT.exe");
+        let root_entry = package.join("ChatGPT.exe");
+        let bundled_cli = package.join("app").join("resources").join("codex.exe");
         let other = Path::new(r"C:\Program Files\WindowsApps\OpenAI.Codex_1234\app\Codex.exe");
+
         assert!(StartupImage::MsixRoot(package).owns_image(&payload));
+        assert!(StartupImage::MsixRoot(package).owns_image(&bundled_cli));
         assert!(!StartupImage::MsixRoot(package).owns_image(other));
-        assert!(!StartupImage::PortableExe(package).owns_image(&payload));
-        assert!(StartupImage::PortableExe(&payload).owns_image(&payload));
-        assert!(!StartupImage::PortableExe(&payload).owns_image(other));
+
+        assert!(StartupImage::PortableRoot(package).owns_image(&payload));
+        assert!(StartupImage::PortableRoot(package).owns_image(&relaunched));
+        assert!(StartupImage::PortableRoot(package).owns_image(&root_entry));
+        assert!(!StartupImage::PortableRoot(package).owns_image(&bundled_cli));
+        assert!(!StartupImage::PortableRoot(package).owns_image(other));
+    }
+
+    #[test]
+    fn portable_launch_working_dir_prefers_existing_userprofile_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let fallback = dir.path().join("portable");
+        std::fs::create_dir(&fallback).unwrap();
+
+        assert_eq!(
+            super::portable_launch_working_dir_from(
+                Some(profile.as_os_str().to_owned()),
+                &fallback
+            ),
+            profile
+        );
+        assert_eq!(
+            super::portable_launch_working_dir_from(
+                Some(dir.path().join("missing").into_os_string()),
+                &fallback
+            ),
+            fallback
+        );
+        assert_eq!(
+            super::portable_launch_working_dir_from(Some(std::ffi::OsString::new()), &fallback),
+            fallback
+        );
+        assert_eq!(
+            super::portable_launch_working_dir_from(None, &fallback),
+            fallback
+        );
+    }
+
+    #[test]
+    fn loopback_no_proxy_merges_and_preserves_existing_entries() {
+        assert_eq!(
+            super::merge_loopback_no_proxy(None, None),
+            "127.0.0.1,localhost,::1"
+        );
+        assert_eq!(
+            super::merge_loopback_no_proxy(
+                Some("*.corp.internal, LOCALHOST, [::1]"),
+                Some("10.0.0.0/8, *.corp.internal")
+            ),
+            "*.corp.internal,LOCALHOST,[::1],10.0.0.0/8,127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn msix_launch_command_injects_loopback_no_proxy_and_codex_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = super::build_msix_launch_command(
+            dir.path(),
+            codex_win_engine::LaunchOptions {
+                disable_codex_self_updates: true,
+                ..Default::default()
+            },
+        );
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CODEX_HOME" && value == Some(dir.path().as_os_str())));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == "CODEX_SPARKLE_ENABLED" && value == Some(std::ffi::OsStr::new("false"))
+        }));
+        let no_proxy = command
+            .get_envs()
+            .find_map(|(key, value)| {
+                key.eq_ignore_ascii_case("NO_PROXY")
+                    .then(|| value.and_then(|v| v.to_str()).unwrap_or_default())
+            })
+            .expect("MSIX command must set NO_PROXY");
+        for required in ["127.0.0.1", "localhost", "::1"] {
+            assert!(
+                no_proxy
+                    .split(',')
+                    .any(|entry| entry.eq_ignore_ascii_case(required)),
+                "MSIX NO_PROXY missing {required}: {no_proxy}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_budget_covers_extended_cold_start_window() {
+        assert!(super::STARTUP_BUDGET >= std::time::Duration::from_secs(60));
+        assert!(super::STARTUP_BUDGET <= std::time::Duration::from_secs(120));
     }
 
     #[test]
@@ -4828,7 +5027,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(command.get_program(), exe.as_os_str());
-            assert_eq!(command.get_current_dir(), exe.parent());
+            let expected_cwd = super::portable_launch_working_dir(exe.parent().unwrap());
+            assert_eq!(command.get_current_dir(), Some(expected_cwd.as_path()));
             assert!(command
                 .get_envs()
                 .any(|(key, value)| key == "CODEX_HOME" && value == Some(codex_home.as_os_str())));
@@ -4867,18 +5067,32 @@ mod tests {
     }
 
     #[test]
-    fn portable_process_matching_is_exact_even_inside_the_selected_directory() {
-        let payload = Path::new(r"E:\Apps\Codex\app\ChatGPT.exe");
-        assert!(super::matches_portable_image(
-            Path::new(r"\\?\e:\apps\Codex\app\CHATGPT.exe"),
-            payload,
-        ));
+    fn portable_process_matching_tracks_in_root_self_relaunch_and_excludes_cli() {
+        let root = Path::new(r"E:\Apps\Codex");
+        for matched in [
+            r"\\?\e:\apps\Codex\app\CHATGPT.exe",
+            r"E:\Apps\Codex\app\Codex.exe",
+            r"E:\Apps\Codex\ChatGPT.exe",
+            r"E:\Apps\Codex\Codex.exe",
+        ] {
+            assert!(
+                super::matches_portable_app_entry(Path::new(matched), root),
+                "expected match for {matched}"
+            );
+        }
         for other in [
             r"E:\Apps\Codex\app\unrelated.exe",
-            r"E:\Apps\Codex\ChatGPT.exe",
+            r"E:\Apps\Codex\resources\codex.exe",
+            r"E:\Apps\Codex\app\resources\codex.exe",
+            r"E:\Apps\Codex\app\resources\codex-windows-sandbox-service.exe",
+            r"E:\Apps\Codex\nested\app\ChatGPT.exe",
+            r"E:\Apps\Codex2\app\ChatGPT.exe",
             r"E:\Apps\Other\app\ChatGPT.exe",
         ] {
-            assert!(!super::matches_portable_image(Path::new(other), payload));
+            assert!(
+                !super::matches_portable_app_entry(Path::new(other), root),
+                "expected no match for {other}"
+            );
         }
     }
 

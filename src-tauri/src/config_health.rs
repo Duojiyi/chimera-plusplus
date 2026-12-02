@@ -15,12 +15,15 @@ use toml_edit::{ImDocument, Item, Key, Table, TableLike};
 
 const CONFIG: &str = "config.toml";
 const AUTH: &str = "auth.json";
-const BUILTIN_PROVIDERS: [&str; 5] = [
+// Built-in providers from openai/codex `codex-rs/model-provider-info/src/lib.rs`
+// (Apache-2.0; `"gcp"` added in rust-v0.165.0 #56265).
+const BUILTIN_PROVIDERS: [&str; 6] = [
     "openai",
     "ollama",
     "lmstudio",
     "amazon-bedrock",
     "amazon-bedrock-runtime",
+    "gcp",
 ];
 
 #[derive(Debug, Serialize)]
@@ -1079,8 +1082,29 @@ mod tests {
         let config = dir.path().join("config.toml");
         let auth = dir.path().join("auth.json");
         std::fs::write(&auth, "{}").unwrap();
-        std::fs::write(&config, "model_provider = 'openai'").unwrap();
-        assert!(check_paths(&config, &auth).issues.is_empty());
+        for builtin in [
+            "openai",
+            "ollama",
+            "lmstudio",
+            "amazon-bedrock",
+            "amazon-bedrock-runtime",
+            "gcp",
+        ] {
+            std::fs::write(&config, format!("model_provider = '{builtin}'\n")).unwrap();
+            assert!(
+                check_paths(&config, &auth).issues.is_empty(),
+                "built-in provider '{builtin}' should not be reported missing"
+            );
+            std::fs::write(
+                &config,
+                format!("[profiles.work]\nmodel_provider = '{builtin}'\n"),
+            )
+            .unwrap();
+            assert!(
+                check_paths(&config, &auth).issues.is_empty(),
+                "built-in profile provider '{builtin}' should not be reported missing"
+            );
+        }
     }
 
     fn checked(text: &str) -> (HealthReport, String) {

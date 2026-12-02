@@ -392,7 +392,9 @@ pub(crate) fn inherit_legacy_codex_line_preferences(
     }
     fn inherit(target: &mut dyn TableLike, source: &dyn TableLike) -> bool {
         let mut changed = false;
-        for &key in LINE_OWNED_ROOT_KEYS {
+        // Include deprecated line-owned keys here only so legacy v2.7 common-snippet
+        // migration stays lossless on historical rows; live projection strips them.
+        for &key in LINE_OWNED_ROOT_KEYS.iter().chain(DEPRECATED_LINE_ROOT_KEYS) {
             if matches!(
                 key,
                 "model_provider"
@@ -569,7 +571,6 @@ pub(crate) const LINE_OWNED_ROOT_KEYS: &[&str] = &[
     "model_supports_reasoning_summaries",
     "model_catalog_json",
     "service_tier",
-    "disable_response_storage",
     "plan_mode_reasoning_effort",
     "model_auto_compact_token_limit_scope",
     "model_post_turn_compact_threshold_percent",
@@ -578,6 +579,13 @@ pub(crate) const LINE_OWNED_ROOT_KEYS: &[&str] = &[
     "wire_api",
     "requires_openai_auth",
 ];
+
+/// Deprecated line-owned root keys removed from Codex (`disable_response_storage`
+/// was dropped in Codex 0.167+; Codex always sends `store: false`).
+/// Adapted from farion1231/cc-switch `5f2f527d` (MIT): no longer projected onto
+/// live `config.toml` or backfilled into outgoing lines, but still stripped from
+/// live on switch and still rejected/stripped from common snippets.
+pub(crate) const DEPRECATED_LINE_ROOT_KEYS: &[&str] = &["disable_response_storage"];
 
 /// ① nested paths a line owns inside tables that otherwise stay ④ local
 /// shared: only these keys follow the line, sibling keys in the same table
@@ -765,6 +773,7 @@ pub(crate) fn canonical_toml_item(item: &Item) -> Option<String> {
 /// Permission and proxy-feature keys remain valid shared user choices.
 fn common_snippet_root_is_forbidden(root: &str) -> bool {
     LINE_OWNED_ROOT_KEYS.contains(&root)
+        || DEPRECATED_LINE_ROOT_KEYS.contains(&root)
         || ROUTE_CREDENTIAL_ROOT_KEYS.contains(&root)
         || EXECUTION_ROOT_KEYS.contains(&root)
         || matches!(root, "model_providers" | "mcp")
@@ -899,6 +908,11 @@ pub fn project_codex_line_onto_live(
                 out.remove(key);
             }
         }
+    }
+    // Adapted from farion1231/cc-switch `5f2f527d` (MIT): always clear stale
+    // deprecated keys from live `config.toml` and never write them back.
+    for key in DEPRECATED_LINE_ROOT_KEYS {
+        out.remove(key);
     }
 
     let line_tables: Vec<(String, Item)> = line
@@ -1133,6 +1147,7 @@ mod tests {
     fn legacy_common_sanitizer_matches_validator_ownership() {
         for key in LINE_OWNED_ROOT_KEYS
             .iter()
+            .chain(DEPRECATED_LINE_ROOT_KEYS.iter())
             .chain(ROUTE_CREDENTIAL_ROOT_KEYS.iter())
             .chain(EXECUTION_ROOT_KEYS.iter())
             .copied()
@@ -1547,6 +1562,7 @@ requires_openai_auth = true
         let projected_roots = ["model_providers", "mcp"];
         for key in LINE_OWNED_ROOT_KEYS
             .iter()
+            .chain(DEPRECATED_LINE_ROOT_KEYS)
             .chain(ROUTE_CREDENTIAL_ROOT_KEYS)
             .chain(EXECUTION_ROOT_KEYS)
             .chain(&projected_roots)
@@ -2461,5 +2477,57 @@ command = "from-line"
             canonical_toml_item(a.get("s").unwrap()),
             canonical_toml_item(c.get("s").unwrap())
         );
+    }
+
+    #[test]
+    fn disable_response_storage_is_not_projected_or_backfilled_and_is_cleared_from_live() {
+        let live_with_stale = format!("disable_response_storage = true\n{USER_LIVE}");
+        let line_with_legacy_flag = format!("disable_response_storage = true\n{RELAY_LINE}");
+
+        // Stored line carrying deprecated key must not write it into live,
+        // and stale live copies must be removed.
+        let projected =
+            project_codex_line_onto_live(&line_with_legacy_flag, &live_with_stale, false, None)
+                .unwrap();
+        let doc = parse(&projected);
+        assert!(doc.get("disable_response_storage").is_none(), "{projected}");
+        assert_eq!(doc["model"].as_str(), Some("gpt-5.5"));
+
+        // Switching to a line without it also clears any stale key from live.
+        let projected_official =
+            project_codex_line_onto_live("", &live_with_stale, true, None).unwrap();
+        assert!(
+            parse(&projected_official)
+                .get("disable_response_storage")
+                .is_none(),
+            "{projected_official}"
+        );
+
+        // Backfilling an outgoing line from live must not re-freeze the deprecated key.
+        let backfilled = codex_line_config_for_backfill(&live_with_stale, RELAY_LINE).unwrap();
+        assert!(
+            parse(&backfilled).get("disable_response_storage").is_none(),
+            "{backfilled}"
+        );
+
+        // One-time ownership report lists the deprecated key as no longer having effect.
+        assert_eq!(
+            codex_line_keys_without_effect(
+                "model = \"gpt-5.5\"\ndisable_response_storage = true\n"
+            ),
+            vec!["disable_response_storage"]
+        );
+
+        // Common snippets still reject and strip stale `disable_response_storage`.
+        assert!(validate_codex_common_snippet("disable_response_storage = true\n").is_err());
+        let (clean, report) = sanitize_codex_common_snippet_with_report(
+            "disable_response_storage = true\napproval_policy = \"on-request\"\n",
+        )
+        .unwrap();
+        assert!(!clean.contains("disable_response_storage"));
+        assert!(report
+            .stripped
+            .iter()
+            .any(|k| k == "disable_response_storage"));
     }
 }

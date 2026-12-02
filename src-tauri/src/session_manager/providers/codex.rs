@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::codex_config::{get_codex_config_dir, read_codex_config_text};
 use crate::codex_state_db::{
-    backup_sqlite_online, codex_sqlite_homes, codex_state_db_paths, CodexRuntimeDb,
+    backup_sqlite_online, codex_runtime_db_homes, codex_state_db_paths, CodexRuntimeDb,
     CODEX_STATE_DB_FILENAME,
 };
 use crate::error::AppError;
@@ -818,7 +818,7 @@ impl SessionCleanup {
             }
         };
         let current_homes = match config_text {
-            Some(text) => codex_sqlite_homes(&config_dir, &text),
+            Some(text) => codex_runtime_db_homes(&config_dir, &text),
             // With an unreadable config the external SQLite override is unknown.
             // Clean the known local stores; report the unresolved location for retry.
             None => vec![config_dir.clone()],
@@ -1774,23 +1774,53 @@ fn read_spawned_descendants(db_path: &Path, thread_id: &str) -> Result<Vec<Strin
 }
 
 // Adapted from openai/codex codex-rs/state/src/runtime/threads.rs
-// (`ThreadRelationFilter::DescendantsOf`) (Apache-2.0, modified)
-/// Every thread spawned from `thread_id`, transitively, per `thread_spawn_edges`.
+// (`ThreadRelationFilter::DescendantsOf` & `attached_thread_parent_id` lookup)
+// (Apache-2.0, modified)
+/// Every thread spawned from `thread_id` (via `thread_spawn_edges`) or
+/// attached as a side-chat (via `threads.attached_thread_parent_id`),
+/// transitively.
 fn spawned_descendants(conn: &Connection, thread_id: &str) -> rusqlite::Result<Vec<String>> {
-    if !has_column(conn, "thread_spawn_edges", "parent_thread_id")?
-        || !has_column(conn, "thread_spawn_edges", "child_thread_id")?
-    {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE subtree(id) AS (
-             SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1
-             UNION
-             SELECT edge.child_thread_id FROM thread_spawn_edges AS edge
-             JOIN subtree ON edge.parent_thread_id = subtree.id
-         )
-         SELECT id FROM subtree",
-    )?;
+    let has_spawn_edges = has_column(conn, "thread_spawn_edges", "parent_thread_id")?
+        && has_column(conn, "thread_spawn_edges", "child_thread_id")?;
+    let has_attached_parent = has_column(conn, "threads", "attached_thread_parent_id")?;
+    let sql = match (has_spawn_edges, has_attached_parent) {
+        (false, false) => return Ok(Vec::new()),
+        (true, false) => {
+            "WITH RECURSIVE subtree(id) AS (
+                 SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?1
+                 UNION
+                 SELECT edge.child_thread_id FROM thread_spawn_edges AS edge
+                 JOIN subtree ON edge.parent_thread_id = subtree.id
+             )
+             SELECT id FROM subtree"
+        }
+        (false, true) => {
+            "WITH RECURSIVE subtree(id) AS (
+                 SELECT id FROM threads WHERE attached_thread_parent_id = ?1
+                 UNION
+                 SELECT child.id FROM threads AS child
+                 JOIN subtree ON child.attached_thread_parent_id = subtree.id
+             )
+             SELECT id FROM subtree"
+        }
+        (true, true) => {
+            "WITH RECURSIVE
+             edges(parent_id, child_id) AS (
+                 SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges
+                 UNION ALL
+                 SELECT attached_thread_parent_id, id FROM threads
+                 WHERE attached_thread_parent_id IS NOT NULL
+             ),
+             subtree(id) AS (
+                 SELECT child_id FROM edges WHERE parent_id = ?1
+                 UNION
+                 SELECT edge.child_id FROM edges AS edge
+                 JOIN subtree ON edge.parent_id = subtree.id
+             )
+             SELECT id FROM subtree"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([thread_id], |row| row.get::<_, String>(0))?;
     let mut ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     // A cycle back to the root must not list the root as its own descendant.
@@ -5246,5 +5276,160 @@ mod tests {
         assert!(note.ends_with('。'), "{note}");
         assert!(!note.contains("。；") && !note.contains("。。"), "{note}");
         assert_eq!(note.matches("重试也无法清理").count(), 2, "{note}");
+    }
+
+    #[test]
+    fn delete_cascades_attached_side_chats_and_cleans_log_dir_logs_db() {
+        const SIDE_CHAT_ID: &str = "019c1111-1111-7111-8111-000000000010";
+        const NESTED_SIDE_CHAT_ID: &str = "019c1111-1111-7111-8111-000000000011";
+        const SIDE_CHAT_SPAWN_ID: &str = "019c1111-1111-7111-8111-000000000012";
+
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        let (sessions, _) = codex_home_with_sessions(config_dir);
+        let log_dir = config_dir.join("custom-logs");
+        std::fs::create_dir(&log_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!("log_dir = '{}'\n", log_dir.display()),
+        )
+        .unwrap();
+
+        create_runtime_dbs(config_dir, &[CodexRuntimeDb::State]);
+        create_runtime_dbs(&log_dir, &[CodexRuntimeDb::Logs]);
+
+        let state = Connection::open(config_dir.join(CODEX_STATE_DB_FILENAME)).unwrap();
+        state
+            .execute_batch("ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT;")
+            .unwrap();
+        // Root -> spawned CHILD_ID -> attached NESTED_SIDE_CHAT_ID
+        // Root -> attached SIDE_CHAT_ID -> spawned SIDE_CHAT_SPAWN_ID
+        // Plus cycle edge back to ROOT_ID and an unrelated OTHER_ID.
+        state
+            .execute(
+                "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'running')",
+                [ROOT_ID, CHILD_ID],
+            )
+            .unwrap();
+        state
+            .execute(
+                "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'running')",
+                [SIDE_CHAT_ID, SIDE_CHAT_SPAWN_ID],
+            )
+            .unwrap();
+        state
+            .execute(
+                "INSERT INTO threads (id, rollout_path, title, attached_thread_parent_id) VALUES (?1, 'r', 'root', ?2)",
+                [ROOT_ID, NESTED_SIDE_CHAT_ID],
+            )
+            .unwrap();
+        for (id, parent) in [
+            (CHILD_ID, None),
+            (SIDE_CHAT_ID, Some(ROOT_ID)),
+            (NESTED_SIDE_CHAT_ID, Some(CHILD_ID)),
+            (SIDE_CHAT_SPAWN_ID, None),
+            (OTHER_ID, None),
+        ] {
+            state
+                .execute(
+                    "INSERT INTO threads (id, rollout_path, title, attached_thread_parent_id) VALUES (?1, 'r', 't', ?2)",
+                    params![id, parent],
+                )
+                .unwrap();
+        }
+        let mut descendants = spawned_descendants(&state, ROOT_ID).unwrap();
+        descendants.sort();
+        let mut expected = vec![
+            CHILD_ID.to_string(),
+            SIDE_CHAT_ID.to_string(),
+            NESTED_SIDE_CHAT_ID.to_string(),
+            SIDE_CHAT_SPAWN_ID.to_string(),
+        ];
+        expected.sort();
+        assert_eq!(descendants, expected);
+        drop(state);
+
+        let logs = Connection::open(log_dir.join(CodexRuntimeDb::Logs.filename())).unwrap();
+        for id in [ROOT_ID, SIDE_CHAT_ID, NESTED_SIDE_CHAT_ID, OTHER_ID] {
+            logs.execute(
+                "INSERT INTO logs (ts, ts_nanos, level, target, thread_id) VALUES (1, 0, 'INFO', 'test', ?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        drop(logs);
+
+        let main = sessions.join(rollout_name(ROOT_ID, "jsonl"));
+        let side = sessions.join(rollout_name(SIDE_CHAT_ID, "jsonl"));
+        let nested_side = sessions.join(rollout_name(NESTED_SIDE_CHAT_ID, "jsonl"));
+        let side_spawn = sessions.join(rollout_name(SIDE_CHAT_SPAWN_ID, "jsonl"));
+        let other = sessions.join(rollout_name(OTHER_ID, "jsonl"));
+        for (path, id) in [
+            (&main, ROOT_ID),
+            (&side, SIDE_CHAT_ID),
+            (&nested_side, NESTED_SIDE_CHAT_ID),
+            (&side_spawn, SIDE_CHAT_SPAWN_ID),
+            (&other, OTHER_ID),
+        ] {
+            write_codex_session(path, id, id);
+        }
+
+        let result = delete_session(&sessions, &main, ROOT_ID).unwrap();
+        assert!(
+            result.source_deleted && !result.cleanup_pending,
+            "{:?}",
+            result.error
+        );
+        assert!(!main.exists());
+        assert!(!side.exists());
+        assert!(!nested_side.exists());
+        assert!(!side_spawn.exists());
+        assert!(other.is_file());
+
+        for id in [
+            ROOT_ID,
+            CHILD_ID,
+            SIDE_CHAT_ID,
+            NESTED_SIDE_CHAT_ID,
+            SIDE_CHAT_SPAWN_ID,
+        ] {
+            assert_eq!(
+                count_rows(config_dir, CodexRuntimeDb::State, "threads", "id", id),
+                0,
+                "thread {id} should be deleted from state_5.sqlite"
+            );
+            assert_eq!(
+                count_rows(&log_dir, CodexRuntimeDb::Logs, "logs", "thread_id", id),
+                0,
+                "logs for {id} should be deleted from log_dir/logs_2.sqlite"
+            );
+        }
+        assert_eq!(
+            count_rows(config_dir, CodexRuntimeDb::State, "threads", "id", OTHER_ID),
+            1
+        );
+        assert_eq!(
+            count_rows(
+                &log_dir,
+                CodexRuntimeDb::Logs,
+                "logs",
+                "thread_id",
+                OTHER_ID
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn spawned_descendants_handles_attached_only_schema_without_spawn_edges_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, attached_thread_parent_id TEXT);
+             INSERT INTO threads VALUES ('root', NULL), ('s1', 'root'), ('s2', 's1'), ('other', NULL);",
+        )
+        .unwrap();
+        let mut ids = spawned_descendants(&conn, "root").unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["s1".to_string(), "s2".to_string()]);
     }
 }
