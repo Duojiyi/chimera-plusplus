@@ -218,7 +218,7 @@ mod tests {
         let request = models_request(&reqwest::Client::new(), "test-token", "test-account")
             .build()
             .unwrap();
-        assert_eq!(request.url().query(), Some("client_version=0.169.0"));
+        assert_eq!(request.url().query(), Some("client_version=0.173.0"));
         assert_eq!(request.headers()["originator"], "codex_cli_rs");
         assert_eq!(request.headers()["chatgpt-account-id"], "test-account");
         assert_eq!(request.headers()["authorization"], "Bearer test-token");

@@ -46,6 +46,9 @@ pub struct RequestContext {
     /// 这里使用本地 settings 的设备级 current provider。
     /// 代理模式下如果实际使用的 provider 与此不一致，会触发切换以确保 UI 始终准确。
     pub current_provider_id: String,
+    /// 请求开始时捕获的应用路由版本，用于阻止过期的故障转移结果覆盖后续手动切换。
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    pub(crate) route_revision: u64,
     /// 请求中的模型名称
     pub request_model: String,
     /// 实际发往上游的模型名（路由接管/模型映射后的真值，forward 成功后回填）。
@@ -94,6 +97,9 @@ impl RequestContext {
         app_type_str: &'static str,
     ) -> Result<Self, ProxyError> {
         let start_time = Instant::now();
+        // Capture route revision before reading routing policy so an overlapping
+        // manual switch or failover toggle cannot stamp an old selection as current.
+        let route_revision = state.provider_router.route_revision(app_type_str);
 
         // 从数据库读取应用级代理配置（per-app）
         let app_config = state
@@ -163,6 +169,7 @@ impl RequestContext {
             provider,
             providers,
             current_provider_id,
+            route_revision,
             request_model,
             outbound_model: None,
             tag,
@@ -248,6 +255,8 @@ impl RequestContext {
             self.copilot_optimizer_config.clone(),
             max_retries,
         )
+        .failover_chain(self.app_config.auto_failover_enabled)
+        .route_revision(self.route_revision)
     }
 
     /// 获取 Provider 列表（用于故障转移）
@@ -382,6 +391,7 @@ pub(crate) mod tests {
             provider: provider("usage-provider"),
             providers: vec![provider("usage-provider")],
             current_provider_id: "usage-provider".to_string(),
+            route_revision: 0,
             request_model: "req-model".to_string(),
             outbound_model: None,
             tag: "UsageTest",

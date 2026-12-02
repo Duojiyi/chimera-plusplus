@@ -33,8 +33,9 @@ impl FailoverSwitchManager {
     ///
     /// # Returns
     /// - `Ok(true)` - 切换成功执行
-    /// - `Ok(false)` - 切换已在进行中，跳过
+    /// - `Ok(false)` - 切换已在进行中或路由版本已过期，跳过
     /// - `Err(e)` - 切换过程中发生错误
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
     pub async fn try_switch(
         &self,
         app_handle: Option<&tauri::AppHandle>,
@@ -42,7 +43,40 @@ impl FailoverSwitchManager {
         provider_id: &str,
         provider_name: &str,
     ) -> Result<bool, AppError> {
-        let switch_key = format!("{app_type}:{provider_id}");
+        self.try_switch_inner(app_handle, app_type, provider_id, provider_name, None)
+            .await
+    }
+
+    pub(crate) async fn try_switch_for_revision(
+        &self,
+        app_handle: Option<&tauri::AppHandle>,
+        app_type: &str,
+        provider_id: &str,
+        provider_name: &str,
+        route_revision: u64,
+    ) -> Result<bool, AppError> {
+        self.try_switch_inner(
+            app_handle,
+            app_type,
+            provider_id,
+            provider_name,
+            Some(route_revision),
+        )
+        .await
+    }
+
+    async fn try_switch_inner(
+        &self,
+        app_handle: Option<&tauri::AppHandle>,
+        app_type: &str,
+        provider_id: &str,
+        provider_name: &str,
+        route_revision: Option<u64>,
+    ) -> Result<bool, AppError> {
+        let switch_key = match route_revision {
+            Some(rev) => format!("{app_type}:{provider_id}:{rev}"),
+            None => format!("{app_type}:{provider_id}"),
+        };
 
         // 去重检查：如果相同切换已在进行中，跳过
         {
@@ -56,7 +90,13 @@ impl FailoverSwitchManager {
 
         // 执行切换（确保最后清理 pending 标记）
         let result = self
-            .do_switch(app_handle, app_type, provider_id, provider_name)
+            .do_switch(
+                app_handle,
+                app_type,
+                provider_id,
+                provider_name,
+                route_revision,
+            )
             .await;
 
         // 清理 pending 标记
@@ -74,6 +114,7 @@ impl FailoverSwitchManager {
         app_type: &str,
         provider_id: &str,
         provider_name: &str,
+        route_revision: Option<u64>,
     ) -> Result<bool, AppError> {
         let mut switched = false;
 
@@ -81,7 +122,7 @@ impl FailoverSwitchManager {
             if let Some(app_state) = app.try_state::<crate::store::AppState>() {
                 switched = app_state
                     .proxy_service
-                    .finish_failover_switch(app_type, provider_id)
+                    .finish_failover_switch_for_revision(app_type, provider_id, route_revision)
                     .await
                     .map_err(AppError::Message)?;
 

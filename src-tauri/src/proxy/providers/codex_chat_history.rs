@@ -11,15 +11,20 @@ const MAX_CACHED_RESPONSES: usize = 512;
 
 #[derive(Debug, Clone, Default)]
 struct CachedResponse {
+    /// Session the response was recorded under; see [`CodexChatHistoryStore`].
+    scope: String,
     calls_by_id: HashMap<String, Value>,
     call_order: Vec<String>,
 }
+
+/// `(scope, call_id)`: fallback lookups never cross sessions.
+type ScopedCallId = (String, String);
 
 #[derive(Debug, Default)]
 struct CodexChatHistoryInner {
     responses: HashMap<String, CachedResponse>,
     response_order: VecDeque<String>,
-    call_index: HashMap<String, VecDeque<String>>,
+    call_index: HashMap<ScopedCallId, VecDeque<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,13 +44,22 @@ struct CachedLookup {
 /// Some Codex flows such as subagents may omit or rewrite
 /// `previous_response_id`, so the store can also fall back to a uniquely
 /// cached `call_id`.
+///
+/// That fallback is scoped to the client session (Codex sends `session-id`).
+/// Upstreams such as Kimi TaaS number tool calls per conversation
+/// (`exec_command:0`, ...), so an unscoped index lets one session's history
+/// pick up another session's call and reasoning once its own entry is evicted
+/// or the proxy restarts. Rewriting old history that way breaks the upstream
+/// prefix cache and leaks reasoning across sessions. Requests without a client
+/// session share the empty scope.
+// Adapted from farion1231/cc-switch 38efe109 (MIT)
 #[derive(Debug, Default)]
 pub struct CodexChatHistoryStore {
     inner: RwLock<CodexChatHistoryInner>,
 }
 
 impl CodexChatHistoryStore {
-    pub async fn record_response(&self, response: &Value) -> usize {
+    pub async fn record_response(&self, response: &Value, scope: Option<&str>) -> usize {
         let Some(response_id) = response
             .get("id")
             .and_then(|value| value.as_str())
@@ -70,23 +84,28 @@ impl CodexChatHistoryStore {
         }
 
         let mut inner = self.inner.write().await;
-        inner.insert_calls(response_id, calls)
+        inner.insert_calls(scope.unwrap_or_default(), response_id, calls)
     }
 
-    async fn record_call_item(&self, response_id: Option<&str>, item: &Value) -> bool {
+    async fn record_call_item(
+        &self,
+        response_id: Option<&str>,
+        item: &Value,
+        scope: Option<&str>,
+    ) -> bool {
         let Some(call) = cached_call_item(item) else {
             return false;
         };
 
         let mut inner = self.inner.write().await;
         if let Some(response_id) = response_id.filter(|value| !value.is_empty()) {
-            inner.insert_calls(response_id, vec![call]) > 0
+            inner.insert_calls(scope.unwrap_or_default(), response_id, vec![call]) > 0
         } else {
             false
         }
     }
 
-    pub async fn enrich_request(&self, body: &mut Value) -> usize {
+    pub async fn enrich_request(&self, body: &mut Value, scope: Option<&str>) -> usize {
         let previous_response_id = body
             .get("previous_response_id")
             .and_then(|value| value.as_str())
@@ -130,7 +149,11 @@ impl CodexChatHistoryStore {
             .cloned()
             .collect::<HashSet<_>>();
         let lookup = self
-            .lookup(previous_response_id.as_deref(), &requested_call_ids)
+            .lookup(
+                previous_response_id.as_deref(),
+                scope.unwrap_or_default(),
+                &requested_call_ids,
+            )
             .await;
 
         let restore_group = lookup.restore_group(&output_call_ids, &existing_call_ids);
@@ -204,22 +227,54 @@ impl CodexChatHistoryStore {
     async fn lookup(
         &self,
         previous_response_id: Option<&str>,
+        scope: &str,
         requested_call_ids: &HashSet<String>,
     ) -> CachedLookup {
         let inner = self.inner.read().await;
-        let previous = previous_response_id.and_then(|id| inner.responses.get(id).cloned());
-        let fallback = inner.unique_fallback_calls(requested_call_ids, previous.as_ref());
+        let previous = previous_response_id.and_then(|id| inner.response(id, scope).cloned());
+        let fallback = inner.unique_fallback_calls(scope, requested_call_ids, previous.as_ref());
         CachedLookup { previous, fallback }
     }
 }
 
 impl CodexChatHistoryInner {
-    fn insert_calls(&mut self, response_id: &str, calls: Vec<(String, Value)>) -> usize {
+    /// Cached response `response_id` as seen from `scope`.
+    fn response(&self, response_id: &str, scope: &str) -> Option<&CachedResponse> {
+        self.responses
+            .get(response_id)
+            .filter(|response| response.scope == scope)
+            .or_else(|| self.responses.get(&scoped_response_key(response_id, scope)))
+    }
+
+    fn insert_calls(
+        &mut self,
+        scope: &str,
+        response_id: &str,
+        calls: Vec<(String, Value)>,
+    ) -> usize {
+        // Upstreams that omit the chat id all map to the same response id
+        // (`resp_ccswitch`); keep each session's calls under its own key.
+        let response_key = if self
+            .responses
+            .get(response_id)
+            .is_some_and(|response| response.scope != scope)
+        {
+            scoped_response_key(response_id, scope)
+        } else {
+            response_id.to_string()
+        };
+        let response_id = response_key.as_str();
         if !self.responses.contains_key(response_id) {
             self.response_order.push_back(response_id.to_string());
         }
 
-        let cached_response = self.responses.entry(response_id.to_string()).or_default();
+        let cached_response = self
+            .responses
+            .entry(response_id.to_string())
+            .or_insert_with(|| CachedResponse {
+                scope: scope.to_string(),
+                ..CachedResponse::default()
+            });
         let mut inserted_or_updated = 0usize;
         let mut indexed_call_ids = Vec::new();
         for (call_id, item) in calls {
@@ -231,7 +286,7 @@ impl CodexChatHistoryInner {
             inserted_or_updated += 1;
         }
         for call_id in indexed_call_ids {
-            self.index_call(&call_id, response_id);
+            self.index_call(scope, &call_id, response_id);
         }
 
         self.prune();
@@ -248,8 +303,11 @@ impl CodexChatHistoryInner {
         }
     }
 
-    fn index_call(&mut self, call_id: &str, response_id: &str) {
-        let response_ids = self.call_index.entry(call_id.to_string()).or_default();
+    fn index_call(&mut self, scope: &str, call_id: &str, response_id: &str) {
+        let response_ids = self
+            .call_index
+            .entry((scope.to_string(), call_id.to_string()))
+            .or_default();
         if !response_ids
             .iter()
             .any(|cached_id| cached_id == response_id)
@@ -268,6 +326,7 @@ impl CodexChatHistoryInner {
 
     fn unique_fallback_calls(
         &self,
+        scope: &str,
         requested_call_ids: &HashSet<String>,
         previous: Option<&CachedResponse>,
     ) -> CachedResponse {
@@ -276,14 +335,18 @@ impl CodexChatHistoryInner {
             if previous.is_some_and(|response| response.calls_by_id.contains_key(call_id)) {
                 continue;
             }
-            if let Some(item) = self.unique_call(call_id) {
+            if let Some(item) = self.unique_call(scope, call_id) {
                 selected.insert(call_id.clone(), item.clone());
             }
         }
 
         let mut fallback = CachedResponse::default();
         for response_id in &self.response_order {
-            let Some(response) = self.responses.get(response_id) else {
+            let Some(response) = self
+                .responses
+                .get(response_id)
+                .filter(|response| response.scope == scope)
+            else {
                 continue;
             };
             for call_id in &response.call_order {
@@ -296,8 +359,10 @@ impl CodexChatHistoryInner {
         fallback
     }
 
-    fn unique_call(&self, call_id: &str) -> Option<&Value> {
-        let response_ids = self.call_index.get(call_id)?;
+    fn unique_call(&self, scope: &str, call_id: &str) -> Option<&Value> {
+        let response_ids = self
+            .call_index
+            .get(&(scope.to_string(), call_id.to_string()))?;
         let mut found = None;
         for response_id in response_ids {
             let Some(item) = self
@@ -375,12 +440,30 @@ fn append_restore_group(
 pub fn record_responses_sse_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     history: Arc<CodexChatHistoryStore>,
+    scope: Option<String>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    record_responses_sse_stream_with_limit(
+        stream,
+        history,
+        scope,
+        crate::security_limits::MAX_SSE_FRAME_BYTES,
+    )
+}
+
+// Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT)
+// and scope cache entries by client session (adapted from 38efe109, MIT).
+fn record_responses_sse_stream_with_limit(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    history: Arc<CodexChatHistoryStore>,
+    scope: Option<String>,
+    max_frame_bytes: usize,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
         let mut utf8_remainder = Vec::new();
         let mut current_response_id: Option<String> = None;
 
+        let stream = crate::proxy::sse::limit_sse_frames_with_limit(stream, max_frame_bytes);
         tokio::pin!(stream);
 
         while let Some(chunk) = stream.next().await {
@@ -388,11 +471,20 @@ pub fn record_responses_sse_stream(
                 Ok(bytes) => {
                     append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
                     while let Some(block) = take_sse_block(&mut buffer) {
-                        inspect_sse_block(&block, &mut current_response_id, history.as_ref()).await;
+                        inspect_sse_block(
+                            &block,
+                            &mut current_response_id,
+                            history.as_ref(),
+                            scope.as_deref(),
+                        )
+                        .await;
                     }
                     yield Ok(bytes);
                 }
-                Err(err) => yield Err(err),
+                Err(err) => {
+                    yield Err(err);
+                    return;
+                }
             }
         }
     }
@@ -402,6 +494,7 @@ async fn inspect_sse_block(
     block: &str,
     current_response_id: &mut Option<String>,
     history: &CodexChatHistoryStore,
+    scope: Option<&str>,
 ) {
     if block.trim().is_empty() {
         return;
@@ -435,17 +528,21 @@ async fn inspect_sse_block(
         Some("response.output_item.done") => {
             if let Some(item) = value.get("item") {
                 history
-                    .record_call_item(current_response_id.as_deref(), item)
+                    .record_call_item(current_response_id.as_deref(), item, scope)
                     .await;
             }
         }
         Some("response.completed") => {
             if let Some(response) = value.get("response") {
-                history.record_response(response).await;
+                history.record_response(response, scope).await;
             }
         }
         _ => {}
     }
+}
+
+fn scoped_response_key(response_id: &str, scope: &str) -> String {
+    format!("{response_id}\u{0}{scope}")
 }
 
 fn cached_call_item(item: &Value) -> Option<(String, Value)> {
@@ -467,7 +564,7 @@ fn is_call_item_type(item_type: &str) -> bool {
     )
 }
 
-fn is_call_output_item_type(item_type: &str) -> bool {
+pub(super) fn is_call_output_item_type(item_type: &str) -> bool {
     matches!(
         item_type,
         "function_call_output" | "custom_tool_call_output" | "tool_search_output"
@@ -512,18 +609,21 @@ mod tests {
     async fn enriches_tool_output_with_cached_function_call_from_previous_response() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "read_file",
-                        "arguments": "{\"path\":\"README.md\"}",
-                        "reasoning_content": "Need to inspect the file."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"README.md\"}",
+                            "reasoning_content": "Need to inspect the file."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -537,7 +637,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 1);
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
         let input = request["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "function_call");
         assert_eq!(input[0]["reasoning_content"], "Need to inspect the file.");
@@ -548,18 +648,21 @@ mod tests {
     async fn restores_unique_call_id_without_matching_previous_response() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "read_file",
-                        "arguments": "{}",
-                        "reasoning_content": "This is the only cached call."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": "{}",
+                            "reasoning_content": "This is the only cached call."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut missing_previous = json!({
@@ -571,7 +674,7 @@ mod tests {
                 }
             ]
         });
-        assert_eq!(history.enrich_request(&mut missing_previous).await, 1);
+        assert_eq!(history.enrich_request(&mut missing_previous, None).await, 1);
         assert_eq!(missing_previous["input"][0]["type"], "function_call");
         assert_eq!(
             missing_previous["input"][0]["reasoning_content"],
@@ -589,7 +692,10 @@ mod tests {
                 }
             ]
         });
-        assert_eq!(history.enrich_request(&mut different_previous).await, 1);
+        assert_eq!(
+            history.enrich_request(&mut different_previous, None).await,
+            1
+        );
         assert_eq!(different_previous["input"][0]["type"], "function_call");
         assert_eq!(
             different_previous["input"][0]["reasoning_content"],
@@ -609,18 +715,21 @@ mod tests {
             ("resp_2", "This belongs to the second response."),
         ] {
             history
-                .record_response(&json!({
-                    "id": response_id,
-                    "output": [
-                        {
-                            "type": "function_call",
-                            "call_id": "call_1",
-                            "name": "read_file",
-                            "arguments": "{}",
-                            "reasoning_content": reasoning
-                        }
-                    ]
-                }))
+                .record_response(
+                    &json!({
+                        "id": response_id,
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_1",
+                                "name": "read_file",
+                                "arguments": "{}",
+                                "reasoning_content": reasoning
+                            }
+                        ]
+                    }),
+                    None,
+                )
                 .await;
         }
 
@@ -633,7 +742,7 @@ mod tests {
                 }
             ]
         });
-        assert_eq!(history.enrich_request(&mut missing_previous).await, 0);
+        assert_eq!(history.enrich_request(&mut missing_previous, None).await, 0);
         assert_eq!(missing_previous["input"][0]["type"], "function_call_output");
 
         let mut different_previous = json!({
@@ -646,7 +755,10 @@ mod tests {
                 }
             ]
         });
-        assert_eq!(history.enrich_request(&mut different_previous).await, 0);
+        assert_eq!(
+            history.enrich_request(&mut different_previous, None).await,
+            0
+        );
         assert_eq!(
             different_previous["input"][0]["type"],
             "function_call_output"
@@ -657,18 +769,21 @@ mod tests {
     async fn enriches_existing_function_call_missing_reasoning() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "read_file",
-                        "arguments": "{}",
-                        "reasoning_content": "Need to inspect the file."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": "{}",
+                            "reasoning_content": "Need to inspect the file."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -688,7 +803,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 1);
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
         let input = request["input"].as_array().unwrap();
         assert_eq!(input[0]["reasoning_content"], "Need to inspect the file.");
         assert_eq!(input.len(), 2);
@@ -698,18 +813,21 @@ mod tests {
     async fn enriches_existing_function_call_missing_name_and_arguments() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "read_file",
-                        "arguments": "{\"path\":\"README.md\"}",
-                        "reasoning_content": "Need to inspect the file."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"README.md\"}",
+                            "reasoning_content": "Need to inspect the file."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -727,7 +845,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 1);
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
         let input = request["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "function_call");
         assert_eq!(input[0]["name"], "read_file");
@@ -740,25 +858,28 @@ mod tests {
     async fn restores_parallel_tool_calls_as_one_assistant_group() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_1",
-                        "name": "first",
-                        "arguments": "{}",
-                        "reasoning_content": "Need both tools."
-                    },
-                    {
-                        "type": "function_call",
-                        "call_id": "call_2",
-                        "name": "second",
-                        "arguments": "{}",
-                        "reasoning_content": "Need both tools."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "first",
+                            "arguments": "{}",
+                            "reasoning_content": "Need both tools."
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_2",
+                            "name": "second",
+                            "arguments": "{}",
+                            "reasoning_content": "Need both tools."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -777,7 +898,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 2);
+        assert_eq!(history.enrich_request(&mut request, None).await, 2);
         let input = request["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "function_call");
         assert_eq!(input[0]["call_id"], "call_1");
@@ -791,39 +912,45 @@ mod tests {
     async fn restores_missing_parallel_group_after_existing_older_call_results() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_old",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_old",
-                        "name": "exec_command",
-                        "arguments": "{}",
-                        "reasoning_content": "First step."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_old",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_old",
+                            "name": "exec_command",
+                            "arguments": "{}",
+                            "reasoning_content": "First step."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
         history
-            .record_response(&json!({
-                "id": "resp_new",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_new_1",
-                        "name": "exec_command",
-                        "arguments": "{}",
-                        "reasoning_content": "Second step."
-                    },
-                    {
-                        "type": "function_call",
-                        "call_id": "call_new_2",
-                        "name": "exec_command",
-                        "arguments": "{}",
-                        "reasoning_content": "Second step."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_new",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_new_1",
+                            "name": "exec_command",
+                            "arguments": "{}",
+                            "reasoning_content": "Second step."
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_new_2",
+                            "name": "exec_command",
+                            "arguments": "{}",
+                            "reasoning_content": "Second step."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -838,7 +965,7 @@ mod tests {
         });
 
         // Two restored calls plus the older call enriched with its reasoning.
-        assert_eq!(history.enrich_request(&mut request).await, 3);
+        assert_eq!(history.enrich_request(&mut request, None).await, 3);
         let types: Vec<_> = request["input"]
             .as_array()
             .unwrap()
@@ -901,7 +1028,7 @@ mod tests {
         assert_eq!(call["extra_content"], signature);
 
         let history = CodexChatHistoryStore::default();
-        history.record_response(&response).await;
+        history.record_response(&response, None).await;
 
         // Codex replays the call without fields it does not know.
         let mut request = json!({
@@ -917,7 +1044,7 @@ mod tests {
                 {"type": "function_call_output", "call_id": "call_1", "output": "a.txt"}
             ]
         });
-        assert_eq!(history.enrich_request(&mut request).await, 1);
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
         assert_eq!(request["input"][1]["extra_content"], signature);
 
         let chat =
@@ -936,26 +1063,29 @@ mod tests {
     async fn restores_custom_and_tool_search_calls_from_previous_response() {
         let history = CodexChatHistoryStore::default();
         history
-            .record_response(&json!({
-                "id": "resp_1",
-                "output": [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": "call_patch",
-                        "name": "apply_patch",
-                        "input": "*** Begin Patch\n*** End Patch",
-                        "reasoning_content": "Need to patch the file."
-                    },
-                    {
-                        "type": "tool_search_call",
-                        "call_id": "call_search",
-                        "status": "completed",
-                        "execution": "client",
-                        "arguments": {"query": "Gmail tools"},
-                        "reasoning_content": "Need to discover tools."
-                    }
-                ]
-            }))
+            .record_response(
+                &json!({
+                    "id": "resp_1",
+                    "output": [
+                        {
+                            "type": "custom_tool_call",
+                            "call_id": "call_patch",
+                            "name": "apply_patch",
+                            "input": "*** Begin Patch\n*** End Patch",
+                            "reasoning_content": "Need to patch the file."
+                        },
+                        {
+                            "type": "tool_search_call",
+                            "call_id": "call_search",
+                            "status": "completed",
+                            "execution": "client",
+                            "arguments": {"query": "Gmail tools"},
+                            "reasoning_content": "Need to discover tools."
+                        }
+                    ]
+                }),
+                None,
+            )
             .await;
 
         let mut request = json!({
@@ -974,7 +1104,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 2);
+        assert_eq!(history.enrich_request(&mut request, None).await, 2);
         let input = request["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "custom_tool_call");
         assert_eq!(input[0]["call_id"], "call_patch");
@@ -996,7 +1126,7 @@ mod tests {
             )),
         ]);
 
-        let output = record_responses_sse_stream(stream, history.clone())
+        let output = record_responses_sse_stream(stream, history.clone(), None)
             .collect::<Vec<_>>()
             .await;
         assert_eq!(output.len(), 2);
@@ -1012,7 +1142,168 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut request).await, 1);
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
         assert_eq!(request["input"][0]["reasoning_content"], "Need a file.");
+    }
+
+    fn numbered_call(call_id: &str, reasoning: &str) -> Value {
+        json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "exec_command",
+            "arguments": "{}",
+            "reasoning_content": reasoning
+        })
+    }
+
+    fn replayed_history(call_id: &str) -> Value {
+        json!({
+            "input": [
+                {"type": "function_call", "call_id": call_id, "name": "exec_command", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+            ]
+        })
+    }
+
+    // Adapted from farion1231/cc-switch 38efe109 (MIT)
+    #[tokio::test]
+    async fn fallback_never_borrows_a_call_from_another_session() {
+        let history = CodexChatHistoryStore::default();
+        history
+            .record_response(
+                &json!({"id": "resp_b", "output": [numbered_call("exec_command:0", "B reasoning")]}),
+                Some("session_b"),
+            )
+            .await;
+
+        let mut request = replayed_history("exec_command:0");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_a"))
+                .await,
+            0
+        );
+        assert!(request["input"][0].get("reasoning_content").is_none());
+
+        let mut request = replayed_history("exec_command:0");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_b"))
+                .await,
+            1
+        );
+        assert_eq!(request["input"][0]["reasoning_content"], "B reasoning");
+    }
+
+    #[tokio::test]
+    async fn same_call_id_in_another_session_does_not_make_own_call_ambiguous() {
+        let history = CodexChatHistoryStore::default();
+        history
+            .record_response(
+                &json!({"id": "resp_a", "output": [numbered_call("exec_command:0", "A reasoning")]}),
+                Some("session_a"),
+            )
+            .await;
+        history
+            .record_response(
+                &json!({"id": "resp_b", "output": [numbered_call("exec_command:0", "B reasoning")]}),
+                Some("session_b"),
+            )
+            .await;
+
+        let mut request = replayed_history("exec_command:0");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_a"))
+                .await,
+            1
+        );
+        assert_eq!(request["input"][0]["reasoning_content"], "A reasoning");
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_session_keep_sharing_the_unscoped_index() {
+        let history = CodexChatHistoryStore::default();
+        history
+            .record_response(
+                &json!({"id": "resp_1", "output": [numbered_call("call_1", "Unscoped reasoning")]}),
+                None,
+            )
+            .await;
+
+        let mut request = replayed_history("call_1");
+        assert_eq!(history.enrich_request(&mut request, None).await, 1);
+        assert_eq!(
+            request["input"][0]["reasoning_content"],
+            "Unscoped reasoning"
+        );
+
+        let mut request = replayed_history("call_1");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_a"))
+                .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_fallback_response_id_stays_per_session() {
+        let history = CodexChatHistoryStore::default();
+        for (scope, call_id, reasoning) in [
+            ("session_a", "call_a", "A reasoning"),
+            ("session_b", "call_b", "B reasoning"),
+        ] {
+            history
+                .record_response(
+                    &json!({"id": "resp_ccswitch", "output": [numbered_call(call_id, reasoning)]}),
+                    Some(scope),
+                )
+                .await;
+        }
+
+        let mut request = replayed_history("call_b");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_b"))
+                .await,
+            1
+        );
+        assert_eq!(request["input"][0]["reasoning_content"], "B reasoning");
+
+        let mut request = replayed_history("call_a");
+        request["previous_response_id"] = json!("resp_ccswitch");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_b"))
+                .await,
+            0
+        );
+        let mut request = replayed_history("call_a");
+        request["previous_response_id"] = json!("resp_ccswitch");
+        assert_eq!(
+            history
+                .enrich_request(&mut request, Some("session_a"))
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn record_responses_sse_stream_caps_oversized_frame() {
+        let history = Arc::new(CodexChatHistoryStore::default());
+        let stream = futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(b"data: ")),
+            Ok(Bytes::from(vec![b'x'; 64])),
+        ]);
+        let bounded = record_responses_sse_stream_with_limit(stream, history, None, 32);
+        tokio::pin!(bounded);
+        assert_eq!(
+            bounded.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"data: ")
+        );
+        let err = bounded.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(bounded.next().await.is_none());
     }
 }

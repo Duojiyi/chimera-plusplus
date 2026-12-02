@@ -58,12 +58,25 @@ impl StreamHandler {
     /// 处理流式响应，返回分流后的客户端流
     ///
     /// 客户端流立即返回，内部流在后台收集事件
+    // Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT).
     pub fn handle_stream<S>(
         &self,
         stream: S,
     ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send
     where
         S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    {
+        self.handle_stream_with_limit(stream, crate::security_limits::MAX_SSE_FRAME_BYTES)
+    }
+
+    fn handle_stream_with_limit<S, E>(
+        &self,
+        stream: S,
+        max_frame_bytes: usize,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send
+    where
+        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+        E: std::error::Error + Send + 'static,
     {
         let events = self.events.clone();
         let idle_timeout = self.idle_timeout;
@@ -73,6 +86,7 @@ impl StreamHandler {
             let mut buffer = String::new();
             let mut utf8_remainder: Vec<u8> = Vec::new();
 
+            let stream = crate::proxy::sse::limit_sse_frames_with_limit(stream, max_frame_bytes);
             tokio::pin!(stream);
 
             loop {
@@ -103,7 +117,7 @@ impl StreamHandler {
                     }
                     Ok(Some(Err(e))) => {
                         log::error!("流错误: {e}");
-                        yield Err(std::io::Error::other(e.to_string()));
+                        yield Err(e);
                         break;
                     }
                     Ok(None) => {
@@ -228,5 +242,23 @@ mod tests {
             super::strip_sse_field("event:message_start", "event"),
             Some("message_start")
         );
+    }
+
+    #[tokio::test]
+    async fn test_stream_handler_caps_oversized_sse_frame() {
+        let handler = StreamHandler::new(5);
+        let upstream = futures::stream::iter([
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: ")),
+            Ok(Bytes::from(vec![b'a'; 64])),
+        ]);
+        let stream = handler.handle_stream_with_limit(upstream, 32);
+        tokio::pin!(stream);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"data: ")
+        );
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(stream.next().await.is_none());
     }
 }

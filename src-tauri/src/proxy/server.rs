@@ -12,7 +12,7 @@ use super::{
     failover_switch::FailoverSwitchManager,
     handlers,
     log_codes::srv as log_srv,
-    provider_router::ProviderRouter,
+    provider_router::{ProviderRouter, RouteRevisions},
     providers::{codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore},
     types::*,
     ProxyError,
@@ -27,7 +27,7 @@ use axum::{
     Router,
 };
 use hyper_util::rt::TokioIo;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -77,13 +77,26 @@ pub struct ProxyServer {
 }
 
 impl ProxyServer {
+    #[allow(dead_code)]
     pub fn new(
         config: ProxyConfig,
         db: Arc<Database>,
         app_handle: Option<tauri::AppHandle>,
     ) -> Self {
-        // 创建共享的 ProviderRouter（熔断器状态将跨所有请求保持）
-        let provider_router = Arc::new(ProviderRouter::new(db.clone()));
+        Self::new_with_route_revisions(config, db, app_handle, Arc::new(RouteRevisions::new()))
+    }
+
+    pub(crate) fn new_with_route_revisions(
+        config: ProxyConfig,
+        db: Arc<Database>,
+        app_handle: Option<tauri::AppHandle>,
+        route_revisions: Arc<RouteRevisions>,
+    ) -> Self {
+        // 创建共享的 ProviderRouter（熔断器状态与路由版本将跨所有请求保持）
+        let provider_router = Arc::new(ProviderRouter::new_with_route_revisions(
+            db.clone(),
+            route_revisions,
+        ));
         // 创建故障转移切换管理器
         let failover_manager = Arc::new(FailoverSwitchManager::new());
 
@@ -118,10 +131,8 @@ impl ProxyServer {
             return Err(ProxyError::AlreadyRunning);
         }
 
-        let addr: SocketAddr =
-            format!("{}:{}", self.config.listen_address, self.config.listen_port)
-                .parse()
-                .map_err(|e| ProxyError::BindFailed(format!("无效的地址: {e}")))?;
+        // Adapted from farion1231/cc-switch 52752710 (MIT)
+        let addr = listen_socket_addr(&self.config.listen_address, self.config.listen_port)?;
         // The proxy forwards provider credentials and its token guards a single
         // machine's users, not a network. Non-loopback binds would expose it to
         // the LAN, so they stay rejected.
@@ -513,6 +524,39 @@ impl ProxyServer {
             .reset_provider_breaker(provider_id, app_type)
             .await;
     }
+
+    /// 清除应用或单个供应商的内存熔断器状态
+    // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+    pub async fn forget_circuit_breakers(&self, app_type: &str, provider_id: Option<&str>) {
+        self.state
+            .provider_router
+            .forget(app_type, provider_id)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provider_router(&self) -> Arc<ProviderRouter> {
+        self.state.provider_router.clone()
+    }
+}
+
+/// 监听地址 + 端口拼成 SocketAddr。不能拼字符串再 parse：裸 IPv6（`::1`）拼出来是
+/// `::1:15721`，`SocketAddr` 只认 `[::1]:15721`（#9743）。方括号写法也收；`localhost`
+/// 是旧库可能留下的值，按 IPv4 回环处理。
+// Adapted from farion1231/cc-switch 52752710 (MIT)
+fn listen_socket_addr(listen_address: &str, port: u16) -> Result<SocketAddr, ProxyError> {
+    let host = listen_address.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()
+            .map_err(|e| ProxyError::BindFailed(format!("无效的地址: {e}")))?
+    };
+    Ok(SocketAddr::new(ip, port))
 }
 
 /// Largest request body any proxy endpoint buffers.
@@ -964,5 +1008,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
+    }
+
+    // Adapted from farion1231/cc-switch 52752710 (MIT)
+    #[test]
+    fn listen_address_accepts_bare_and_bracketed_ipv6() {
+        for (input, expected) in [
+            ("127.0.0.1", "127.0.0.1:15721"),
+            ("0.0.0.0", "0.0.0.0:15721"),
+            ("::1", "[::1]:15721"),
+            ("[::1]", "[::1]:15721"),
+            ("::", "[::]:15721"),
+            (" ::1 ", "[::1]:15721"),
+            ("localhost", "127.0.0.1:15721"),
+        ] {
+            let addr = listen_socket_addr(input, 15721).expect(input);
+            assert_eq!(addr.to_string(), expected, "{input}");
+        }
+        for input in ["", "not-an-ip", "[::1", "::1:15721", "999.0.0.1"] {
+            assert!(listen_socket_addr(input, 15721).is_err(), "{input}");
+        }
+    }
+
+    /// IPv6 回环上能起服务；本机没有 IPv6 时跳过。
+    #[tokio::test]
+    async fn proxy_starts_on_ipv6_loopback() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_address: "::1".to_string(),
+                listen_port: 0,
+                ..ProxyConfig::default()
+            },
+            db,
+            None,
+        );
+        let info = proxy.start().await.expect("start proxy on ::1");
+        assert_ne!(info.port, 0);
+        std::net::TcpStream::connect(("::1", info.port)).expect("connect to [::1]");
+        proxy.stop().await.expect("stop test proxy");
     }
 }

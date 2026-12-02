@@ -302,8 +302,14 @@ pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'st
                                 .and_then(|value| value.as_str())
                                 .map(ToString::to_string);
                         }
-                        if latest_usage.is_none() {
-                            latest_usage = chunk_json.get("usageMetadata").cloned();
+                        // usageMetadata 每帧都是整次请求的快照，结尾可能单独来一帧只带 usage、
+                        // candidates 为空（缓存命中数常只在这帧给出），所以不能只在有 candidate 时更新。
+                        // Adapted from farion1231/cc-switch e91114fe (MIT)
+                        if let Some(usage) = chunk_json
+                            .get("usageMetadata")
+                            .filter(|value| value.is_object())
+                        {
+                            latest_usage = Some(usage.clone());
                         }
 
                         if !has_sent_message_start {
@@ -336,9 +342,6 @@ pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'st
                         {
                             if let Some(reason) = candidate.get("finishReason").and_then(|value| value.as_str()) {
                                 latest_finish_reason = Some(reason.to_string());
-                            }
-                            if let Some(usage) = chunk_json.get("usageMetadata") {
-                                latest_usage = Some(usage.clone());
                             }
                             if let Some(parts) = candidate
                                 .get("content")
@@ -1051,5 +1054,24 @@ mod tests {
             shadow["parts"][0]["thoughtSignature"], "sig-keep",
             "prior thoughtSignature must survive a later chunk that omits it: {shadow}"
         );
+    }
+
+    #[test]
+    fn usage_only_terminal_frame_updates_final_usage() {
+        let output = collect_stream_output(vec![
+            "data: {\"responseId\":\"resp_u\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10000,\"totalTokenCount\":10001}}\n\n",
+            "data: {\"responseId\":\"resp_u\",\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+            "data: {\"responseId\":\"resp_u\",\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":12000,\"cachedContentTokenCount\":11000,\"totalTokenCount\":12010}}\n\n",
+        ]);
+
+        let delta = output
+            .split("\n\n")
+            .find(|block| block.starts_with("event: message_delta"))
+            .and_then(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .expect("message_delta event");
+        assert_eq!(delta["usage"]["input_tokens"], 1000);
+        assert_eq!(delta["usage"]["cache_read_input_tokens"], 11000);
+        assert_eq!(delta["usage"]["output_tokens"], 10);
     }
 }

@@ -14,9 +14,11 @@
 mod adapter;
 mod auth;
 mod claude;
+mod claude_reasoning;
 mod codex;
 pub(crate) mod codex_chat_common;
 pub mod codex_chat_history;
+pub(crate) mod codex_compaction;
 pub(crate) mod codex_id_normalize;
 pub mod codex_oauth_auth;
 pub(crate) mod codex_responses_arguments;
@@ -28,6 +30,7 @@ pub(crate) mod gemini_schema;
 pub mod gemini_shadow;
 pub mod models;
 pub(crate) mod reasoning_bridge;
+pub mod responses_late_arguments;
 pub mod streaming;
 pub mod streaming_codex_anthropic;
 pub mod streaming_codex_chat;
@@ -38,7 +41,9 @@ pub mod transform_codex_anthropic;
 pub mod transform_codex_chat;
 pub(crate) mod transform_codex_chat_gemini_schema;
 pub mod transform_codex_chat_moonshot_schema;
+pub mod transform_codex_responses_kimi_history;
 pub mod transform_codex_responses_namespace;
+pub mod transform_codex_responses_reorder;
 pub mod transform_codex_responses_xai_sanitize;
 pub mod transform_gemini;
 pub mod transform_responses;
@@ -50,6 +55,13 @@ use serde::{Deserialize, Serialize};
 
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
+
+/// 上游是不是 Mistral 官方 API。只认 `api.mistral.ai` 这个主机：名字、路径或
+/// 模型名里带 "mistral" 的中转站不算，它们照各自的协议处理。
+// Adapted from farion1231/cc-switch e580a271 (MIT)
+pub fn is_mistral_api(base_url: &str) -> bool {
+    url::Url::parse(base_url.trim()).is_ok_and(|url| url.host_str() == Some("api.mistral.ai"))
+}
 
 // 公开导出
 pub use adapter::ProviderAdapter;
@@ -80,6 +92,7 @@ pub use codex::{
     is_codex_official_provider,
     normalize_codex_provider_wire_api,
     normalize_third_party_codex_responses,
+    provider_needs_responses_late_arguments_repair,
     resolve_codex_catalog_tool_profile,
     resolve_codex_chat_reasoning_config,
     should_convert_codex_responses_to_anthropic_for_model,
@@ -584,5 +597,20 @@ mod tests {
 
         let adapter = get_adapter_for_provider_type(&ProviderType::GeminiCli);
         assert_eq!(adapter.name(), "Gemini");
+    }
+
+    #[test]
+    fn mistral_api_is_only_the_official_host() {
+        assert!(is_mistral_api("https://api.mistral.ai/v1"));
+        assert!(is_mistral_api("https://api.mistral.ai"));
+        assert!(is_mistral_api("https://API.MISTRAL.AI/v1/chat/completions"));
+        assert!(is_mistral_api(" https://api.mistral.ai/v1\n"));
+
+        assert!(!is_mistral_api("https://api.deepseek.com"));
+        assert!(!is_mistral_api("https://api.mistral.ai.example/v1"));
+        assert!(!is_mistral_api("https://relay.example/api.mistral.ai"));
+        assert!(!is_mistral_api("https://mistral-relay.example/v1"));
+        assert!(!is_mistral_api("not a url"));
+        assert!(!is_mistral_api(""));
     }
 }

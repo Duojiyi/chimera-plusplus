@@ -11,12 +11,20 @@ use super::{
     failover_switch::FailoverSwitchManager,
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
+    opaque_state_rectifier::{
+        carries_encrypted_agent_task, carries_opaque_state, detect_opaque_state_rejection,
+        rectify_claude_responses_replay, rectify_opaque_state, unreadable_agent_task_error,
+        OpaqueStateRejection,
+    },
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore, gemini_shadow::GeminiShadowStore, get_adapter,
         AuthInfo, AuthStrategy, ProviderAdapter, ProviderType,
     },
-    thinking_budget_rectifier::{rectify_thinking_budget, should_rectify_thinking_budget},
+    thinking_budget_rectifier::{
+        rectify_thinking_budget, rectify_thinking_disabled, should_rectify_thinking_budget,
+        should_rectify_thinking_disabled,
+    },
     thinking_rectifier::{
         normalize_thinking_type, rectify_anthropic_request, should_rectify_thinking_signature,
     },
@@ -175,6 +183,11 @@ pub struct RequestForwarder {
     app_handle: Option<tauri::AppHandle>,
     /// 请求开始时的"当前供应商 ID"（用于判断是否需要同步 UI/托盘）
     current_provider_id_at_start: String,
+    /// 请求开始时捕获的应用路由版本（用于阻止过期故障转移覆盖手选路由）
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    route_revision: Option<u64>,
+    /// 本请求是否开启了自动故障转移链
+    failover_chain: bool,
     /// 代理会话 ID（用于 Gemini Native shadow replay）
     session_id: String,
     /// Session ID 是否由客户端提供；生成值不能作为上游缓存身份。
@@ -202,26 +215,25 @@ impl RequestForwarder {
     ///
     /// 受 `enabled && request_media_fallback` 管辖；其中"启发式模型名单预测"
     /// 再受 `request_media_heuristic` 单独管辖（显式声明 text-only 始终生效）。
-    /// 返回被替换的图片块数量（0 = 未触发或开关关闭）。
+    /// 返回被替换的媒体块数量（0 = 未触发或开关关闭）。
     fn apply_media_prevention(&self, body: &mut Value, provider: &Provider) -> usize {
         if !(self.rectifier_config.enabled && self.rectifier_config.request_media_fallback) {
             return 0;
         }
-        let replaced_images = super::media_sanitizer::replace_images_for_text_only_model(
+        let replaced_media = super::media_sanitizer::replace_images_for_text_only_model(
             body,
             provider,
             self.rectifier_config.request_media_heuristic,
         );
-        if replaced_images > 0 {
+        if replaced_media > 0 {
             let model = body.get("model").and_then(Value::as_str).unwrap_or("");
             log::info!(
-                "[Media] Replaced {replaced_images} image block(s) with {} for text-only provider={}, model={}",
-                super::media_sanitizer::UNSUPPORTED_IMAGE_MARKER,
+                "[Media] Replaced {replaced_media} unsupported media block(s) for provider={}, model={}",
                 provider.id,
                 model
             );
         }
-        replaced_images
+        replaced_media
     }
 
     /// 反应式 media 重试判定：上游因图片输入报错后，是否应替换图片块并对同一供应商重试一次。
@@ -275,6 +287,8 @@ impl RequestForwarder {
             failover_manager,
             app_handle,
             current_provider_id_at_start,
+            route_revision: None,
+            failover_chain: false,
             session_id,
             session_client_provided,
             rectifier_config,
@@ -286,6 +300,16 @@ impl RequestForwarder {
             ),
             max_attempts,
         }
+    }
+
+    pub(crate) fn failover_chain(mut self, enabled: bool) -> Self {
+        self.failover_chain = enabled;
+        self
+    }
+
+    pub(crate) fn route_revision(mut self, route_revision: u64) -> Self {
+        self.route_revision = Some(route_revision);
+        self
     }
 
     async fn record_success_result(
@@ -322,7 +346,8 @@ impl RequestForwarder {
         });
     }
 
-    /// 整流重试成功后的统一记账（熔断器、当前供应商、成功统计、故障转移切换）。
+    /// 成功转发后的统一记账（熔断器、当前供应商、成功统计、带版本校验的故障转移切换）。
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
     async fn finish_rectified_success(
         &self,
         provider: &Provider,
@@ -334,10 +359,15 @@ impl RequestForwarder {
             .await;
         {
             let mut current_providers = self.current_providers.write().await;
-            current_providers.insert(
-                app_type_str.to_string(),
-                (provider.id.clone(), provider.name.clone()),
-            );
+            if self
+                .route_revision
+                .is_none_or(|revision| revision == self.router.route_revision(app_type_str))
+            {
+                current_providers.insert(
+                    app_type_str.to_string(),
+                    (provider.id.clone(), provider.name.clone()),
+                );
+            }
         }
         {
             let mut status = self.status.write().await;
@@ -345,14 +375,18 @@ impl RequestForwarder {
             status.last_error = None;
             if self.current_provider_id_at_start.as_str() != provider.id.as_str() {
                 status.failover_count += 1;
-                let fm = self.failover_manager.clone();
-                let ah = self.app_handle.clone();
-                let pid = provider.id.clone();
-                let pname = provider.name.clone();
-                let at = app_type_str.to_string();
-                tokio::spawn(async move {
-                    let _ = fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
-                });
+                if let Some(revision) = self.route_revision.filter(|_| self.failover_chain) {
+                    let fm = self.failover_manager.clone();
+                    let ah = self.app_handle.clone();
+                    let pid = provider.id.clone();
+                    let pname = provider.name.clone();
+                    let at = app_type_str.to_string();
+                    tokio::spawn(async move {
+                        let _ = fm
+                            .try_switch_for_revision(ah.as_ref(), &at, &pid, &pname, revision)
+                            .await;
+                    });
+                }
             }
             if status.total_requests > 0 {
                 status.success_rate =
@@ -441,6 +475,64 @@ impl RequestForwarder {
         })
     }
 
+    /// 上游拒绝了请求里别家签发的密文或压缩条目时，返回要去掉哪些状态，对同一供应商重试一次。
+    // Adapted from farion1231/cc-switch 24eb40c6, 4151bc33 (MIT)
+    fn opaque_state_retry_rejection(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        codex_protocol: Option<super::codex_url::CodexUpstreamProtocol>,
+        already_retried: bool,
+        request: &Value,
+        error: &ProxyError,
+    ) -> Option<OpaqueStateRejection> {
+        if already_retried {
+            return None;
+        }
+        if matches!(app_type, AppType::Claude | AppType::ClaudeDesktop) {
+            return detect_opaque_state_rejection(
+                error,
+                &self.rectifier_config,
+                Some(request),
+                false,
+            );
+        }
+        if !matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            || codex_protocol != Some(super::codex_url::CodexUpstreamProtocol::Native)
+        {
+            return None;
+        }
+        let codex_third_party = matches!(app_type, AppType::Codex)
+            && !super::providers::is_codex_official_provider(provider)
+            && !provider.is_codex_oauth();
+        detect_opaque_state_rejection(
+            error,
+            &self.rectifier_config,
+            Some(request),
+            codex_third_party,
+        )
+    }
+
+    /// 压缩回合被原生 Responses 第三方以 400 拒绝时，去掉 `tool_choice` 的重试请求体。
+    // Adapted from farion1231/cc-switch 0e49c881 (MIT)
+    fn compaction_tool_choice_retry_body(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        codex_protocol: Option<super::codex_url::CodexUpstreamProtocol>,
+        request: &Value,
+        error: &ProxyError,
+    ) -> Option<Value> {
+        if !matches!(app_type, AppType::Codex)
+            || codex_protocol != Some(super::codex_url::CodexUpstreamProtocol::Native)
+            || super::providers::is_codex_official_provider(provider)
+            || !matches!(error, ProxyError::UpstreamError { status: 400, .. })
+        {
+            return None;
+        }
+        super::providers::codex_compaction::compaction_retry_without_tool_choice(request)
+    }
+
     /// 转发请求（带故障转移）
     ///
     /// 这是 thin wrapper：在客户端请求维度记一次 `total_requests` / 调整
@@ -523,6 +615,7 @@ impl RequestForwarder {
             let mut rectifier_retried = false;
             let mut budget_rectifier_retried = false;
             let mut media_rectifier_retried = false;
+            let mut opaque_rectifier_retried = false;
 
             // 上限检查：尊重用户在 AppProxyConfig.max_retries 上配置的「重试次数」。
             // 放在熔断器 allow 检查之前，避免在已经超限时还占用 HalfOpen 探测名额。
@@ -596,6 +689,7 @@ impl RequestForwarder {
             // 转发请求（每个 Provider 只尝试一次，重试由客户端控制）。
             // 若该 future 在 await 点被取消（客户端断连），guard 会在 Drop 中
             // 归还 HalfOpen 探测名额；正常返回后先解除 guard，再走既有记账。
+            let mut attempted_codex_protocol = None;
             let forward_result = {
                 let mut permit_guard = HalfOpenPermitGuard::new(
                     self.router
@@ -613,6 +707,7 @@ impl RequestForwarder {
                         &headers,
                         &extensions,
                         adapter.as_ref(),
+                        &mut attempted_codex_protocol,
                     )
                     .await;
                 if let Some(permit_guard) = permit_guard.as_mut() {
@@ -621,67 +716,17 @@ impl RequestForwarder {
                 result
             };
             match forward_result {
-                Ok(Forwarded {
-                    response,
-                    claude_api_format,
-                    outbound_model,
-                    codex_bridge,
-                    xai_native_responses,
-                }) => {
-                    // 成功：普通闭合熔断状态异步记录，避免阻塞流式首包返回；
-                    // HalfOpen 探测仍同步等待，保证 permit 与熔断状态及时释放。
-                    self.record_success_result(&provider.id, app_type_str, used_half_open_permit)
-                        .await;
-
-                    // 更新当前应用类型使用的 provider
-                    {
-                        let mut current_providers = self.current_providers.write().await;
-                        current_providers.insert(
-                            app_type_str.to_string(),
-                            (provider.id.clone(), provider.name.clone()),
-                        );
-                    }
-
-                    // 更新成功统计
-                    {
-                        let mut status = self.status.write().await;
-                        status.success_requests += 1;
-                        status.last_error = None;
-                        let should_switch =
-                            self.current_provider_id_at_start.as_str() != provider.id.as_str();
-                        if should_switch {
-                            status.failover_count += 1;
-
-                            // 异步触发供应商切换，更新 UI/托盘，并把“当前供应商”同步为实际使用的 provider
-                            let fm = self.failover_manager.clone();
-                            let ah = self.app_handle.clone();
-                            let pid = provider.id.clone();
-                            let pname = provider.name.clone();
-                            let at = app_type_str.to_string();
-
-                            tokio::spawn(async move {
-                                let _ = fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
-                            });
-                        }
-                        // 重新计算成功率
-                        if status.total_requests > 0 {
-                            status.success_rate = (status.success_requests as f32
-                                / status.total_requests as f32)
-                                * 100.0;
-                        }
-                    }
-
-                    return Ok(ForwardResult {
-                        response,
-                        provider: provider.clone(),
-                        claude_api_format,
-                        outbound_model,
-                        codex_bridge,
-                        xai_native_responses,
-                        connection_guard: None,
-                    });
+                Ok(forwarded) => {
+                    return Ok(self
+                        .finish_rectified_success(
+                            provider,
+                            app_type_str,
+                            used_half_open_permit,
+                            forwarded,
+                        )
+                        .await);
                 }
-                Err(e) => {
+                Err(mut e) => {
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
                     let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
                     let is_anthropic_provider = matches!(
@@ -704,6 +749,7 @@ impl RequestForwarder {
                                 "[{app_type_str}] [ImageTool] Upstream rejected the image_generation tool; retrying provider={} without it",
                                 provider.id
                             );
+                            let mut retry_codex_protocol = None;
                             match self
                                 .forward(
                                     app_type,
@@ -714,6 +760,7 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    &mut retry_codex_protocol,
                                 )
                                 .await
                             {
@@ -780,6 +827,7 @@ impl RequestForwarder {
                                 super::media_sanitizer::UNSUPPORTED_IMAGE_MARKER
                             );
 
+                            let mut retry_codex_protocol = None;
                             match self
                                 .forward(
                                     app_type,
@@ -790,72 +838,22 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    &mut retry_codex_protocol,
                                 )
                                 .await
                             {
-                                Ok(Forwarded {
-                                    response,
-                                    claude_api_format,
-                                    outbound_model,
-                                    codex_bridge,
-                                    xai_native_responses,
-                                }) => {
+                                Ok(forwarded) => {
                                     log::info!(
                                         "[{app_type_str}] [Media] Unsupported-image retry succeeded"
                                     );
-                                    self.record_success_result(
-                                        &provider.id,
-                                        app_type_str,
-                                        used_half_open_permit,
-                                    )
-                                    .await;
-
-                                    {
-                                        let mut current_providers =
-                                            self.current_providers.write().await;
-                                        current_providers.insert(
-                                            app_type_str.to_string(),
-                                            (provider.id.clone(), provider.name.clone()),
-                                        );
-                                    }
-
-                                    {
-                                        let mut status = self.status.write().await;
-                                        status.success_requests += 1;
-                                        status.last_error = None;
-                                        let should_switch =
-                                            self.current_provider_id_at_start.as_str()
-                                                != provider.id.as_str();
-                                        if should_switch {
-                                            status.failover_count += 1;
-                                            let fm = self.failover_manager.clone();
-                                            let ah = self.app_handle.clone();
-                                            let pid = provider.id.clone();
-                                            let pname = provider.name.clone();
-                                            let at = app_type_str.to_string();
-
-                                            tokio::spawn(async move {
-                                                let _ = fm
-                                                    .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                    .await;
-                                            });
-                                        }
-                                        if status.total_requests > 0 {
-                                            status.success_rate = (status.success_requests as f32
-                                                / status.total_requests as f32)
-                                                * 100.0;
-                                        }
-                                    }
-
-                                    return Ok(ForwardResult {
-                                        response,
-                                        provider: provider.clone(),
-                                        claude_api_format,
-                                        outbound_model,
-                                        codex_bridge,
-                                        xai_native_responses,
-                                        connection_guard: None,
-                                    });
+                                    return Ok(self
+                                        .finish_rectified_success(
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            forwarded,
+                                        )
+                                        .await);
                                 }
                                 Err(retry_err) => {
                                     log::warn!(
@@ -881,7 +879,165 @@ impl RequestForwarder {
                         }
                     }
 
-                    if is_anthropic_provider {
+                    // 压缩回合被原生 Responses 第三方拒绝：有的上游不收 `tool_choice: "none"`
+                    // （见 `compaction_retry_without_tool_choice`），去掉它对同一家重试一次。
+                    // Adapted from farion1231/cc-switch 0e49c881 (MIT)
+                    if let Some(retry_body) = self.compaction_tool_choice_retry_body(
+                        app_type,
+                        provider,
+                        attempted_codex_protocol,
+                        &provider_body,
+                        &e,
+                    ) {
+                        log::info!(
+                            "[{app_type_str}] [RECT-030] provider={} 拒绝了压缩请求，去掉 tool_choice 后重试一次",
+                            provider.id
+                        );
+                        let mut retry_codex_protocol = None;
+                        match self
+                            .forward(
+                                app_type,
+                                &method,
+                                provider,
+                                endpoint,
+                                &retry_body,
+                                &headers,
+                                &extensions,
+                                adapter.as_ref(),
+                                &mut retry_codex_protocol,
+                            )
+                            .await
+                        {
+                            Ok(forwarded) => {
+                                log::info!("[{app_type_str}] [RECT-031] 压缩重试成功");
+                                return Ok(self
+                                    .finish_rectified_success(
+                                        provider,
+                                        app_type_str,
+                                        used_half_open_permit,
+                                        forwarded,
+                                    )
+                                    .await);
+                            }
+                            Err(retry_err) => {
+                                log::warn!(
+                                    "[{app_type_str}] [RECT-032] 压缩重试仍失败: {retry_err}"
+                                );
+                                e = retry_err;
+                            }
+                        }
+                    }
+
+                    // Responses 密文整流器：上游拒绝别家签发的加密推理/压缩/Azure 资源条目
+                    // Adapted from farion1231/cc-switch 24eb40c6, 4151bc33 (MIT)
+                    if let Some(rejection) = self.opaque_state_retry_rejection(
+                        app_type,
+                        provider,
+                        attempted_codex_protocol,
+                        opaque_rectifier_retried,
+                        &provider_body,
+                        &e,
+                    ) {
+                        let agent_task = carries_encrypted_agent_task(&provider_body);
+                        let mut opaque_body = provider_body.clone();
+                        let rectified =
+                            if matches!(app_type, AppType::Claude | AppType::ClaudeDesktop) {
+                                rectify_claude_responses_replay(&mut opaque_body, rejection)
+                            } else {
+                                rectify_opaque_state(&mut opaque_body, rejection)
+                            };
+                        if !rectified.applied && agent_task {
+                            log::warn!(
+                                "[{app_type_str}] [RECT-023] provider={} 解不开子 agent 任务的密文，不重试",
+                                provider.id
+                            );
+                            let err = unreadable_agent_task_error();
+                            self.router
+                                .release_permit_neutral(
+                                    &provider.id,
+                                    app_type_str,
+                                    used_half_open_permit,
+                                )
+                                .await;
+                            let mut status = self.status.write().await;
+                            status.failed_requests += 1;
+                            status.last_error = Some(err.to_string());
+                            if status.total_requests > 0 {
+                                status.success_rate = (status.success_requests as f32
+                                    / status.total_requests as f32)
+                                    * 100.0;
+                            }
+                            return Err(ForwardError {
+                                error: err,
+                                provider: Some(provider.clone()),
+                            });
+                        }
+                        if rectified.applied {
+                            opaque_rectifier_retried = true;
+                            log::info!(
+                                "[{app_type_str}] [RECT-020] Responses 密文整流触发 (provider={}, reasoning={}, compaction={}, encrypted_parts={}, foreign_ids={})",
+                                provider.id,
+                                rectified.removed_reasoning_items,
+                                rectified.replaced_compaction_items,
+                                rectified.replaced_encrypted_parts,
+                                rectified.removed_foreign_ids
+                            );
+                            let mut retry_codex_protocol = None;
+                            match self
+                                .forward(
+                                    app_type,
+                                    &method,
+                                    provider,
+                                    endpoint,
+                                    &opaque_body,
+                                    &headers,
+                                    &extensions,
+                                    adapter.as_ref(),
+                                    &mut retry_codex_protocol,
+                                )
+                                .await
+                            {
+                                Ok(forwarded) => {
+                                    log::info!(
+                                        "[{app_type_str}] [RECT-021] Responses 密文整流重试成功"
+                                    );
+                                    return Ok(self
+                                        .finish_rectified_success(
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            forwarded,
+                                        )
+                                        .await);
+                                }
+                                Err(retry_err) => {
+                                    log::warn!(
+                                        "[{app_type_str}] [RECT-022] Responses 密文整流重试仍失败: {retry_err}"
+                                    );
+                                    if agent_task
+                                        && self
+                                            .opaque_state_retry_rejection(
+                                                app_type,
+                                                provider,
+                                                retry_codex_protocol,
+                                                false,
+                                                &opaque_body,
+                                                &retry_err,
+                                            )
+                                            .is_some()
+                                    {
+                                        e = unreadable_agent_task_error();
+                                    } else {
+                                        e = retry_err;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 密文整流已经去掉推理块重试过一次：签名整流的「invalid request」兜底
+                    // 拿的还是没整流的请求体，再命中就会发第三次（#9424），这里不再叠加。
+                    if is_anthropic_provider && !opaque_rectifier_retried {
                         let error_message = extract_error_message(&e);
                         if should_rectify_thinking_signature(
                             error_message.as_deref(),
@@ -934,6 +1090,7 @@ impl RequestForwarder {
                                 let _ = std::mem::replace(&mut rectifier_retried, true);
 
                                 // 使用同一供应商重试（不计入熔断器）
+                                let mut retry_codex_protocol = None;
                                 match self
                                     .forward(
                                         app_type,
@@ -944,75 +1101,20 @@ impl RequestForwarder {
                                         &headers,
                                         &extensions,
                                         adapter.as_ref(),
+                                        &mut retry_codex_protocol,
                                     )
                                     .await
                                 {
-                                    Ok(Forwarded {
-                                        response,
-                                        claude_api_format,
-                                        outbound_model,
-                                        codex_bridge,
-                                        xai_native_responses,
-                                    }) => {
+                                    Ok(forwarded) => {
                                         log::info!("[{app_type_str}] [RECT-002] 整流重试成功");
-                                        self.record_success_result(
-                                            &provider.id,
-                                            app_type_str,
-                                            used_half_open_permit,
-                                        )
-                                        .await;
-
-                                        // 更新当前应用类型使用的 provider
-                                        {
-                                            let mut current_providers =
-                                                self.current_providers.write().await;
-                                            current_providers.insert(
-                                                app_type_str.to_string(),
-                                                (provider.id.clone(), provider.name.clone()),
-                                            );
-                                        }
-
-                                        // 更新成功统计
-                                        {
-                                            let mut status = self.status.write().await;
-                                            status.success_requests += 1;
-                                            status.last_error = None;
-                                            let should_switch =
-                                                self.current_provider_id_at_start.as_str()
-                                                    != provider.id.as_str();
-                                            if should_switch {
-                                                status.failover_count += 1;
-
-                                                // 异步触发供应商切换，更新 UI/托盘
-                                                let fm = self.failover_manager.clone();
-                                                let ah = self.app_handle.clone();
-                                                let pid = provider.id.clone();
-                                                let pname = provider.name.clone();
-                                                let at = app_type_str.to_string();
-
-                                                tokio::spawn(async move {
-                                                    let _ = fm
-                                                        .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                        .await;
-                                                });
-                                            }
-                                            if status.total_requests > 0 {
-                                                status.success_rate = (status.success_requests
-                                                    as f32
-                                                    / status.total_requests as f32)
-                                                    * 100.0;
-                                            }
-                                        }
-
-                                        return Ok(ForwardResult {
-                                            response,
-                                            provider: provider.clone(),
-                                            claude_api_format,
-                                            outbound_model,
-                                            codex_bridge,
-                                            xai_native_responses,
-                                            connection_guard: None,
-                                        });
+                                        return Ok(self
+                                            .finish_rectified_success(
+                                                provider,
+                                                app_type_str,
+                                                used_half_open_permit,
+                                                forwarded,
+                                            )
+                                            .await);
                                     }
                                     Err(retry_err) => {
                                         log::warn!(
@@ -1039,13 +1141,21 @@ impl RequestForwarder {
                         }
                     }
 
-                    // 检测是否需要触发 budget 整流器（仅 Claude/ClaudeAuth 供应商）
+                    // 检测是否需要触发 budget 整流器（仅 Claude/ClaudeAuth 供应商）；
+                    // 上游拒绝关思考（#8887、#9671）也走这条重试路径
+                    // Adapted from farion1231/cc-switch f5ab4dfa (MIT)
                     if is_anthropic_provider {
                         let error_message = extract_error_message(&e);
-                        if should_rectify_thinking_budget(
+                        let budget_hit = should_rectify_thinking_budget(
                             error_message.as_deref(),
                             &self.rectifier_config,
-                        ) {
+                        );
+                        let disabled_hit = !budget_hit
+                            && should_rectify_thinking_disabled(
+                                error_message.as_deref(),
+                                &self.rectifier_config,
+                            );
+                        if budget_hit || disabled_hit {
                             // 已经重试过：直接返回错误（不可重试客户端错误）
                             if budget_rectifier_retried {
                                 log::warn!(
@@ -1072,7 +1182,11 @@ impl RequestForwarder {
                                 });
                             }
 
-                            let budget_rectified = rectify_thinking_budget(&mut provider_body);
+                            let budget_rectified = if budget_hit {
+                                rectify_thinking_budget(&mut provider_body)
+                            } else {
+                                rectify_thinking_disabled(&mut provider_body)
+                            };
                             if !budget_rectified.applied {
                                 log::warn!(
                                     "[{app_type_str}] [RECT-014] budget 整流器触发但无可整流内容，不做无意义重试"
@@ -1099,8 +1213,9 @@ impl RequestForwarder {
                             }
 
                             log::info!(
-                                "[{}] [RECT-010] thinking budget 整流器触发, before={:?}, after={:?}",
+                                "[{}] [RECT-010] thinking {} 整流器触发, before={:?}, after={:?}",
                                 app_type_str,
+                                if budget_hit { "budget" } else { "disabled" },
                                 budget_rectified.before,
                                 budget_rectified.after
                             );
@@ -1108,6 +1223,7 @@ impl RequestForwarder {
                             let _ = std::mem::replace(&mut budget_rectifier_retried, true);
 
                             // 使用同一供应商重试（不计入熔断器）
+                            let mut retry_codex_protocol = None;
                             match self
                                 .forward(
                                     app_type,
@@ -1118,69 +1234,20 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    &mut retry_codex_protocol,
                                 )
                                 .await
                             {
-                                Ok(Forwarded {
-                                    response,
-                                    claude_api_format,
-                                    outbound_model,
-                                    codex_bridge,
-                                    xai_native_responses,
-                                }) => {
+                                Ok(forwarded) => {
                                     log::info!("[{app_type_str}] [RECT-011] budget 整流重试成功");
-                                    self.record_success_result(
-                                        &provider.id,
-                                        app_type_str,
-                                        used_half_open_permit,
-                                    )
-                                    .await;
-
-                                    {
-                                        let mut current_providers =
-                                            self.current_providers.write().await;
-                                        current_providers.insert(
-                                            app_type_str.to_string(),
-                                            (provider.id.clone(), provider.name.clone()),
-                                        );
-                                    }
-
-                                    {
-                                        let mut status = self.status.write().await;
-                                        status.success_requests += 1;
-                                        status.last_error = None;
-                                        let should_switch =
-                                            self.current_provider_id_at_start.as_str()
-                                                != provider.id.as_str();
-                                        if should_switch {
-                                            status.failover_count += 1;
-                                            let fm = self.failover_manager.clone();
-                                            let ah = self.app_handle.clone();
-                                            let pid = provider.id.clone();
-                                            let pname = provider.name.clone();
-                                            let at = app_type_str.to_string();
-                                            tokio::spawn(async move {
-                                                let _ = fm
-                                                    .try_switch(ah.as_ref(), &at, &pid, &pname)
-                                                    .await;
-                                            });
-                                        }
-                                        if status.total_requests > 0 {
-                                            status.success_rate = (status.success_requests as f32
-                                                / status.total_requests as f32)
-                                                * 100.0;
-                                        }
-                                    }
-
-                                    return Ok(ForwardResult {
-                                        response,
-                                        provider: provider.clone(),
-                                        claude_api_format,
-                                        outbound_model,
-                                        codex_bridge,
-                                        xai_native_responses,
-                                        connection_guard: None,
-                                    });
+                                    return Ok(self
+                                        .finish_rectified_success(
+                                            provider,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            forwarded,
+                                        )
+                                        .await);
                                 }
                                 Err(retry_err) => {
                                     log::warn!(
@@ -1350,6 +1417,7 @@ impl RequestForwarder {
         headers: &axum::http::HeaderMap,
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
+        attempted_codex_protocol: &mut Option<super::codex_url::CodexUpstreamProtocol>,
     ) -> Result<Forwarded, ProxyError> {
         // 使用适配器提取 base_url
         let mut base_url = adapter.extract_base_url(provider)?;
@@ -1688,6 +1756,7 @@ impl RequestForwarder {
         } else {
             super::codex_url::CodexUpstreamProtocol::Native
         });
+        *attempted_codex_protocol = codex_protocol;
 
         let url = if matches!(resolved_claude_api_format.as_deref(), Some("gemini_native")) {
             super::gemini_url::resolve_gemini_native_url(
@@ -1739,7 +1808,11 @@ impl RequestForwarder {
                 .map(ToString::to_string);
             let restored = self
                 .codex_chat_history
-                .enrich_request(&mut mapped_body)
+                .enrich_request(
+                    &mut mapped_body,
+                    self.session_client_provided
+                        .then_some(self.session_id.as_str()),
+                )
                 .await;
             if restored > 0 {
                 log::debug!(
@@ -1785,17 +1858,13 @@ impl RequestForwarder {
             {
                 mapped_body["max_output_tokens"] = Value::from(max_out);
             }
-            // Anthropic requires max_tokens; fall back to this default only when the
-            // Codex request omits max_output_tokens (rare — Codex normally sends it).
-            // Kept conservative so a low-output-ceiling model or relay does not hard-400
-            // on the fallback (a too-high default 400s and is non-retryable); 8192 is
-            // accepted by every current Claude model and virtually all gateways. The
-            // transform clamps any thinking budget below this value.
-            const DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS: u64 = 8192;
+            // Anthropic requires max_tokens, and Codex never sends max_output_tokens,
+            // so this default (32000) applies to every request without a provider override.
+            // Adapted from farion1231/cc-switch 3bde8262 (MIT)
             let mut anthropic_body =
                 super::providers::transform_codex_anthropic::responses_request_to_anthropic(
                     mapped_body,
-                    DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS,
+                    super::providers::transform_codex_anthropic::DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS,
                 )?;
             // Handle the 1M-context marker [1m]: strip the model-name suffix (the
             // gateway doesn't recognize it) and set the flag so the beta header is
@@ -1834,6 +1903,19 @@ impl RequestForwarder {
                 let api_format = resolved_claude_api_format
                     .as_deref()
                     .unwrap_or_else(|| super::providers::get_claude_api_format(provider));
+                // 映射后的模型名不再带「省略 thinking 仍默认开思考」的语义（5.x 的
+                // Fable / Mythos / Opus / Sonnet），按客户端原模型补成显式 adaptive，
+                // effort / Gemini thinkingConfig 换算才不会当成关闭。
+                // Adapted from farion1231/cc-switch 93d0bf18 (MIT)
+                if matches!(
+                    api_format,
+                    "openai_chat" | "openai_responses" | "gemini_native"
+                ) {
+                    super::providers::transform::make_default_adaptive_thinking_explicit(
+                        &mut mapped_body,
+                        body.get("model").and_then(|m| m.as_str()),
+                    );
+                }
                 super::providers::transform_claude_request_for_api_format(
                     mapped_body,
                     provider,
@@ -1853,11 +1935,54 @@ impl RequestForwarder {
             && !codex_responses_to_chat && !codex_responses_to_anthropic
             && super::providers::transform_codex_responses_xai_sanitize::is_xai_native_responses_url(&url);
 
+        if matches!(app_type, AppType::Codex)
+            && !codex_responses_to_chat
+            && !codex_responses_to_anthropic
+            && codex_official_auth_passthrough
+            && super::providers::codex_compaction::scrub_ccswitch_state_for_official(
+                &mut request_body,
+            )
+        {
+            log::debug!(
+                "[Codex] Scrubbed proxy-wrapped compaction/reasoning state for official upstream (provider={})",
+                provider.id
+            );
+        }
+
         if matches!(app_type, AppType::Codex | AppType::GrokBuild)
             && !codex_responses_to_chat
             && !codex_responses_to_anthropic
             && !codex_official_auth_passthrough
         {
+            if super::providers::codex_compaction::prepare_native_third_party_request(
+                &mut request_body,
+            ) {
+                log::debug!(
+                    "[Codex] Prepared compaction summary turn for native third-party upstream (provider={})",
+                    provider.id
+                );
+            }
+            // Kimi 会在工具调用后再吐一条空助手消息，下一轮又拒收这段历史；DeepSeek 同样
+            // 拒收，别家留在同一线程里的这种排列续到它就会中。
+            // Adapted from farion1231/cc-switch 49f2882e, 71dbcfa2, 1fba4e16 (MIT)
+            if super::providers::transform_codex_responses_kimi_history::upstream_rejects_messages_inside_tool_calls(
+                &base_url,
+            ) && super::providers::transform_codex_responses_kimi_history::repair_tool_history(
+                &mut request_body,
+            ) {
+                log::debug!(
+                    "[Codex] Reordered assistant messages inside tool-call groups (provider={})",
+                    provider.id
+                );
+            }
+            if super::providers::transform_codex_responses_reorder::normalize_tool_output_grouping(
+                &mut request_body,
+            ) {
+                log::debug!(
+                    "[Codex] Regrouped tool outputs with their call batch for a native Responses upstream (provider={})",
+                    provider.id
+                );
+            }
             let repaired =
                 super::providers::codex_responses_arguments::dedupe_duplicate_argument_keys(
                     &mut request_body,
@@ -2433,13 +2558,17 @@ impl RequestForwarder {
                 continue;
             }
 
-            // --- Codex/OpenAI fingerprint headers — never leak to an Anthropic upstream ---
-            // These are client/session identifiers from the incoming Codex request,
-            // not Anthropic protocol headers. Forwarding them both leaks identity and
-            // can defeat strict gateway fingerprint checks.
-            // The full set lives in `is_codex_client_fingerprint_header` so it stays in one
-            // place. (HeaderName is lowercased by the http crate, so a direct match is safe.)
-            if codex_responses_to_anthropic && is_codex_client_fingerprint_header(key_str) {
+            // --- Codex/OpenAI fingerprint & ChatGPT identity headers ---
+            // Anthropic upstreams drop all Codex client fingerprints; unmanaged third-party
+            // Codex upstreams (native Responses and Chat) also drop ChatGPT account identity
+            // headers so built-in `openai` sessions never leak account/org/attestation headers.
+            // Adapted from farion1231/cc-switch 8ff9e3b5 (MIT)
+            if should_strip_codex_client_fingerprint_header(
+                key_str,
+                codex_responses_to_anthropic,
+                codex_official_auth_passthrough,
+                matches!(app_type, AppType::Codex) && !provider.is_codex_oauth(),
+            ) {
                 continue;
             }
 
@@ -2641,11 +2770,35 @@ impl RequestForwarder {
             short_value_hash(Some(&filtered_body))
         );
 
+        // 序列化后释放工作副本；只有带着上游签发状态的流式请求，判流内拒绝时还要用请求体。
+        // Adapted from farion1231/cc-switch 24eb40c6 (MIT)
+        let opaque_state_request = (matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            && !codex_responses_to_chat
+            && !codex_responses_to_anthropic
+            && request_is_streaming
+            && self.rectifier_config.enabled
+            && carries_opaque_state(&filtered_body))
+        .then_some(filtered_body);
+
         // 确定超时
         let timeout = if self.non_streaming_timeout.is_zero() {
             std::time::Duration::from_secs(600) // 默认 600 秒
         } else {
             self.non_streaming_timeout
+        };
+
+        // 流式请求只约束「等响应头」这一段，用首包超时；body 交给 response_processor
+        // 的静默期超时。两条传输路径必须用同一个值，否则 Claude（hyper）会按非流式
+        // 超时等 10 分钟，故障转移迟迟不触发。
+        // Adapted from farion1231/cc-switch 43a825fc (MIT)
+        let header_timeout = if request_is_streaming {
+            if self.streaming_first_byte_timeout.is_zero() {
+                timeout
+            } else {
+                self.streaming_first_byte_timeout
+            }
+        } else {
+            timeout
         };
 
         // 获取全局代理 URL
@@ -2685,11 +2838,6 @@ impl RequestForwarder {
             }
             let send = request.body(body_bytes).send();
             let send_result = if request_is_streaming {
-                let header_timeout = if self.streaming_first_byte_timeout.is_zero() {
-                    timeout
-                } else {
-                    self.streaming_first_byte_timeout
-                };
                 tokio::time::timeout(header_timeout, send)
                     .await
                     .map_err(|_| {
@@ -2716,7 +2864,7 @@ impl RequestForwarder {
                 ordered_headers,
                 extensions.clone(),
                 body_bytes,
-                timeout,
+                header_timeout,
                 upstream_proxy_url.as_deref(),
             )
             .await?
@@ -2752,6 +2900,11 @@ impl RequestForwarder {
                     // A response.failed/error before output remains failover-safe.
                     response = self.validate_responses_stream_start(response).await?;
                 }
+            } else if let Some(request) = opaque_state_request
+                .as_ref()
+                .filter(|_| !response.is_json())
+            {
+                response = self.hold_opaque_state_stream(response, request).await?;
             }
             Ok(Forwarded {
                 response,
@@ -2870,12 +3023,93 @@ impl RequestForwarder {
         };
 
         if let Some(message) = responses_error_envelope_message(&decoded) {
+            if let Some(rejection) = responses_envelope_opaque_rejection(&decoded) {
+                return Err(rejection);
+            }
             return Err(ProxyError::TransformError(format!(
                 "Responses upstream returned a 2xx failure: {message}"
             )));
         }
 
         Ok(ProxyResponse::buffered(status, headers, raw))
+    }
+
+    /// 原样转发的 Responses 请求带着上游签发的状态时（推理条目、加密片段、压缩条目），
+    /// 先看到第一个不是生命周期的事件再交出流：上游解不开密文时会先回 HTTP 200、再在
+    /// 输出之前回 `response.failed`（#9476），此时改成上游错误回到重试循环整流重试。
+    // Adapted from farion1231/cc-switch 24eb40c6 (MIT)
+    async fn hold_opaque_state_stream(
+        &self,
+        response: ProxyResponse,
+        request: &Value,
+    ) -> Result<ProxyResponse, ProxyError> {
+        const MAX_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_HOLD_BYTES: usize = 256 * 1024;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let hold_limit = if !self.streaming_first_byte_timeout.is_zero()
+            && self.streaming_first_byte_timeout < MAX_HOLD
+        {
+            self.streaming_first_byte_timeout
+        } else {
+            MAX_HOLD
+        };
+        let deadline = tokio::time::Instant::now() + hold_limit;
+
+        let mut stream = Box::pin(response.bytes_stream());
+        let mut replay_chunks: Vec<Bytes> = Vec::new();
+        let mut buffered_bytes = 0usize;
+        let mut sse = super::sse::SseBuffer::new();
+
+        'hold: loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(next) = tokio::time::timeout(remaining, stream.next()).await else {
+                break;
+            };
+            let Some(chunk) = next else {
+                let tail = sse.take_tail();
+                if !tail.trim().is_empty() {
+                    if let StreamStart::Rejected(error) = opaque_state_stream_start(&tail, request)
+                    {
+                        return Err(error);
+                    }
+                }
+                break;
+            };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    return Err(ProxyError::ForwardFailed(format!(
+                        "Failed while holding opaque-state stream: {error}"
+                    )));
+                }
+            };
+            if sse.try_push_bytes(&chunk).is_err() {
+                replay_chunks.push(chunk);
+                break;
+            }
+            buffered_bytes += chunk.len();
+            replay_chunks.push(chunk);
+
+            while let Some(block) = sse.next_block() {
+                match opaque_state_stream_start(&block, request) {
+                    StreamStart::Pending => {}
+                    StreamStart::Commit => break 'hold,
+                    StreamStart::Rejected(error) => return Err(error),
+                }
+            }
+
+            if buffered_bytes >= MAX_HOLD_BYTES {
+                break;
+            }
+        }
+
+        let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+        Ok(ProxyResponse::streamed(status, headers, replay))
     }
 
     async fn validate_responses_stream_start(
@@ -3360,24 +3594,46 @@ fn prepend_claude_code_system_prompt(body: &mut Value) {
 /// clean Anthropic client fingerprint. Centralized here so the set stays in one place and future
 /// additions can't miss a code path. `key_str` is already lowercased by the http crate.
 fn is_codex_client_fingerprint_header(key_str: &str) -> bool {
+    is_chatgpt_identity_header(key_str)
+        || matches!(
+            key_str,
+            "originator"
+                | "session_id"
+                | "session-id"
+                | "thread-id"
+                | "conversation_id"
+                | "x-client-request-id"
+                | "openai-beta"
+        )
+        || key_str.starts_with("x-stainless-")
+        || key_str.starts_with("x-codex-")
+}
+
+/// Headers carrying ChatGPT account identity, org/project, device attestation, or
+/// built-in `openai` client version. Never forward to unmanaged third-party Codex upstreams.
+// Adapted from farion1231/cc-switch 8ff9e3b5 (MIT)
+fn is_chatgpt_identity_header(key_str: &str) -> bool {
     matches!(
         key_str,
-        "originator"
-            | "session_id"
-            | "session-id"
-            | "thread-id"
-            | "conversation_id"
-            | "chatgpt-account-id"
-            | "x-openai-subagent"
-            | "x-client-request-id"
-            | "openai-beta"
-            | "openai-organization"
-            | "openai-project"
-            // Codex 内置 openai 的固定请求头（值是 Codex 版本号）；官方线路经代理时
-            // 走内置 openai，这个头会被带上。
-            | "version"
-    ) || key_str.starts_with("x-stainless-")
-        || key_str.starts_with("x-codex-")
+        "chatgpt-account-id" | "openai-organization" | "openai-project" | "version"
+    ) || key_str.starts_with("x-oai-")
+        || key_str.starts_with("x-openai-")
+        || key_str.starts_with("x-responsesapi-")
+}
+
+fn should_strip_codex_client_fingerprint_header(
+    key_str: &str,
+    codex_responses_to_anthropic: bool,
+    codex_official_auth_passthrough: bool,
+    codex_unmanaged_upstream: bool,
+) -> bool {
+    if codex_responses_to_anthropic {
+        return is_codex_client_fingerprint_header(key_str);
+    }
+
+    codex_unmanaged_upstream
+        && !codex_official_auth_passthrough
+        && is_chatgpt_identity_header(key_str)
 }
 
 fn codex_anthropic_error_envelope_message(body: &[u8]) -> Option<String> {
@@ -3445,11 +3701,80 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
     }
     let _: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_message(trimmed.as_bytes()) {
+        if let Some(rejection) = responses_envelope_opaque_rejection(trimmed.as_bytes()) {
+            return Some(Err(rejection));
+        }
         return Some(Err(ProxyError::TransformError(format!(
             "Responses upstream returned a 2xx failure: {message}"
         ))));
     }
     Some(Ok(()))
+}
+
+/// 有些网关先回 HTTP 200，再在输出前（或 2xx 的 Response 对象里）说验不了请求里的密文
+/// （#9424）。这种失败改成上游 400，回到重试循环和 HTTP 报错一样做密文整流；
+/// 其余失败照旧当转换错误，可以换下一家。
+// Adapted from farion1231/cc-switch 4151bc33, 24eb40c6 (MIT)
+fn opaque_rejection_before_output(error: &Value) -> Option<ProxyError> {
+    super::opaque_state_rectifier::in_stream_rejection(error, &Value::Null)
+}
+
+fn responses_envelope_opaque_rejection(body: &[u8]) -> Option<ProxyError> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("error")
+        .filter(|error| !error.is_null())
+        .and_then(opaque_rejection_before_output)
+}
+
+enum StreamStart {
+    Pending,
+    Commit,
+    Rejected(ProxyError),
+}
+
+fn opaque_state_stream_start(block: &str, request: &Value) -> StreamStart {
+    let mut named_event = None;
+    let mut data_lines = Vec::new();
+    for line in block.lines() {
+        if let Some(event) = super::sse::strip_sse_field(line, "event") {
+            named_event = Some(event.trim().to_string());
+        } else if let Some(data) = super::sse::strip_sse_field(line, "data") {
+            data_lines.push(data);
+        }
+    }
+    if data_lines.is_empty() {
+        return StreamStart::Pending;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&data_lines.join("\n")) else {
+        return StreamStart::Pending;
+    };
+    let event = named_event
+        .as_deref()
+        .filter(|event| !event.is_empty())
+        .or_else(|| value.get("type").and_then(Value::as_str))
+        .unwrap_or("");
+    let response = value.get("response").unwrap_or(&value);
+    let failed = matches!(event, "response.failed" | "error")
+        || matches!(
+            response.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled")
+        )
+        || response.get("error").is_some_and(|error| !error.is_null());
+    if failed {
+        let error = response.get("error").unwrap_or(response);
+        if let Some(rejection) = super::opaque_state_rectifier::in_stream_rejection(error, request)
+        {
+            return StreamStart::Rejected(rejection);
+        }
+        return StreamStart::Commit;
+    }
+    match event {
+        "response.created" | "response.in_progress" | "response.queued" | "" => {
+            StreamStart::Pending
+        }
+        _ => StreamStart::Commit,
+    }
 }
 
 /// Inspect one complete Responses SSE block while the response is still inside
@@ -3488,6 +3813,9 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     ) || response.get("error").is_some_and(|error| !error.is_null())
     {
         let error = response.get("error").unwrap_or(response);
+        if let Some(rejection) = opaque_rejection_before_output(error) {
+            return Some(Err(rejection));
+        }
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -3507,6 +3835,9 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     match event {
         "response.failed" | "error" => {
             let error = response.get("error").unwrap_or(response);
+            if let Some(rejection) = opaque_rejection_before_output(error) {
+                return Some(Err(rejection));
+            }
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -4103,6 +4434,8 @@ mod tests {
             failover_manager: Arc::new(FailoverSwitchManager::new()),
             app_handle: None,
             current_provider_id_at_start: String::new(),
+            route_revision: None,
+            failover_chain: false,
             session_id: String::new(),
             session_client_provided: false,
             rectifier_config: RectifierConfig::default(),
@@ -4552,7 +4885,7 @@ value"
         set_managed_codex_identity(&mut headers);
         assert_eq!(headers.get_all("version").iter().count(), 1);
         assert_eq!(headers.get_all("originator").iter().count(), 1);
-        assert_eq!(headers["version"], "0.169.0");
+        assert_eq!(headers["version"], "0.173.0");
         assert_eq!(headers["originator"], "codex_cli_rs");
     }
 
@@ -4908,6 +5241,38 @@ value"
                 !is_codex_client_fingerprint_header(header),
                 "{header} must be preserved while impersonating Claude Code"
             );
+        }
+    }
+
+    // Adapted from farion1231/cc-switch 8ff9e3b5 (MIT)
+    #[test]
+    fn chatgpt_identity_reaches_only_official_or_managed_account_upstreams() {
+        let strip = |key: &str, passthrough: bool, unmanaged: bool| {
+            should_strip_codex_client_fingerprint_header(key, false, passthrough, unmanaged)
+        };
+        for key in [
+            "chatgpt-account-id",
+            "openai-organization",
+            "openai-project",
+            "version",
+            "x-oai-attestation",
+            "x-openai-fedramp",
+            "x-responsesapi-trace",
+        ] {
+            assert!(strip(key, false, true), "{key} to a third party");
+            assert!(!strip(key, true, true), "{key} to the official upstream");
+            assert!(
+                !strip(key, false, false),
+                "{key} to a managed ChatGPT account"
+            );
+        }
+        for key in [
+            "session_id",
+            "originator",
+            "x-codex-turn-state",
+            "openai-beta",
+        ] {
+            assert!(!strip(key, false, true), "{key} is not account identity");
         }
     }
 
@@ -5647,5 +6012,20 @@ value"
         });
         let body = body_with_image("any-model");
         assert!(fwd.media_retry_should_trigger("Claude", false, &body, &image_unsupported_error()));
+    }
+
+    #[test]
+    fn reactive_triggers_for_openrouter_no_image_endpoint_404() {
+        let fwd = forwarder_with_rectifier(RectifierConfig::default());
+        let body = body_with_codex_input_image("deepseek/deepseek-v4-flash-0731");
+        let error = ProxyError::UpstreamError {
+            status: 404,
+            body: Some(
+                r#"{"error":{"message":"No endpoints found that support image input"}}"#
+                    .to_string(),
+            ),
+        };
+
+        assert!(fwd.media_retry_should_trigger("Codex", false, &body, &error));
     }
 }

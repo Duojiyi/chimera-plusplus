@@ -12,21 +12,74 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// Per-app monotonic route revision counter.
+///
+/// Requests capture the revision before reading routing policy so an in-flight
+/// failover completion cannot overwrite a manual route switch or toggle change.
+// Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+#[derive(Debug, Default)]
+pub(crate) struct RouteRevisions {
+    revisions: std::sync::RwLock<HashMap<String, u64>>,
+}
+
+impl RouteRevisions {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, app_type: &str) -> u64 {
+        let key = app_type.to_ascii_lowercase();
+        let guard = self
+            .revisions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&key).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn advance(&self, app_type: &str) -> u64 {
+        let key = app_type.to_ascii_lowercase();
+        let mut guard = self
+            .revisions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+}
+
 /// 供应商路由器
 pub struct ProviderRouter {
     /// 数据库连接
     db: Arc<Database>,
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
+    /// Per-app monotonic route revision counter shared with ProxyService
+    route_revisions: Arc<RouteRevisions>,
 }
 
 impl ProviderRouter {
     /// 创建新的供应商路由器
+    #[allow(dead_code)]
     pub fn new(db: Arc<Database>) -> Self {
+        Self::new_with_route_revisions(db, Arc::new(RouteRevisions::new()))
+    }
+
+    /// 创建共享路由版本计数器的供应商路由器
+    pub(crate) fn new_with_route_revisions(
+        db: Arc<Database>,
+        route_revisions: Arc<RouteRevisions>,
+    ) -> Self {
         Self {
             db,
             circuit_breakers: Arc::new(RwLock::new(HashMap::new())),
+            route_revisions,
         }
+    }
+
+    /// 获取指定应用当前的路由版本号
+    pub(crate) fn route_revision(&self, app_type: &str) -> u64 {
+        self.route_revisions.get(app_type)
     }
 
     /// 选择可用的供应商（支持故障转移）
@@ -208,6 +261,23 @@ impl ProviderRouter {
         for (key, breaker) in breakers.iter() {
             if key.starts_with(&prefix) {
                 breaker.update_config(config.clone()).await;
+            }
+        }
+    }
+
+    /// 丢掉熔断器状态（`provider_id` 为 `None` 时丢掉这个应用的全部）。
+    /// DB 里的健康状态被清掉或移出故障转移队列时调用：不丢的话卡片显示健康，
+    /// 路由却还在跳过它，直到熔断超时。
+    // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+    pub async fn forget(&self, app_type: &str, provider_id: Option<&str>) {
+        let mut breakers = self.circuit_breakers.write().await;
+        match provider_id {
+            Some(provider_id) => {
+                breakers.remove(&format!("{app_type}:{provider_id}"));
+            }
+            None => {
+                let prefix = format!("{app_type}:");
+                breakers.retain(|key, _| !key.starts_with(&prefix));
             }
         }
     }

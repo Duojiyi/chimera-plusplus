@@ -34,10 +34,10 @@ use super::{
         transform_codex_responses_namespace, transform_gemini, transform_responses,
     },
     response_processor::{
-        create_logged_passthrough_stream, create_usage_collector, process_response,
-        read_decoded_body, strip_entity_headers_for_rebuilt_body,
-        strip_hop_by_hop_response_headers, usage_logging_enabled, watch_upstream_silence,
-        SseUsageCollector,
+        create_logged_passthrough_stream, create_logged_passthrough_stream_with_model_rewrite,
+        create_usage_collector, process_response, read_decoded_body,
+        strip_entity_headers_for_rebuilt_body, strip_hop_by_hop_response_headers,
+        usage_logging_enabled, watch_upstream_silence, SseUsageCollector,
     },
     server::{CodexWireApiDetection, ProxyState},
     sse::{strip_sse_field, take_sse_block},
@@ -447,12 +447,20 @@ async fn handle_claude_transform(
             // 用 ctx 的 app_type：Claude Desktop 网关也走此转换路径，硬编码
             // "claude" 会把 claude-desktop 的行错记到 claude 名下
             let app_type_str = ctx.app_type_str;
+            // Gemini 转换出的 message_delta 是最终 usage 快照，按它记账（见 parser 注释）。
+            // Adapted from farion1231/cc-switch e91114fe (MIT)
+            let final_delta_authoritative = api_format == "gemini_native";
 
-            Some(SseUsageCollector::new(
+            Some(SseUsageCollector::new_for_converted_stream(
                 start_time,
                 Some(claude_stream_usage_event_filter),
                 move |events, first_token_ms| {
-                    if let Some(usage) = TokenUsage::from_claude_stream_events(&events) {
+                    let parsed = if final_delta_authoritative {
+                        TokenUsage::from_converted_claude_stream_events(&events)
+                    } else {
+                        TokenUsage::from_claude_stream_events(&events)
+                    };
+                    if let Some(usage) = parsed {
                         let model = usage
                             .model
                             .clone()
@@ -493,13 +501,21 @@ async fn handle_claude_transform(
 
         // 获取流式超时配置
         let timeout_config = ctx.streaming_timeout_config();
+        // Adapted from farion1231/cc-switch 50473613 (MIT)
+        let force_response_model = if status.is_success() {
+            super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+                .map(str::to_string)
+        } else {
+            None
+        };
 
-        let logged_stream = create_logged_passthrough_stream(
+        let logged_stream = create_logged_passthrough_stream_with_model_rewrite(
             sse_stream,
             "Claude/OpenRouter",
             usage_collector,
             timeout_config,
             connection_guard,
+            force_response_model,
         );
 
         let mut headers = axum::http::HeaderMap::new();
@@ -619,6 +635,20 @@ async fn handle_claude_transform(
     // 全 0 usage 不落账（对齐 Codex 流式收集器的 skip）：SSE 聚合兜底救回的流
     // 在上游缺 stream_options.include_usage 时没有 usage，写入只会产生无意义空行
     spawn_claude_usage_log(state, ctx, &anthropic_response, status.as_u16(), false);
+
+    // 在 usage 记账之后把响应 model 回写为客户端请求模型，保持与透传路径一致
+    // Adapted from farion1231/cc-switch 50473613 (MIT)
+    let mut anthropic_response = anthropic_response;
+    if status.is_success() {
+        if let Some(client_model) =
+            super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+        {
+            super::model_mapper::rewrite_anthropic_response_model(
+                &mut anthropic_response,
+                client_model,
+            );
+        }
+    }
 
     // 构建响应
     let mut builder = axum::response::Response::builder().status(status);
@@ -1544,7 +1574,55 @@ async fn respond_on_codex_bridge(
         .await;
     }
 
+    if super::providers::provider_needs_responses_late_arguments_repair(&ctx.provider) {
+        return handle_codex_late_arguments_repair(response, ctx, state, connection_guard).await;
+    }
+
     process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard).await
+}
+
+/// 原生 Responses 透传到官方以外的上游：流式响应补齐函数调用的身份与迟到的
+/// 参数（`responses_late_arguments`）。错误体、非流式响应走通用透传，用量按同一套配置统计。
+// Adapted from farion1231/cc-switch 9c2a2b9d (MIT)
+async fn handle_codex_late_arguments_repair(
+    response: super::hyper_client::ProxyResponse,
+    ctx: &RequestContext,
+    state: &ProxyState,
+    connection_guard: Option<ActiveConnectionGuard>,
+) -> Result<axum::response::Response, ProxyError> {
+    let status = response.status();
+    if !status.is_success() || !response.is_sse() {
+        return process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard)
+            .await;
+    }
+
+    let mut response_headers = response.headers().clone();
+    strip_hop_by_hop_response_headers(&mut response_headers);
+    response_headers.remove(http::header::CONTENT_LENGTH);
+
+    let mut builder = axum::response::Response::builder().status(status);
+    for (key, value) in &response_headers {
+        builder = builder.header(key, value);
+    }
+
+    let repair_stream =
+        super::providers::responses_late_arguments::create_late_arguments_repair_stream(
+            response.bytes_stream(),
+        );
+    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+    let logged_stream = create_logged_passthrough_stream(
+        repair_stream,
+        ctx.tag,
+        usage_collector,
+        ctx.streaming_timeout_config(),
+        connection_guard,
+    );
+
+    let body = axum::body::Body::from_stream(logged_stream);
+    builder.body(body).map_err(|e| {
+        log::error!("[{}] 构建原生 Responses 参数补齐流式响应失败: {e}", ctx.tag);
+        ProxyError::Internal(format!("Failed to build streaming response: {e}"))
+    })
 }
 
 /// 处理 /v1/responses/compact 请求（OpenAI Responses Compact API - Codex CLI 透传）
@@ -1963,7 +2041,11 @@ async fn handle_codex_chat_to_responses_transform(
             ctx.streaming_timeout_config(),
         );
         let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
-        let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
+        let sse_stream = record_responses_sse_stream(
+            sse_stream,
+            state.codex_chat_history.clone(),
+            ctx.session_client_provided.then(|| ctx.session_id.clone()),
+        );
 
         let usage_collector = if usage_logging_enabled(state) {
             let state = state.clone();
@@ -1978,7 +2060,7 @@ async fn handle_codex_chat_to_responses_transform(
             let start_time = ctx.start_time;
             let session_id = ctx.usage_session_id();
 
-            Some(SseUsageCollector::new(
+            Some(SseUsageCollector::new_for_converted_stream(
                 start_time,
                 Some(codex_stream_usage_event_filter),
                 move |events, first_token_ms| {
@@ -2099,7 +2181,11 @@ async fn handle_codex_chat_to_responses_transform(
     })?;
     state
         .codex_chat_history
-        .record_response(&responses_response)
+        .record_response(
+            &responses_response,
+            ctx.session_client_provided
+                .then_some(ctx.session_id.as_str()),
+        )
         .await;
 
     // 上游非流式 Chat 省略 usage 时，chat_usage_to_responses_usage 会合成全 0 usage
@@ -2367,7 +2453,7 @@ fn build_codex_anthropic_sse_response(
         let start_time = ctx.start_time;
         let session_id = ctx.usage_session_id();
 
-        Some(SseUsageCollector::new(
+        Some(SseUsageCollector::new_for_converted_stream(
             start_time,
             Some(codex_stream_usage_event_filter),
             move |events, first_token_ms| {

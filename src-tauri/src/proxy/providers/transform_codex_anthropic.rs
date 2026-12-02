@@ -29,6 +29,12 @@ use std::collections::{BTreeMap, HashSet};
 pub(crate) const ANTHROPIC_THINKING_ENCRYPTED_PREFIX: &str = "ccswitch-anthropic-thinking-v1:";
 const TOOL_SEARCH_PROXY_NAME: &str = "tool_search";
 
+/// Anthropic `max_tokens` used when neither the request nor the provider sets an
+/// output ceiling. Codex never sends `max_output_tokens`, so in practice this is
+/// the ceiling for every Codex → Anthropic request without a provider override.
+// Adapted from farion1231/cc-switch 3bde8262 (MIT)
+pub(crate) const DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS: u64 = 32000;
+
 /// Maps Codex's reasoning.effort to the token budget for Anthropic thinking.
 ///
 /// Returning `None` indicates an unrecognized effort value—in that case extended
@@ -304,6 +310,11 @@ pub fn responses_request_to_anthropic(
     let adaptive_by_default = crate::proxy::thinking_optimizer::adaptive_thinking_is_default(model);
     let cannot_disable_thinking =
         crate::proxy::thinking_optimizer::thinking_cannot_be_disabled(model);
+    // Opus 5.5 / Sonnet 5.5 / Fable 5.2 reject `disabled` but accept a tool turn the
+    // model answered without thinking, so unsigned tool history keeps adaptive thinking.
+    // Adapted from farion1231/cc-switch 46726137, 4eba7b37 (MIT)
+    let thinking_history_is_valid = thinking_history_is_valid
+        || crate::proxy::thinking_optimizer::accepts_unsigned_tool_history(model);
 
     // max_output_tokens → max_tokens (required)
     let max_tokens = body
@@ -474,9 +485,11 @@ fn chat_tool_to_anthropic_tool(chat_tool: &Value) -> Option<Value> {
     if let Some(description) = function.get("description").and_then(|value| value.as_str()) {
         tool["description"] = json!(description);
     }
-    if let Some(strict) = function.get("strict").and_then(|value| value.as_bool()) {
-        tool["strict"] = json!(strict);
-    }
+    // `strict` is an OpenAI function-tool flag with no Anthropic Messages
+    // equivalent on this path. Bedrock-hosted Claude validates tool definitions
+    // strictly and rejects it with `400 ... strict: Extra inputs are not permitted`,
+    // so it must not be forwarded.
+    // Adapted from farion1231/cc-switch d15cb087 (MIT)
     Some(tool)
 }
 
@@ -496,10 +509,15 @@ fn map_tool_choice_to_anthropic(tool_choice: &Value, tool_context: &CodexToolCon
                 let upstream_name = tool_context.chat_name_for_response_function(name, namespace);
                 json!({ "type": "tool", "name": upstream_name })
             }
-            Some("custom") => json!({
-                "type": "tool",
-                "name": obj.get("name").and_then(|value| value.as_str()).unwrap_or("")
-            }),
+            // Adapted from farion1231/cc-switch c73d8a48 (MIT)
+            Some("custom") => {
+                let name = obj
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let upstream_name = tool_context.chat_name_for_response_function(name, None);
+                json!({ "type": "tool", "name": upstream_name })
+            }
             Some("tool_search") => {
                 json!({ "type": "tool", "name": TOOL_SEARCH_PROXY_NAME })
             }
@@ -598,6 +616,7 @@ fn convert_input_to_messages(
                     .get("name")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
+                let upstream_name = tool_context.chat_name_for_response_function(name, None);
                 let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
                 push_block(
                     &mut messages,
@@ -605,7 +624,7 @@ fn convert_input_to_messages(
                     json!({
                         "type": "tool_use",
                         "id": call_id,
-                        "name": name,
+                        "name": upstream_name,
                         "input": { "input": input }
                     }),
                 );
@@ -2326,6 +2345,97 @@ mod tests {
         assert_eq!(paired_assistant["content"][0]["type"], "tool_use");
     }
 
+    // Adapted from farion1231/cc-switch 46726137, 4eba7b37 (MIT)
+    #[test]
+    fn test_unsigned_tool_history_keeps_adaptive_thinking_on_models_that_cannot_disable_it() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+        ] {
+            let input = json!({
+                "model": model,
+                "max_output_tokens": 4096,
+                "temperature": 0.5,
+                "reasoning": { "effort": "high" },
+                "tools": [{ "type": "function", "name": "Read", "parameters": {"type": "object"} }],
+                "input": [
+                    { "role": "user", "content": "read the file" },
+                    { "type": "function_call", "call_id": "c1", "name": "Read", "arguments": "{}" },
+                    { "type": "function_call_output", "call_id": "c1", "output": "ok" }
+                ]
+            });
+
+            let result = responses_request_to_anthropic(input, 4096).unwrap();
+
+            assert_eq!(
+                result["thinking"],
+                json!({ "type": "adaptive" }),
+                "model={model}"
+            );
+            assert_eq!(result["output_config"]["effort"], "high", "model={model}");
+            assert!(result.get("temperature").is_none(), "model={model}");
+            let messages = result["messages"].as_array().unwrap();
+            assert_eq!(
+                messages[messages.len() - 2]["content"][0]["type"],
+                "tool_use"
+            );
+        }
+    }
+
+    #[test]
+    fn test_explicit_none_effort_keeps_adaptive_thinking_on_opus_5_5() {
+        let input = json!({
+            "model": "claude-opus-5-5",
+            "max_output_tokens": 4096,
+            "reasoning": { "effort": "none" },
+            "input": [{ "role": "user", "content": "hi" }]
+        });
+
+        let result = responses_request_to_anthropic(input, 4096).unwrap();
+
+        assert_eq!(result["thinking"]["type"], "adaptive");
+        assert_eq!(result["output_config"]["effort"], "low");
+    }
+
+    // Adapted from farion1231/cc-switch d15cb087 (MIT)
+    #[test]
+    fn test_request_tools_do_not_forward_openai_strict_flag() {
+        for strict in [json!(true), json!(false)] {
+            let input = json!({
+                "model": "claude",
+                "max_output_tokens": 100,
+                "input": [{ "role": "user", "content": "hi" }],
+                "tools": [{
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {"type": "object"},
+                    "strict": strict
+                }]
+            });
+            let result = responses_request_to_anthropic(input, 4096).unwrap();
+            let tool = &result["tools"][0];
+            assert_eq!(tool["name"], "get_weather");
+            assert!(tool.get("strict").is_none());
+        }
+    }
+
+    // Adapted from farion1231/cc-switch 3bde8262 (MIT)
+    #[test]
+    fn test_request_shipped_default_leaves_room_for_long_tool_calls() {
+        let input = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoning": { "effort": "xhigh" },
+            "input": [{ "role": "user", "content": "write the file" }]
+        });
+        let result =
+            responses_request_to_anthropic(input, DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS).unwrap();
+        assert_eq!(result["max_tokens"], DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS);
+        let budget = result["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(DEFAULT_CODEX_ANTHROPIC_MAX_TOKENS - budget >= 16000);
+    }
+
     #[test]
     fn test_thinking_requires_all_parallel_tool_results_to_match_paired_turn() {
         let paired = json!([
@@ -3127,5 +3237,35 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
         let sse =
             "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"content\":[]}}\n\n";
         assert!(anthropic_sse_to_message_value(sse).is_err());
+    }
+
+    #[test]
+    fn test_request_long_custom_tool_uses_the_same_name_in_choice_and_history() {
+        let name = format!("custom_{}", "a".repeat(64));
+        let request = json!({
+            "model": "claude",
+            "tools": [{ "type": "custom", "name": name }],
+            "tool_choice": { "type": "custom", "name": name },
+            "input": [
+                { "role": "user", "content": "Use the custom tool." },
+                { "type": "custom_tool_call", "call_id": "call_1", "name": name, "input": "text" },
+                { "type": "custom_tool_call_output", "call_id": "call_1", "output": "done" }
+            ]
+        });
+
+        let result = responses_request_to_anthropic(request, 4096).unwrap();
+        let upstream_name = result["tools"][0]["name"].as_str().unwrap();
+        assert_ne!(upstream_name, name);
+        assert!(upstream_name.len() <= 64);
+        assert_eq!(result["tool_choice"]["name"], upstream_name);
+        assert_eq!(
+            result["messages"][1]["content"][0],
+            json!({
+                "type": "tool_use",
+                "id": "call_1",
+                "name": upstream_name,
+                "input": { "input": "text" }
+            })
+        );
     }
 }

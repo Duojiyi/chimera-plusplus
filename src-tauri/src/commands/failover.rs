@@ -47,6 +47,7 @@ pub async fn add_to_failover_queue(
 }
 
 /// 从故障转移队列移除供应商
+// Adapted from farion1231/cc-switch bd3d3880 (MIT)
 #[tauri::command]
 pub async fn remove_from_failover_queue(
     state: tauri::State<'_, AppState>,
@@ -54,8 +55,9 @@ pub async fn remove_from_failover_queue(
     provider_id: String,
 ) -> Result<(), String> {
     state
-        .db
+        .proxy_service
         .remove_from_failover_queue(&app_type, &provider_id)
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -148,7 +150,10 @@ pub async fn set_auto_failover_enabled(
             .await
         {
             if let Some(provider_id) = auto_added_provider_id {
-                let _ = state.db.remove_from_failover_queue(&app_type, &provider_id);
+                let _ = state
+                    .proxy_service
+                    .remove_from_failover_queue(&app_type, &provider_id)
+                    .await;
             }
             return Err(e);
         }
@@ -158,6 +163,10 @@ pub async fn set_auto_failover_enabled(
         .db
         .set_auto_failover_flag(&app_type, enabled)
         .map_err(|error| error.to_string())?;
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    if config.auto_failover_enabled != enabled {
+        state.proxy_service.advance_route_revision(&app_type);
+    }
     drop(switch_guard);
     drop(lifecycle_guard);
 

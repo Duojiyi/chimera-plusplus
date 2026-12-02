@@ -2,6 +2,7 @@
 //!
 //! 实现 OpenAI SSE → Anthropic SSE 格式转换
 
+use super::codex_chat_common::{chat_content_segments, ChatContentSegment};
 use crate::proxy::sse::{strip_sse_field, take_sse_block};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -31,8 +32,10 @@ struct StreamChoice {
 
 #[derive(Debug, Deserialize)]
 struct Delta {
+    /// 字符串或分段数组（Mistral 开思考后两者在同一条流里交替，#9902）。
+    // Adapted from farion1231/cc-switch 0c1121ce (MIT)
     #[serde(default)]
-    content: Option<String>,
+    content: Option<Value>,
     // OpenRouter/Kimi/其它 使用 reasoning，DeepSeek 使用 reasoning_content
     #[serde(default, alias = "reasoning_content")]
     reasoning: Option<String>,
@@ -317,8 +320,25 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                         if let Some(reasoning) = choice.delta.reasoning.as_ref().filter(|r| !r.is_empty()) {
                                             parts.push((true, reasoning.clone()));
                                         }
-                                        if let Some(content) = &choice.delta.content {
-                                            parts.extend(inline_think.push(content));
+                                        // Adapted from farion1231/cc-switch 0c1121ce (MIT)
+                                        for segment in choice
+                                            .delta
+                                            .content
+                                            .as_ref()
+                                            .map(chat_content_segments)
+                                            .unwrap_or_default()
+                                        {
+                                            match segment {
+                                                ChatContentSegment::Thinking(thinking) => {
+                                                    if inline_think.has_pending() {
+                                                        parts.extend(inline_think.finish());
+                                                    }
+                                                    parts.push((true, thinking));
+                                                }
+                                                ChatContentSegment::Text(content) => {
+                                                    parts.extend(inline_think.push(&content));
+                                                }
+                                            }
                                         }
                                         if choice.finish_reason.is_some()
                                             || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
@@ -1561,5 +1581,37 @@ mod tests {
         )
         .await
         .expect("a terminal response must not await another upstream chunk");
+    }
+
+    #[tokio::test]
+    async fn test_mistral_chunked_content_streams_thinking_and_text() {
+        let input = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"We \"}]}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"add\"}],\"closed\":true},{\"type\":\"text\",\"text\":\"39\"}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":\"1\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let events = collect_anthropic_events(input).await;
+
+        let block_starts: Vec<&str> = events
+            .iter()
+            .filter(|event| event_type(event) == Some("content_block_start"))
+            .filter_map(|event| {
+                event
+                    .pointer("/content_block/type")
+                    .and_then(|v| v.as_str())
+            })
+            .collect();
+        assert_eq!(block_starts, vec!["thinking", "text"]);
+        assert_eq!(
+            collect_delta_text(&events, "thinking_delta", "/delta/thinking"),
+            "We add"
+        );
+        assert_eq!(
+            collect_delta_text(&events, "text_delta", "/delta/text"),
+            "391"
+        );
     }
 }

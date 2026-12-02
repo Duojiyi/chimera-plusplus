@@ -7,6 +7,7 @@ use crate::config::cas::AppliedChangeset;
 use crate::config::{get_claude_settings_path, read_json_file, write_json_file};
 use crate::database::{Database, ProviderUpdateSelection};
 use crate::provider::Provider;
+use crate::proxy::provider_router::RouteRevisions;
 use crate::proxy::server::ProxyServer;
 use crate::proxy::switch_lock::SwitchLockManager;
 use crate::proxy::types::*;
@@ -70,6 +71,9 @@ pub struct ProxyService {
     /// Serializes the shared proxy process lifecycle across all applications.
     /// Lock ordering is always lifecycle -> per-app switch lock.
     lifecycle_lock: Arc<Mutex<()>>,
+    /// Per-app monotonic route revision counter shared with running ProxyServer/ProviderRouter.
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    route_revisions: Arc<RouteRevisions>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,7 +94,16 @@ impl ProxyService {
             app_handle: Arc::new(RwLock::new(None)),
             switch_locks: SwitchLockManager::new(),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            route_revisions: Arc::new(RouteRevisions::new()),
         }
+    }
+
+    pub(crate) fn route_revision(&self, app_type: &str) -> u64 {
+        self.route_revisions.get(app_type)
+    }
+
+    pub(crate) fn advance_route_revision(&self, app_type: &str) -> u64 {
+        self.route_revisions.advance(app_type)
     }
 
     #[cfg(test)]
@@ -618,7 +631,12 @@ impl ProxyService {
 
         // 4. 创建并启动服务器
         let app_handle = self.app_handle.read().await.clone();
-        let server = ProxyServer::new(config.clone(), self.db.clone(), app_handle);
+        let server = ProxyServer::new_with_route_revisions(
+            config.clone(),
+            self.db.clone(),
+            app_handle,
+            self.route_revisions.clone(),
+        );
         let info = server
             .start()
             .await
@@ -1066,6 +1084,7 @@ impl ProxyService {
                 .update_proxy_config_for_app(updated_config)
                 .await
                 .map_err(|e| format!("设置 {app_type_str} enabled 状态失败: {e}"))?;
+            self.advance_route_revision(app_type_str);
 
             // 7) 兼容旧逻辑：写入 any-of 标志（失败不影响功能）
             let _ = self.db.set_live_takeover_active(true).await;
@@ -1171,10 +1190,11 @@ impl ProxyService {
             .update_proxy_config_for_app(updated_config)
             .await
             .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
+        self.advance_route_revision(app_type_str);
 
-        // 4) 清除该应用的健康状态（关闭代理时重置队列状态）
-        self.db
-            .clear_provider_health_for_app(app_type_str)
+        // 4) 清除该应用的健康状态（关闭代理时重置队列状态与内存熔断器）
+        // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+        self.clear_provider_health_for_app(app_type_str)
             .await
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
 
@@ -1255,10 +1275,11 @@ impl ProxyService {
                 .update_proxy_config_for_app(config)
                 .await
                 .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
+            self.advance_route_revision(app_type_str);
         }
 
-        self.db
-            .clear_provider_health_for_app(app_type_str)
+        // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+        self.clear_provider_health_for_app(app_type_str)
             .await
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
 
@@ -3213,13 +3234,32 @@ impl ProxyService {
 
     /// A response may complete after the user explicitly selected a line.
     /// Recheck failover under the same locks as a manual switch.
+    #[allow(dead_code)]
     pub(crate) async fn finish_failover_switch(
         &self,
         app_type: &str,
         provider_id: &str,
     ) -> Result<bool, String> {
+        self.finish_failover_switch_for_revision(app_type, provider_id, None)
+            .await
+    }
+
+    /// A response may complete after the user explicitly selected a line.
+    /// Recheck failover and route revision under the same locks as a manual switch.
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    pub(crate) async fn finish_failover_switch_for_revision(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<bool, String> {
         let _lifecycle_guard = self.lock_lifecycle().await;
         let _switch_guard = self.lock_switch_for_app(app_type).await;
+        if let Some(route_revision) = expected_revision {
+            if self.route_revision(app_type) != route_revision {
+                return Ok(false);
+            }
+        }
         let config = self
             .db
             .get_proxy_config_for_app(app_type)
@@ -3421,6 +3461,10 @@ impl ProxyService {
                     rollback_errors.join("；")
                 )
             });
+        }
+
+        if logical_target_changed {
+            self.advance_route_revision(app_type_enum.as_str());
         }
 
         if let Some(server) = self.server.read().await.as_ref() {
@@ -4094,10 +4138,11 @@ impl ProxyService {
 
         let mut codex_receipts = Vec::new();
         let attempt: Result<(), String> = async {
-            let server = ProxyServer::new(
+            let server = ProxyServer::new_with_route_revisions(
                 next.clone(),
                 self.db.clone(),
                 self.app_handle.read().await.clone(),
+                self.route_revisions.clone(),
             );
             let info = server
                 .start()
@@ -4134,10 +4179,11 @@ impl ProxyService {
                 failures.push(format!("恢复旧代理配置失败: {e}"));
             }
             if guard.is_none() {
-                let restored = ProxyServer::new(
+                let restored = ProxyServer::new_with_route_revisions(
                     previous.clone(),
                     self.db.clone(),
                     self.app_handle.read().await.clone(),
+                    self.route_revisions.clone(),
                 );
                 match restored.start().await {
                     Ok(_) => {
@@ -4217,6 +4263,48 @@ impl ProxyService {
             log::info!("已重置 Provider {provider_id} (app: {app_type}) 的熔断器");
         }
         Ok(())
+    }
+
+    /// 移出故障转移队列：DB 清掉它的健康状态，运行中的路由也丢掉它的熔断器，
+    /// 再加回队列时路由和卡片显示的一样是健康的。
+    // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+    pub async fn remove_from_failover_queue(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<(), crate::error::AppError> {
+        self.db.remove_from_failover_queue(app_type, provider_id)?;
+        self.forget_circuit_breakers(app_type, Some(provider_id))
+            .await;
+        Ok(())
+    }
+
+    /// 清掉一个应用的健康状态，DB 和运行中路由的熔断器一起清。
+    // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+    pub async fn clear_provider_health_for_app(
+        &self,
+        app_type: &str,
+    ) -> Result<(), crate::error::AppError> {
+        self.db.clear_provider_health_for_app(app_type).await?;
+        self.forget_circuit_breakers(app_type, None).await;
+        Ok(())
+    }
+
+    async fn forget_circuit_breakers(&self, app_type: &str, provider_id: Option<&str>) {
+        if let Some(server) = self.server.read().await.as_ref() {
+            server.forget_circuit_breakers(app_type, provider_id).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn provider_router(
+        &self,
+    ) -> Option<Arc<crate::proxy::provider_router::ProviderRouter>> {
+        self.server
+            .read()
+            .await
+            .as_ref()
+            .map(|server| server.provider_router())
     }
 }
 
@@ -9573,5 +9661,122 @@ experimental_bearer_token = "PROXY_MANAGED"
             .expect("read backup")
             .expect("backup exists");
         assert_eq!(backup.original_config, original_backup);
+    }
+
+    // Adapted from farion1231/cc-switch bd3d3880 (MIT)
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn clearing_health_makes_a_tripped_provider_routable_again() {
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().unwrap());
+        let app = "claude";
+        for id in ["a", "b"] {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.into(), id.into(), json!({}), None),
+            )
+            .unwrap();
+            db.add_to_failover_queue(app, id).unwrap();
+        }
+        let mut config = db.get_proxy_config_for_app(app).await.unwrap();
+        config.auto_failover_enabled = true;
+        let threshold = config.circuit_failure_threshold;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        let mut global = db.get_global_proxy_config().await.unwrap();
+        global.listen_port = 0;
+        db.update_global_proxy_config(global).await.unwrap();
+
+        let service = ProxyService::new(db.clone());
+        service.start().await.expect("start proxy");
+        let router = service.provider_router().await.expect("running router");
+
+        let routed = |router: Arc<crate::proxy::provider_router::ProviderRouter>| async move {
+            match router.select_providers(app).await {
+                Ok(providers) => providers.into_iter().map(|p| p.id).collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            }
+        };
+        let trip = |router: Arc<crate::proxy::provider_router::ProviderRouter>,
+                    id: &'static str| async move {
+            for _ in 0..threshold {
+                router
+                    .record_result(id, app, false, false, None)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 移出队列再加回来：卡片是健康的，路由也要能选到它。
+        trip(router.clone(), "b").await;
+        assert_eq!(routed(router.clone()).await, vec!["a"]);
+        service.remove_from_failover_queue(app, "b").await.unwrap();
+        db.add_to_failover_queue(app, "b").unwrap();
+        assert_eq!(routed(router.clone()).await, vec!["a", "b"]);
+
+        // 退出路由时整个应用的健康状态清零，熔断器也一起清。
+        trip(router.clone(), "a").await;
+        trip(router.clone(), "b").await;
+        assert!(routed(router.clone()).await.is_empty());
+        service.clear_provider_health_for_app(app).await.unwrap();
+        assert_eq!(routed(router.clone()).await, vec!["a", "b"]);
+
+        service.stop().await.expect("stop proxy");
+    }
+
+    // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stale_failover_switch_does_not_overwrite_manual_route_switch() {
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().unwrap());
+        let app = "claude";
+        for id in ["a", "b", "c"] {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.into(), id.into(), json!({"env": {}}), None),
+            )
+            .unwrap();
+        }
+        db.set_current_provider(app, "a").unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some("a")).unwrap();
+        let mut config = db.get_proxy_config_for_app(app).await.unwrap();
+        config.enabled = true;
+        config.auto_failover_enabled = true;
+        db.update_proxy_config_for_app(config).await.unwrap();
+
+        let service = ProxyService::new(db.clone());
+        let rev_before = service.route_revision(app);
+
+        // User manually switches to "c" while an older failover request to "b" is in flight.
+        service
+            .hot_switch_provider(app, "c")
+            .await
+            .expect("manual switch to c");
+        let rev_after = service.route_revision(app);
+        assert_ne!(rev_after, rev_before);
+
+        // Stale failover completion carrying rev_before must be ignored.
+        let stale_applied = service
+            .finish_failover_switch_for_revision(app, "b", Some(rev_before))
+            .await
+            .expect("stale failover check");
+        assert!(!stale_applied);
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+            Some("c")
+        );
+
+        // Fresh failover completion carrying rev_after succeeds.
+        let fresh_applied = service
+            .finish_failover_switch_for_revision(app, "b", Some(rev_after))
+            .await
+            .expect("fresh failover check");
+        assert!(fresh_applied);
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+            Some("b")
+        );
     }
 }

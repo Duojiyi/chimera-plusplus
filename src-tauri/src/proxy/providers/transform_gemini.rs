@@ -56,12 +56,6 @@ pub fn anthropic_to_gemini_with_shadow(
     session_id: Option<&str>,
 ) -> Result<Value, ProxyError> {
     let mut result = json!({});
-    let shadow_turns = shadow_store
-        .zip(provider_id)
-        .zip(session_id)
-        .and_then(|((store, provider_id), session_id)| store.get_session(provider_id, session_id))
-        .map(|snapshot| snapshot.turns)
-        .unwrap_or_default();
 
     let messages = body.get("messages").and_then(|value| value.as_array());
 
@@ -73,14 +67,37 @@ pub fn anthropic_to_gemini_with_shadow(
         result["systemInstruction"] = system;
     }
 
+    // Adapted from farion1231/cc-switch 8162adb3 (MIT)
     if let Some(messages) = messages {
-        let mut contents = convert_messages_to_contents(messages, &shadow_turns)?;
+        let (shadow_turns, retained_signatures) = shadow_store
+            .zip(provider_id)
+            .zip(session_id)
+            .and_then(|((store, provider_id), session_id)| {
+                let tool_call_ids: HashSet<_> = messages
+                    .iter()
+                    .filter(|message| {
+                        message.get("role").and_then(Value::as_str) == Some("assistant")
+                    })
+                    .filter_map(|message| message.get("content").and_then(Value::as_array))
+                    .flatten()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|block| block.get("id").and_then(Value::as_str))
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                store.get_session(provider_id, session_id, tool_call_ids)
+            })
+            .map(|snapshot| (snapshot.turns, snapshot.thought_signatures))
+            .unwrap_or_default();
+
+        let (mut contents, current_turn_start) =
+            convert_messages_to_contents(messages, &shadow_turns, retained_signatures)?;
         if body
             .get("model")
             .and_then(Value::as_str)
+            .map(str::trim)
             .is_some_and(requires_gemini_thought_signature)
         {
-            let filled = fill_skip_thought_signatures(&mut contents);
+            let filled = fill_skip_thought_signatures(&mut contents[current_turn_start..]);
             if filled > 0 {
                 log::debug!(
                     "[Claude] Filled {filled} missing Gemini thought signature(s) with the skip placeholder"
@@ -304,11 +321,17 @@ fn build_system_instruction(
         collect_system_texts(system, &mut texts)?;
     }
 
+    // Only system messages that lead the conversation are hoisted. Ones that
+    // appear later (Claude Code's per-turn `<total_tokens>` budget, steer
+    // reminders) stay in place as contents: hoisting them would rewrite the
+    // instruction ahead of the whole history every turn and break the
+    // upstream prefix cache.
+    // Adapted from farion1231/cc-switch da830bfd (MIT)
     if let Some(messages) = messages {
-        for message in messages {
-            if message.get("role").and_then(|value| value.as_str()) != Some("system") {
-                continue;
-            }
+        for message in messages
+            .iter()
+            .take_while(|message| is_system_message(message))
+        {
             if let Some(content) = message.get("content") {
                 collect_system_texts(content, &mut texts)?;
             }
@@ -322,6 +345,10 @@ fn build_system_instruction(
     Ok(Some(json!({
         "parts": [{ "text": texts.join("\n\n") }]
     })))
+}
+
+fn is_system_message(message: &Value) -> bool {
+    message.get("role").and_then(|value| value.as_str()) == Some("system")
 }
 
 fn collect_system_texts(value: &Value, texts: &mut Vec<String>) -> Result<(), ProxyError> {
@@ -364,6 +391,9 @@ fn build_generation_config(body: &Value) -> Option<Value> {
     if let Some(value) = body.get("stop_sequences") {
         config.insert("stopSequences".to_string(), value.clone());
     }
+    if let Some(thinking_config) = build_thinking_config(body) {
+        config.insert("thinkingConfig".to_string(), thinking_config);
+    }
 
     if config.is_empty() {
         None
@@ -372,11 +402,149 @@ fn build_generation_config(body: &Value) -> Option<Value> {
     }
 }
 
+/// 客户端要的思考强度。
+// Adapted from farion1231/cc-switch 93d0bf18 (MIT)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedThinking {
+    Off,
+    /// low / medium / high / xhigh / max 之一。
+    Effort(&'static str),
+}
+
+/// 目标模型用哪种参数控制思考。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeminiThinkingControl {
+    /// Gemini 2.5：`thinkingBudget`。`off` 是关思考时发的值。
+    Budget { off: i64 },
+    /// Gemini 3 及以后：`thinkingLevel`。`minimal` / `medium` 表示是否收这一档。
+    Level { minimal: bool, medium: bool },
+}
+
+/// 把 Claude 的 `thinking` / `output_config.effort` 换成 Gemini 的 `thinkingConfig`。
+///
+/// Gemini 2.5 只认 `thinkingBudget`（发 `thinkingLevel` 报错）；3 / 4 系用 `thinkingLevel`，
+/// 两个字段同时发会 400。档位按 OpenAI 兼容层的官方换算：
+/// - 2.5 Pro: off=128, low=1024, medium=8192, high/xhigh/max=24576
+/// - 2.5 Flash / Flash-Lite: off=0, low=1024, medium=8192, high/xhigh/max=24576
+/// - 3 / 4 系: off=minimal(支持时)/low, low=low, medium=medium(3 Pro→high), high/xhigh/max=high
+fn build_thinking_config(body: &Value) -> Option<Value> {
+    let control = gemini_thinking_control(body.get("model").and_then(Value::as_str)?)?;
+    let requested = requested_thinking(body)?;
+    Some(match control {
+        GeminiThinkingControl::Budget { off } => {
+            let budget = match requested {
+                RequestedThinking::Off => off,
+                RequestedThinking::Effort("low") => 1024,
+                RequestedThinking::Effort("medium") => 8192,
+                RequestedThinking::Effort(_) => 24_576,
+            };
+            json!({ "thinkingBudget": budget })
+        }
+        GeminiThinkingControl::Level { minimal, medium } => {
+            let level = match requested {
+                RequestedThinking::Off if minimal => "minimal",
+                RequestedThinking::Off | RequestedThinking::Effort("low") => "low",
+                RequestedThinking::Effort("medium") if medium => "medium",
+                RequestedThinking::Effort(_) => "high",
+            };
+            json!({ "thinkingLevel": level })
+        }
+    })
+}
+
+fn requested_thinking(body: &Value) -> Option<RequestedThinking> {
+    let thinking_type = body.pointer("/thinking/type").and_then(Value::as_str);
+    if let Some(effort) = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+    {
+        let effort = match effort {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" => "xhigh",
+            "max" => "max",
+            _ => return None,
+        };
+        return Some(match thinking_type {
+            None | Some("disabled") => RequestedThinking::Off,
+            Some(_) => RequestedThinking::Effort(effort),
+        });
+    }
+    match thinking_type? {
+        "disabled" => Some(RequestedThinking::Off),
+        "adaptive" => Some(RequestedThinking::Effort("xhigh")),
+        "enabled" => {
+            let budget = body
+                .pointer("/thinking/budget_tokens")
+                .and_then(Value::as_u64);
+            Some(RequestedThinking::Effort(match budget {
+                Some(budget) if budget < 4_000 => "low",
+                Some(budget) if budget < 16_000 => "medium",
+                _ => "high",
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn gemini_thinking_control(model: &str) -> Option<GeminiThinkingControl> {
+    const NON_CHAT: [&str; 7] = [
+        "image",
+        "tts",
+        "live",
+        "audio",
+        "transcribe",
+        "translate",
+        "embedding",
+    ];
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if name.split('-').any(|segment| NON_CHAT.contains(&segment))
+        || matches!(
+            name.rsplit('-').next(),
+            Some("minimal" | "low" | "medium" | "high")
+        )
+    {
+        return None;
+    }
+    let (version, family) = name.strip_prefix("gemini-")?.split_once('-')?;
+    let (major, minor) = match version.split_once('.') {
+        Some((major, minor)) => (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?),
+        None => (version.parse::<u32>().ok()?, 0),
+    };
+
+    if major >= 3 {
+        let minimal = family.starts_with("flash-lite")
+            || (family.starts_with("flash") && matches!((major, minor), (3, 0) | (3, 6)));
+        let medium = !((major, minor) == (3, 0) && family.starts_with("pro"));
+        return Some(GeminiThinkingControl::Level { minimal, medium });
+    }
+    if (major, minor) == (2, 5) {
+        if family.starts_with("pro") {
+            return Some(GeminiThinkingControl::Budget { off: 128 });
+        }
+        if family.starts_with("flash") {
+            return Some(GeminiThinkingControl::Budget { off: 0 });
+        }
+    }
+    None
+}
+
+// Adapted from farion1231/cc-switch fd979421, da830bfd, 8162adb3 (MIT)
 fn convert_messages_to_contents(
     messages: &[Value],
     shadow_turns: &[GeminiAssistantTurn],
-) -> Result<Vec<Value>, ProxyError> {
+    mut thought_signature_by_id: HashMap<String, String>,
+) -> Result<(Vec<Value>, usize), ProxyError> {
+    let messages = coalesce_split_tool_result_messages(messages);
+    let messages = messages.as_ref();
     let mut contents = Vec::new();
+    let mut current_turn_start = 0;
     let mut used_shadow_indices = HashSet::new();
     let total_assistant_messages = messages
         .iter()
@@ -392,7 +560,7 @@ fn convert_messages_to_contents(
     // These are used to resolve tool_result→functionResponse names and to
     // attach thought signatures when replaying tool_use→functionCall.
     let mut tool_name_by_id = build_tool_name_map_from_shadow_turns(shadow_turns);
-    let mut thought_signature_by_id = build_thought_signature_map_from_shadow_turns(shadow_turns);
+    thought_signature_by_id.extend(build_thought_signature_map_from_shadow_turns(shadow_turns));
 
     // Pre-scan all assistant messages in the request body to seed
     // tool_name_by_id with every tool_use id mentioned in the conversation
@@ -422,23 +590,61 @@ fn convert_messages_to_contents(
 
     let shadow_start_index = total_assistant_messages.saturating_sub(effective_shadow_turns.len());
     let mut assistant_seen_index = 0usize;
+    // Leading system messages were hoisted into `systemInstruction`.
+    let leading_system_count = messages
+        .iter()
+        .take_while(|message| is_system_message(message))
+        .count();
+    let mut deferred_system: Vec<Value> = Vec::new();
 
-    for message in messages {
+    for message in &messages[leading_system_count..] {
+        // A function call turn must be followed directly by its function
+        // response turn, so a system message wedged between them is held
+        // back until the response has been emitted.
+        if !deferred_system.is_empty() && !contents.last().is_some_and(has_function_call) {
+            contents.append(&mut deferred_system);
+            current_turn_start = contents.len();
+        }
+
         let role = message
             .get("role")
             .and_then(|value| value.as_str())
             .unwrap_or("user");
         if role == "system" {
+            // Gemini contents have no system role; keep a later system message
+            // at its position as a user turn so the converted history stays
+            // append-only across requests (see `build_system_instruction`).
+            let mut texts = Vec::new();
+            if let Some(content) = message.get("content") {
+                collect_system_texts(content, &mut texts)?;
+            }
+            if !texts.is_empty() {
+                let parts: Vec<Value> = texts
+                    .into_iter()
+                    .map(|text| json!({ "text": text }))
+                    .collect();
+                deferred_system.push(json!({ "role": "user", "parts": parts }));
+            }
             continue;
         }
 
         let gemini_role = if role == "assistant" { "model" } else { "user" };
 
         let parts = if role == "assistant" {
+            let (tool_ids, tool_names) = extract_assistant_tool_use_keys(message.get("content"));
+            let has_tools = !tool_ids.is_empty() || !tool_names.is_empty();
             let positional_shadow_index = assistant_seen_index
                 .checked_sub(shadow_start_index)
                 .filter(|index| *index < effective_shadow_turns.len())
-                .filter(|index| !used_shadow_indices.contains(index));
+                .filter(|index| !used_shadow_indices.contains(index))
+                .filter(|index| {
+                    !has_tools
+                        && effective_shadow_turns[*index].tool_calls.is_empty()
+                        && !stored_parts(&effective_shadow_turns[*index].assistant_content)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|part| part.get("functionCall").is_some())
+                            })
+                });
             let tool_use_match_index = find_matching_shadow_turn_for_assistant_message(
                 message.get("content"),
                 effective_shadow_turns,
@@ -493,6 +699,14 @@ fn convert_messages_to_contents(
             contents.push(json!({ "role": gemini_role, "parts": function_responses }));
             contents.push(json!({ "role": gemini_role, "parts": rest }));
             continue;
+        } else if !parts.is_empty()
+            && parts
+                .iter()
+                .all(|part| part.get("functionResponse").is_none())
+        {
+            // Only an independent user message starts another validation turn.
+            // Text and media split off a tool result above belong to that result.
+            current_turn_start = contents.len() + 1;
         }
 
         contents.push(json!({
@@ -500,8 +714,95 @@ fn convert_messages_to_contents(
             "parts": parts
         }));
     }
+    if !deferred_system.is_empty() {
+        contents.append(&mut deferred_system);
+        current_turn_start = contents.len();
+    }
 
-    Ok(contents)
+    Ok((contents, current_turn_start))
+}
+
+/// Merges a run of consecutive user messages into one when two or more of
+/// them carry `tool_result` blocks (#9453).
+// Adapted from farion1231/cc-switch fd979421 (MIT)
+fn coalesce_split_tool_result_messages(messages: &[Value]) -> std::borrow::Cow<'_, [Value]> {
+    let is_user = |message: &Value| {
+        matches!(
+            message.get("role").and_then(|value| value.as_str()),
+            None | Some("user")
+        )
+    };
+    let has_tool_result = |message: &Value| {
+        message
+            .get("content")
+            .and_then(|content| content.as_array())
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.get("type").and_then(|value| value.as_str()) == Some("tool_result")
+                })
+            })
+    };
+    let mergeable_content = |message: &Value| match message.get("content") {
+        None => Some(Vec::new()),
+        Some(Value::String(text)) => Some(vec![json!({ "type": "text", "text": text })]),
+        Some(Value::Array(blocks)) => Some(blocks.clone()),
+        Some(_) => None,
+    };
+
+    let mut result: Option<Vec<Value>> = None;
+    let mut index = 0;
+    while index < messages.len() {
+        let mut end = index;
+        while end < messages.len() && is_user(&messages[end]) {
+            end += 1;
+        }
+        if end == index {
+            if let Some(result) = result.as_mut() {
+                result.push(messages[index].clone());
+            }
+            index += 1;
+            continue;
+        }
+
+        let run = &messages[index..end];
+        let merged = (run
+            .iter()
+            .filter(|message| has_tool_result(message))
+            .count()
+            > 1)
+        .then(|| {
+            run.iter()
+                .map(mergeable_content)
+                .collect::<Option<Vec<_>>>()
+                .map(|blocks| json!({ "role": "user", "content": blocks.concat() }))
+        })
+        .flatten();
+
+        match merged {
+            Some(merged) => {
+                let result = result.get_or_insert_with(|| messages[..index].to_vec());
+                result.push(merged);
+            }
+            None => {
+                if let Some(result) = result.as_mut() {
+                    result.extend_from_slice(run);
+                }
+            }
+        }
+        index = end;
+    }
+
+    match result {
+        Some(result) => std::borrow::Cow::Owned(result),
+        None => std::borrow::Cow::Borrowed(messages),
+    }
+}
+
+fn has_function_call(content: &Value) -> bool {
+    content
+        .get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|part| part.get("functionCall").is_some()))
 }
 
 fn find_matching_shadow_turn_for_assistant_message(
@@ -513,24 +814,26 @@ fn find_matching_shadow_turn_for_assistant_message(
         return None;
     }
 
-    // Prefer exact tool-call id match. With identical tool suffixes across
-    // servers (e.g. `server_a:search` and `server_b:search`) the
-    // normalized-name clause below would otherwise match an earlier shadow
-    // turn whose id is actually wrong for this message, mis-routing replay
-    // state (functionCall id / thoughtSignature) for later tool_result
-    // resolution. Only fall back to name matching when id-based lookup fails
-    // or when the incoming message carries no ids at all.
+    // Never replay another call just because its name matches. In long
+    // conversations an earlier id may have left the full-turn cache. Require
+    // the complete id set so a partial parallel turn cannot add phantom calls.
     if !tool_use_ids.is_empty() {
-        if let Some(index) = shadow_turns.iter().position(|turn| {
-            turn.tool_calls.iter().any(|tool_call| {
-                tool_call
-                    .id
-                    .as_deref()
-                    .is_some_and(|id| tool_use_ids.contains(id))
-            })
-        }) {
-            return Some(index);
-        }
+        return shadow_turns.iter().position(|turn| {
+            let mut ids = turn
+                .tool_calls
+                .iter()
+                .filter_map(|call| call.id.as_deref())
+                .filter(|id| !id.is_empty())
+                .collect::<HashSet<_>>();
+            if let Some(parts) = stored_parts(&turn.assistant_content) {
+                ids.extend(parts.iter().filter_map(|part| {
+                    part.pointer("/functionCall/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                }));
+            }
+            ids.len() == tool_use_ids.len() && ids.iter().all(|id| tool_use_ids.contains(*id))
+        });
     }
 
     shadow_turns.iter().enumerate().find_map(|(index, turn)| {
@@ -791,12 +1094,16 @@ fn normalize_tool_result_response(content: Option<&Value>) -> Value {
     }
 }
 
-fn shadow_parts(content: &Value) -> Option<Vec<Value>> {
-    let mut parts = content
+fn stored_parts(content: &Value) -> Option<&[Value]> {
+    content
         .get("parts")
         .and_then(|value| value.as_array())
-        .cloned()
-        .or_else(|| content.as_array().cloned())?;
+        .or_else(|| content.as_array())
+        .map(Vec::as_slice)
+}
+
+fn shadow_parts(content: &Value) -> Option<Vec<Value>> {
+    let mut parts = stored_parts(content)?.to_vec();
     // Strip synthesized ids before these parts are replayed into a Gemini
     // request body. The shadow store records the Anthropic-facing id so that
     // a tool_result round-trip can find the tool's name, but sending the
@@ -859,31 +1166,13 @@ pub fn extract_anthropic_tool_schema_hints(body: &Value) -> AnthropicToolSchemaH
         .collect()
 }
 
-/// Thought signatures are replayed from the in-memory shadow store, so they are
-/// gone when the app restarts mid tool-call turn or the turn has been evicted.
-/// Gemini 3+ then rejects the rebuilt request with "Function call is missing a
-/// thought_signature". Gemini only validates the first functionCall of each model
-/// step in the current turn (after the last user content that is not just
-/// functionResponse parts), and documents `skip_thought_signature_validator` for
-/// history it cannot trace back. Fill only those calls when they are unsigned;
-/// real signatures, parallel sibling calls and earlier turns are left as is.
+/// Fill the first unsigned function call of each step in the current turn.
+/// The documented placeholder lets Gemini accept rebuilt history whose original
+/// signature is unavailable, for example after a proxy restart.
+// Adapted from farion1231/cc-switch 8162adb3 (MIT)
 fn fill_skip_thought_signatures(contents: &mut [Value]) -> usize {
-    let turn_start = contents
-        .iter()
-        .rposition(|content| {
-            content.get("role").and_then(Value::as_str) == Some("user")
-                && content
-                    .get("parts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts
-                            .iter()
-                            .any(|part| part.get("functionResponse").is_none())
-                    })
-        })
-        .map_or(0, |index| index + 1);
     let mut filled = 0;
-    for content in &mut contents[turn_start..] {
+    for content in contents {
         if content.get("role").and_then(Value::as_str) != Some("model") {
             continue;
         }
@@ -895,18 +1184,26 @@ fn fill_skip_thought_signatures(contents: &mut [Value]) -> usize {
                     .iter_mut()
                     .find(|part| part.get("functionCall").is_some())
             })
+            .and_then(Value::as_object_mut)
         else {
             continue;
         };
-        let has_signature = first_call
-            .get("thoughtSignature")
-            .or_else(|| first_call.get("thought_signature"))
-            .and_then(Value::as_str)
-            .is_some_and(|signature| !signature.is_empty());
+        let has_signature = ["thoughtSignature", "thought_signature"]
+            .iter()
+            .any(|field| {
+                first_call
+                    .get(*field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|signature| !signature.is_empty())
+            });
         if has_signature {
             continue;
         }
-        first_call["thoughtSignature"] = json!(GEMINI_SKIP_THOUGHT_SIGNATURE);
+        first_call.remove("thought_signature");
+        first_call.insert(
+            "thoughtSignature".into(),
+            json!(GEMINI_SKIP_THOUGHT_SIGNATURE),
+        );
         filled += 1;
     }
     filled
@@ -1088,7 +1385,9 @@ fn merge_thought_signatures_from_shadow(
 ) {
     for tool_call in &turn.tool_calls {
         if let (Some(id), Some(sig)) = (&tool_call.id, &tool_call.thought_signature) {
-            thought_signature_by_id.insert(id.clone(), sig.clone());
+            if !id.is_empty() && !sig.is_empty() {
+                thought_signature_by_id.insert(id.clone(), sig.clone());
+            }
         }
     }
 }
@@ -2422,7 +2721,9 @@ mod tests {
             "client-facing id must be synthesized for no-id Gemini responses"
         );
 
-        let snapshot = store.get_session("prov", "sess").expect("shadow recorded");
+        let snapshot = store
+            .get_session("prov", "sess", [])
+            .expect("shadow recorded");
         // (c) tool_calls metadata must agree with the client-visible id.
         let shadow_tool_call_id = snapshot.turns[0].tool_calls[0]
             .id
@@ -2607,7 +2908,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["content"][0]["id"], "call_real_1");
-        let snapshot = store.get_session("prov", "sess").unwrap();
+        let snapshot = store.get_session("prov", "sess", []).unwrap();
         assert_eq!(
             snapshot.turns[0].tool_calls[0].id.as_deref(),
             Some("call_real_1")
@@ -2681,6 +2982,377 @@ mod tests {
                 .get("id")
                 .is_none(),
             "functionResponse.id must also be omitted for synthesized ids"
+        );
+    }
+
+    #[test]
+    fn anthropic_to_gemini_merges_parallel_tool_results_split_across_user_messages() {
+        let input = json!({
+            "messages": [
+                { "role": "user", "content": "Check two cities" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "call_1", "name": "get_weather", "input": { "city": "Tokyo" } },
+                        { "type": "tool_use", "id": "call_2", "name": "get_weather", "input": { "city": "Paris" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "call_1", "content": "Sunny" },
+                        { "type": "text", "text": "reminder 1" }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "call_2", "content": "Rain" },
+                        { "type": "text", "text": "reminder 2" }
+                    ]
+                },
+                { "role": "assistant", "content": "Tokyo is sunny, Paris is rainy." },
+                { "role": "user", "content": "Thanks" }
+            ]
+        });
+
+        let result = anthropic_to_gemini(input).unwrap();
+        let contents = result["contents"].as_array().unwrap();
+
+        assert_eq!(contents.len(), 6);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 2);
+
+        let responses = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(contents[2]["role"], "user");
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["functionResponse"]["id"], "call_1");
+        assert_eq!(responses[1]["functionResponse"]["id"], "call_2");
+
+        assert_eq!(
+            contents[3]["parts"],
+            json!([{ "text": "reminder 1" }, { "text": "reminder 2" }])
+        );
+        assert_eq!(contents[4]["role"], "model");
+        assert_eq!(contents[5]["parts"], json!([{ "text": "Thanks" }]));
+    }
+
+    #[test]
+    fn anthropic_to_gemini_keeps_consecutive_user_messages_without_split_tool_results() {
+        let input = json!({
+            "messages": [
+                { "role": "user", "content": "first" },
+                { "role": "user", "content": [{ "type": "text", "text": "second" }] },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "call_1", "name": "get_weather", "input": { "city": "Tokyo" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "call_1", "content": "Sunny" }]
+                },
+                { "role": "user", "content": "follow-up" }
+            ]
+        });
+
+        let messages = input["messages"].as_array().unwrap();
+        assert!(matches!(
+            coalesce_split_tool_result_messages(messages),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let result = anthropic_to_gemini(input).unwrap();
+        let contents = result["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 5);
+        assert_eq!(contents[0]["parts"], json!([{ "text": "first" }]));
+        assert_eq!(contents[1]["parts"], json!([{ "text": "second" }]));
+        assert_eq!(contents[3]["parts"][0]["functionResponse"]["id"], "call_1");
+        assert_eq!(contents[4]["parts"], json!([{ "text": "follow-up" }]));
+    }
+
+    #[test]
+    fn anthropic_to_gemini_keeps_mid_conversation_system_messages_in_place() {
+        let first = json!({
+            "model": "gemini-3-pro",
+            "system": "Stable instructions",
+            "messages": [
+                { "role": "user", "content": "Existing history" },
+                { "role": "system", "content": "<total_tokens>99900000 tokens left</total_tokens>\n\n" }
+            ]
+        });
+        let mut second = first.clone();
+        second["messages"].as_array_mut().unwrap().extend([
+            json!({ "role": "assistant", "content": "Acknowledged" }),
+            json!({ "role": "user", "content": "Continue" }),
+            json!({
+                "role": "system",
+                "content": [{ "type": "text", "text": "<total_tokens>99899000 tokens left</total_tokens>\n\n" }]
+            }),
+        ]);
+
+        let first = anthropic_to_gemini(first).unwrap();
+        let second = anthropic_to_gemini(second).unwrap();
+
+        assert_eq!(
+            first["systemInstruction"]["parts"][0]["text"],
+            "Stable instructions"
+        );
+        assert_eq!(first["systemInstruction"], second["systemInstruction"]);
+
+        let first_contents = first["contents"].as_array().unwrap();
+        let second_contents = second["contents"].as_array().unwrap();
+        assert_eq!(first_contents.len(), 2);
+        assert_eq!(second_contents.len(), 5);
+        assert_eq!(&second_contents[..2], first_contents.as_slice());
+        assert_eq!(
+            first_contents[1],
+            json!({
+                "role": "user",
+                "parts": [{ "text": "<total_tokens>99900000 tokens left</total_tokens>\n\n" }]
+            })
+        );
+        assert_eq!(second_contents[2]["role"], "model");
+        assert_eq!(
+            second_contents[4],
+            json!({
+                "role": "user",
+                "parts": [{ "text": "<total_tokens>99899000 tokens left</total_tokens>\n\n" }]
+            })
+        );
+    }
+
+    #[test]
+    fn anthropic_to_gemini_moves_system_message_after_function_response() {
+        let input = json!({
+            "model": "gemini-3-pro",
+            "messages": [
+                { "role": "user", "content": "Read the file" },
+                {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} }]
+                },
+                { "role": "system", "content": "<total_tokens>1 tokens left</total_tokens>" },
+                {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "ok" }]
+                }
+            ]
+        });
+
+        let result = anthropic_to_gemini(input).unwrap();
+        let contents = result["contents"].as_array().unwrap();
+
+        assert_eq!(contents.len(), 4);
+        assert!(contents[1]["parts"][0].get("functionCall").is_some());
+        assert!(contents[2]["parts"][0].get("functionResponse").is_some());
+        assert_eq!(
+            contents[3]["parts"][0]["text"],
+            "<total_tokens>1 tokens left</total_tokens>"
+        );
+    }
+
+    #[test]
+    fn signature_replay_retains_evicted_calls_after_seventy_turns() {
+        for synthesized in [false, true] {
+            let store = GeminiShadowStore::default();
+            let mut messages = vec![json!({ "role": "user", "content": "Inspect the files" })];
+            for i in 0..70 {
+                let id = if synthesized {
+                    format!("{SYNTHESIZED_ID_PREFIX}{i}")
+                } else {
+                    format!("call_{i}")
+                };
+                let args = json!({ "pattern": format!("file-{i}.rs") });
+                let signature = format!("sig-{i}");
+                store.record_assistant_turn(
+                    "prov",
+                    "sess",
+                    json!({ "parts": [{
+                        "functionCall": { "id": id, "name": "Glob", "args": args },
+                        "thoughtSignature": signature
+                    }] }),
+                    vec![GeminiToolCallMeta::new(
+                        Some(id.as_str()),
+                        "Glob",
+                        args.clone(),
+                        Some(signature.as_str()),
+                    )],
+                );
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": id, "name": "Glob", "input": args }]
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }]
+                }));
+            }
+            let result = anthropic_to_gemini_with_shadow(
+                json!({ "model": "gemini-3-pro", "messages": messages }),
+                Some(&store),
+                Some("prov"),
+                Some("sess"),
+            )
+            .unwrap();
+            let contents = result["contents"].as_array().unwrap();
+            assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "sig-0");
+            assert_eq!(contents[139]["parts"][0]["thoughtSignature"], "sig-69");
+        }
+    }
+
+    fn thinking_config_for(model: &str, thinking: Value) -> Option<Value> {
+        let mut body = json!({
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{ "role": "user", "content": "Hi" }]
+        });
+        for (key, value) in thinking.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        anthropic_to_gemini(body).unwrap()["generationConfig"]
+            .get("thinkingConfig")
+            .cloned()
+    }
+
+    fn adaptive(effort: &str) -> Value {
+        json!({
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": effort }
+        })
+    }
+
+    #[test]
+    fn thinking_config_maps_effort_to_budget_for_gemini_2_5() {
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash-preview-09-2025",
+        ] {
+            for (effort, budget) in [
+                ("low", 1024),
+                ("medium", 8192),
+                ("high", 24_576),
+                ("xhigh", 24_576),
+                ("max", 24_576),
+            ] {
+                assert_eq!(
+                    thinking_config_for(model, adaptive(effort)),
+                    Some(json!({ "thinkingBudget": budget })),
+                    "model={model}, effort={effort}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_config_maps_effort_to_level_for_gemini_3_and_later() {
+        for model in [
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.8-pro",
+        ] {
+            for (effort, level) in [
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "high"),
+                ("max", "high"),
+            ] {
+                assert_eq!(
+                    thinking_config_for(model, adaptive(effort)),
+                    Some(json!({ "thinkingLevel": level })),
+                    "model={model}, effort={effort}"
+                );
+            }
+        }
+        assert_eq!(
+            thinking_config_for("gemini-3-pro-preview", adaptive("medium")),
+            Some(json!({ "thinkingLevel": "high" }))
+        );
+        assert_eq!(
+            thinking_config_for("gemini-3-pro-preview", adaptive("low")),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+    }
+
+    #[test]
+    fn thinking_config_disabled_sends_lowest_setting_each_model_accepts() {
+        for (model, expected) in [
+            ("gemini-2.5-pro", json!({ "thinkingBudget": 128 })),
+            ("gemini-2.5-flash", json!({ "thinkingBudget": 0 })),
+            ("gemini-2.5-flash-lite", json!({ "thinkingBudget": 0 })),
+            (
+                "gemini-3-flash-preview",
+                json!({ "thinkingLevel": "minimal" }),
+            ),
+            ("gemini-3.6-flash", json!({ "thinkingLevel": "minimal" })),
+            (
+                "gemini-3.1-flash-lite",
+                json!({ "thinkingLevel": "minimal" }),
+            ),
+            ("gemini-4-argon", json!({ "thinkingLevel": "low" })),
+            ("gemini-3.8-flash", json!({ "thinkingLevel": "low" })),
+            ("gemini-3-pro-preview", json!({ "thinkingLevel": "low" })),
+        ] {
+            assert_eq!(
+                thinking_config_for(model, json!({ "thinking": { "type": "disabled" } })),
+                Some(expected.clone()),
+                "model={model}"
+            );
+            assert_eq!(
+                thinking_config_for(model, json!({ "output_config": { "effort": "high" } })),
+                Some(expected),
+                "model={model}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_config_omitted_for_unknown_models_or_missing_signal() {
+        for model in [
+            "gemini-2.0-flash",
+            "gemini-3-pro-high",
+            "gemini-2.5-flash-image",
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-live",
+            "gemini-embedding-001",
+            "claude-sonnet-5",
+        ] {
+            assert_eq!(
+                thinking_config_for(model, adaptive("high")),
+                None,
+                "{model}"
+            );
+        }
+        assert_eq!(thinking_config_for("gemini-2.5-flash", json!({})), None);
+    }
+
+    #[test]
+    fn thinking_config_keeps_default_adaptive_of_5x_client_models() {
+        let mut body = json!({
+            "model": "gemini-3.8-flash",
+            "output_config": { "effort": "high" },
+            "messages": [{ "role": "user", "content": "Hi" }]
+        });
+        assert_eq!(
+            thinking_config_for("gemini-3.8-flash", body.clone()),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        super::super::transform::make_default_adaptive_thinking_explicit(
+            &mut body,
+            Some("claude-opus-5-5"),
+        );
+        assert_eq!(
+            anthropic_to_gemini(body).unwrap()["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "high" })
         );
     }
 }

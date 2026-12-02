@@ -248,11 +248,24 @@ pub fn anthropic_to_responses(
     // stop_sequences → 丢弃 (Responses API 不支持)
 
     // 转换 tools (过滤 BatchTool)
+    let mut hosted_web_search_names: Vec<String> = Vec::new();
     if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
         let response_tools: Vec<Value> = tools
             .iter()
             .filter(|t| t.get("type").and_then(|v| v.as_str()) != Some("BatchTool"))
             .map(|t| {
+                let is_hosted_web_search = t
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tt| tt == "web_search" || tt.starts_with("web_search_"));
+                if is_hosted_web_search {
+                    let name = t
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("web_search");
+                    hosted_web_search_names.push(name.to_string());
+                    return json!({ "type": "web_search" });
+                }
                 let mut tool = json!({
                     "type": "function",
                     "name": t.get("name").and_then(|n| n.as_str()).unwrap_or(""),
@@ -276,7 +289,7 @@ pub fn anthropic_to_responses(
     }
 
     if let Some(v) = body.get("tool_choice") {
-        result["tool_choice"] = map_tool_choice_to_responses(v);
+        result["tool_choice"] = map_tool_choice_to_responses(v, &hosted_web_search_names);
         if is_codex_oauth {
             if let Some(disable_parallel) =
                 v.get("disable_parallel_tool_use").and_then(Value::as_bool)
@@ -382,7 +395,7 @@ pub fn anthropic_to_responses(
     Ok(result)
 }
 
-fn map_tool_choice_to_responses(tool_choice: &Value) -> Value {
+fn map_tool_choice_to_responses(tool_choice: &Value, hosted_web_search_names: &[String]) -> Value {
     match tool_choice {
         Value::String(_) => tool_choice.clone(),
         Value::Object(obj) => match obj.get("type").and_then(|t| t.as_str()) {
@@ -390,18 +403,55 @@ fn map_tool_choice_to_responses(tool_choice: &Value) -> Value {
             Some("any") => json!("required"),
             Some("auto") => json!("auto"),
             Some("none") => json!("none"),
-            // Anthropic forced tool -> Responses function tool selector
+            // Anthropic forced tool -> Responses hosted web_search or function tool selector
             Some("tool") => {
                 let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                json!({
-                    "type": "function",
-                    "name": name
-                })
+                if hosted_web_search_names.iter().any(|ws| ws == name) {
+                    json!({ "type": "web_search" })
+                } else {
+                    json!({
+                        "type": "function",
+                        "name": name
+                    })
+                }
             }
             _ => tool_choice.clone(),
         },
         _ => tool_choice.clone(),
     }
+}
+
+/// xAI Responses 的 `ModelToolChoice` 不接受 `{"type":"web_search"}`。
+/// 强制托管搜索时改成 `"required"`，并去掉其它工具，否则 required 可能落到本地函数上。
+/// 字符串选择和函数选择不动。没有存活的 web_search 工具时删掉这条 choice，避免空工具列表配 required。
+// Adapted from farion1231/cc-switch 5ba95160 (MIT)
+pub(crate) fn rewrite_xai_hosted_web_search_tool_choice(body: &mut Value) -> bool {
+    let is_hosted_choice = body
+        .get("tool_choice")
+        .and_then(Value::as_object)
+        .and_then(|choice| choice.get("type"))
+        .and_then(Value::as_str)
+        == Some("web_search");
+    if !is_hosted_choice {
+        return false;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return false;
+    };
+    if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"));
+    }
+    let has_search = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if has_search {
+        obj.insert("tool_choice".to_string(), json!("required"));
+    } else {
+        obj.remove("tool_choice");
+        obj.remove("tools");
+    }
+    true
 }
 
 pub(crate) fn map_responses_stop_reason(
@@ -903,6 +953,71 @@ pub fn responses_to_anthropic(body: Value) -> Result<Value, ProxyError> {
     });
 
     Ok(result)
+}
+
+/// Send mid-conversation `role: system` items in Responses `input` as `user`
+/// messages at their position.
+///
+/// OpenAI-compatible gateways translating Responses requests to Gemini hoist
+/// every `role: system` item into Gemini's leading `systemInstruction`, so
+/// per-turn reminders appended by Claude Code / Claude Desktop rewrite the
+/// start of the prompt and wipe the upstream prefix cache (#10090). Keep any
+/// leading run of `system` items as is, demote later ones to `user` in place
+/// (dropping empty ones), and defer any that sit between a `function_call` and
+/// its `function_call_output` items until right after the outputs so call and
+/// output turns stay adjacent.
+// Adapted from farion1231/cc-switch 0afb1f26 (MIT)
+pub(crate) fn demote_mid_conversation_system_messages(result: &mut Value) {
+    fn has_role(item: &Value, role: &str) -> bool {
+        item.get("role").and_then(Value::as_str) == Some(role)
+    }
+
+    fn is_function_call_output(item: &Value) -> bool {
+        item.get("type").and_then(Value::as_str) == Some("function_call_output")
+    }
+
+    fn is_empty_content(item: &Value) -> bool {
+        match item.get("content") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty(),
+            Some(Value::Array(parts)) => {
+                parts.is_empty()
+                    || parts.iter().all(|part| {
+                        part.get("type").and_then(Value::as_str) == Some("input_text")
+                            && part.get("text").and_then(Value::as_str) == Some("")
+                    })
+            }
+            Some(_) => false,
+        }
+    }
+
+    let Some(input) = result.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let leading = input
+        .iter()
+        .take_while(|item| has_role(item, "system"))
+        .count();
+    if !input[leading..].iter().any(|item| has_role(item, "system")) {
+        return;
+    }
+
+    let tail = input.split_off(leading);
+    let mut deferred = Vec::new();
+    for mut item in tail {
+        if has_role(&item, "system") {
+            if !is_empty_content(&item) {
+                item["role"] = json!("user");
+                deferred.push(item);
+            }
+            continue;
+        }
+        if !is_function_call_output(&item) {
+            input.append(&mut deferred);
+        }
+        input.push(item);
+    }
+    input.append(&mut deferred);
 }
 
 #[cfg(test)]
@@ -2386,5 +2501,96 @@ mod tests {
         assert_eq!(result["output_tokens"], json!(0));
         assert_eq!(result["cache_read_input_tokens"], json!(60));
         assert_eq!(result["cache_creation_input_tokens"], json!(20));
+    }
+
+    #[test]
+    fn demote_mid_conversation_system_messages_keeps_leading_and_tool_outputs_adjacent() {
+        let mut result = json!({
+            "model": "gemini-4-hydrogen",
+            "instructions": "You are Claude Code.",
+            "input": [
+                { "role": "system", "content": [{ "type": "input_text", "text": "leading" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "hello" }] },
+                { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "between" }] },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "" }] },
+                { "role": "system", "content": "" },
+                { "role": "system", "content": [{ "type": "input_text", "text": "tail" }] }
+            ]
+        });
+
+        demote_mid_conversation_system_messages(&mut result);
+
+        assert_eq!(result["instructions"], "You are Claude Code.");
+        assert_eq!(
+            result["input"],
+            json!([
+                { "role": "system", "content": [{ "type": "input_text", "text": "leading" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "hello" }] },
+                { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_1", "output": "ok" },
+                { "role": "user", "content": [{ "type": "input_text", "text": "between" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "tail" }] }
+            ])
+        );
+    }
+
+    #[test]
+    fn demote_mid_conversation_system_messages_leaves_requests_without_mid_system_untouched() {
+        let original = json!({
+            "model": "gemini-4-hydrogen",
+            "instructions": "You are Claude Code.",
+            "input": [
+                { "role": "system", "content": [{ "type": "input_text", "text": "leading" }] },
+                { "role": "user", "content": [{ "type": "input_text", "text": "hello" }] }
+            ]
+        });
+        let mut result = original.clone();
+        demote_mid_conversation_system_messages(&mut result);
+        assert_eq!(result, original);
+    }
+
+    #[test]
+    fn xai_hosted_web_search_choice_becomes_required_and_drops_other_tools() {
+        let mut body = json!({
+            "model": "grok-4.5",
+            "tools": [
+                {"type": "function", "name": "Bash"},
+                {"type": "web_search"}
+            ],
+            "tool_choice": {"type": "web_search"}
+        });
+
+        assert!(rewrite_xai_hosted_web_search_tool_choice(&mut body));
+        assert_eq!(body["tool_choice"], json!("required"));
+        assert_eq!(body["tools"], json!([{"type": "web_search"}]));
+        assert!(!rewrite_xai_hosted_web_search_tool_choice(&mut body));
+    }
+
+    #[test]
+    fn xai_rewrite_leaves_string_and_function_tool_choice() {
+        let mut auto =
+            json!({"tool_choice": "auto", "tools": [{"type": "function", "name": "Bash"}]});
+        assert!(!rewrite_xai_hosted_web_search_tool_choice(&mut auto));
+        assert_eq!(auto["tool_choice"], json!("auto"));
+
+        let mut function = json!({
+            "tool_choice": {"type": "function", "name": "Bash"},
+            "tools": [{"type": "function", "name": "Bash"}]
+        });
+        assert!(!rewrite_xai_hosted_web_search_tool_choice(&mut function));
+        assert_eq!(function["tool_choice"]["name"], json!("Bash"));
+    }
+
+    #[test]
+    fn xai_rewrite_drops_choice_when_no_web_search_tool_survives() {
+        let mut body = json!({
+            "tools": [{"type": "function", "name": "Bash"}],
+            "tool_choice": {"type": "web_search"}
+        });
+        assert!(rewrite_xai_hosted_web_search_tool_choice(&mut body));
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("tools").is_none());
     }
 }

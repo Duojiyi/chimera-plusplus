@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -162,16 +162,32 @@ pub async fn handle_streaming(
         format_headers(response.headers())
     );
     // 检查流式响应是否被压缩（SSE 通常不压缩，如果压缩则 SSE 解析会失败）
-    if let Some(encoding) = get_content_encoding(response.headers()) {
+    let stream_content_encoding = get_content_encoding(response.headers());
+    if let Some(encoding) = stream_content_encoding.as_deref() {
         log::warn!(
             "[{}] 流式响应含 content-encoding={encoding}，SSE 解析可能失败。\
-             上游在 accept-encoding 透传后压缩了 SSE 流。",
+             上游在 accept-encoding 透传后压缩了 SSE 流；model 回写对该流跳过。",
             ctx.tag
         );
     }
 
     let mut response_headers = response.headers().clone();
     strip_hop_by_hop_response_headers(&mut response_headers);
+
+    // Claude /v1/messages 透传：把响应 model 回写为客户端请求 model。rewrite 会改变
+    // SSE 字节数，必须剥掉 Content-Length 等实体头，否则下游按旧长度截断/挂起。
+    // 压缩流的字节不是明文 SSE，按 UTF-8 事件边界重写会产出带 content-encoding 的
+    // 损坏文本；此时退回原样透传，而不是重写。
+    // Adapted from farion1231/cc-switch 50473613 (MIT)
+    let force_response_model = if status.is_success() && stream_content_encoding.is_none() {
+        super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if force_response_model.is_some() {
+        strip_entity_headers_for_rebuilt_body(&mut response_headers);
+    }
 
     let mut builder = axum::response::Response::builder().status(status);
 
@@ -189,13 +205,14 @@ pub async fn handle_streaming(
     // 获取流式超时配置
     let timeout_config = ctx.streaming_timeout_config();
 
-    // 创建带日志和超时的透传流
-    let logged_stream = create_logged_passthrough_stream(
+    // 创建带日志、超时与可选 model 回写的透传流
+    let logged_stream = create_logged_passthrough_stream_with_model_rewrite(
         stream,
         ctx.tag,
         usage_collector,
         timeout_config,
         connection_guard,
+        force_response_model,
     );
 
     let body = axum::body::Body::from_stream(logged_stream);
@@ -306,6 +323,41 @@ pub async fn handle_non_streaming(
         log::debug!("[{}] usage logging 已关闭，跳过非流式 usage 解析", ctx.tag);
     }
 
+    // Claude /v1/messages 透传：在 usage 解析之后把响应 model 写回客户端请求模型，
+    // 避免 Claude Code 因 message.model 与本轮请求 model 不一致而剥离带 signature 的 thinking。
+    // Adapted from farion1231/cc-switch 50473613 (MIT)
+    let mut body_bytes = body_bytes;
+    if status.is_success() && get_content_encoding(&response_headers).is_none() {
+        if let Some(client_model) =
+            super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+        {
+            if let Ok(mut json_value) = serde_json::from_slice::<Value>(&body_bytes) {
+                if super::model_mapper::rewrite_anthropic_response_model(
+                    &mut json_value,
+                    client_model,
+                ) {
+                    match serde_json::to_vec(&json_value) {
+                        Ok(rewritten) => {
+                            log::debug!(
+                                "[{}] response model rewritten to client request model={}",
+                                ctx.tag,
+                                client_model
+                            );
+                            body_bytes = Bytes::from(rewritten);
+                            strip_entity_headers_for_rebuilt_body(&mut response_headers);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[{}] failed to serialize rewritten response model body: {e}",
+                                ctx.tag
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 构建响应
     let mut builder = axum::response::Response::builder().status(status);
     for (key, value) in response_headers.iter() {
@@ -350,12 +402,39 @@ pub struct SseUsageCollector {
 
 struct SseUsageCollectorInner {
     events: Mutex<Vec<Value>>,
-    first_event_time: Mutex<Option<std::time::Instant>>,
-    first_event_set: AtomicBool,
+    first_output_time: OnceLock<std::time::Instant>,
     start_time: std::time::Instant,
     on_complete: UsageCallbackWithTiming,
     should_collect: Option<StreamUsageEventFilter>,
+    /// 观察的流是不是转换层合成的（上游格式与客户端格式不同）。
+    converted_stream: bool,
     finished: AtomicBool,
+}
+
+/// 速度上限（tok/s）：超过该值的样本属于整包突发或异常计时，不应污染速度汇总。
+// Adapted from farion1231/cc-switch d4290287 (MIT)
+pub(crate) const SPEED_MAX_TPS: u64 = 10_000;
+
+/// 过滤非 2xx 响应及超上限（> 10,000 tok/s）的异常首字计时，避免畸形/错误流拉歪 TPS。
+pub(crate) fn sanitize_stream_first_token_ms(
+    status_code: u16,
+    output_tokens: u32,
+    latency_ms: u64,
+    first_token_ms: Option<u64>,
+) -> Option<u64> {
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    let ttft = first_token_ms?;
+    let generation_ms = latency_ms.saturating_sub(ttft);
+    if output_tokens >= 100
+        && (generation_ms == 0
+            || u64::from(output_tokens).saturating_mul(1000)
+                > SPEED_MAX_TPS.saturating_mul(generation_ms))
+    {
+        return None;
+    }
+    Some(ttft)
 }
 
 impl SseUsageCollector {
@@ -365,15 +444,39 @@ impl SseUsageCollector {
         should_collect: Option<StreamUsageEventFilter>,
         callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
     ) -> Self {
+        Self::build(start_time, should_collect, false, callback)
+    }
+
+    /// 观察转换层合成的流时用它（例如 OpenAI Chat 上游转成 Anthropic 给 Claude Code）。
+    ///
+    /// 转换器只在拿到可见内容时才合成内容帧：上游先做隐藏推理时，合成流里第一个
+    /// 内容帧要等推理结束、正文开始才出现，而输出 token（分子）仍含全部推理 token。
+    /// 按内容帧算首字会把推理时间扣出生成窗口，速度虚高好几倍。所以转换流沿用
+    /// 「第一个非元数据事件」的计时，推理时间留在分母里。
+    // Adapted from farion1231/cc-switch d4290287 (MIT)
+    pub fn new_for_converted_stream(
+        start_time: std::time::Instant,
+        should_collect: Option<StreamUsageEventFilter>,
+        callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::build(start_time, should_collect, true, callback)
+    }
+
+    fn build(
+        start_time: std::time::Instant,
+        should_collect: Option<StreamUsageEventFilter>,
+        converted_stream: bool,
+        callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
         let on_complete: UsageCallbackWithTiming = Arc::new(callback);
         Self {
             inner: Arc::new(SseUsageCollectorInner {
                 events: Mutex::new(Vec::new()),
-                first_event_time: Mutex::new(None),
-                first_event_set: AtomicBool::new(false),
+                first_output_time: OnceLock::new(),
                 start_time,
                 on_complete,
                 should_collect,
+                converted_stream,
                 finished: AtomicBool::new(false),
             }),
         }
@@ -386,21 +489,24 @@ impl SseUsageCollector {
             .unwrap_or(true)
     }
 
-    /// 标记首个被收集的 SSE 事件时间，沿用 `first_token_ms` 的既有近似语义。
-    async fn mark_first_collected_event_time(&self) {
-        if self.inner.first_event_set.load(Ordering::Acquire) {
+    /// 在每个 SSE data 事件到达时调用，按协议识别首个真实输出 token 时间（semantic TTFT）。
+    // Adapted from farion1231/cc-switch d4290287 (MIT)
+    pub fn observe_data(&self, event_name: Option<&str>, data: &str) {
+        if self.inner.first_output_time.get().is_some() {
             return;
         }
-        let mut first_time = self.inner.first_event_time.lock().await;
-        if first_time.is_none() {
-            *first_time = Some(std::time::Instant::now());
-            self.inner.first_event_set.store(true, Ordering::Release);
+        let starts_output = if self.inner.converted_stream {
+            sse_data_is_non_metadata_event(event_name, data)
+        } else {
+            sse_data_starts_output(event_name, data)
+        };
+        if starts_output {
+            let _ = self.inner.first_output_time.set(std::time::Instant::now());
         }
     }
 
     /// 推送 SSE 事件
     pub async fn push(&self, event: Value) {
-        self.mark_first_collected_event_time().await;
         let mut events = self.inner.events.lock().await;
         events.push(event);
     }
@@ -416,12 +522,138 @@ impl SseUsageCollector {
             std::mem::take(&mut *guard)
         };
 
-        let first_token_ms = {
-            let first_time = self.inner.first_event_time.lock().await;
-            first_time.map(|t| (t - self.inner.start_time).as_millis() as u64)
-        };
+        let first_token_ms = self.inner.first_output_time.get().map(|t| {
+            t.saturating_duration_since(self.inner.start_time)
+                .as_millis() as u64
+        });
 
         (self.inner.on_complete)(events, first_token_ms);
+    }
+}
+
+/// 转换流的首字判定：跳过只宣告响应开始或保活的元数据事件，其余非空事件都算
+/// （见 [`SseUsageCollector::new_for_converted_stream`]）。Chat Completions / Gemini 的
+/// 分块没有事件类型，一律算。
+// Adapted from farion1231/cc-switch d4290287 (MIT)
+fn sse_data_is_non_metadata_event(event_name: Option<&str>, data: &str) -> bool {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return false;
+    }
+    let parsed_type;
+    let effective = if let Some(name) = event_name.map(str::trim).filter(|name| !name.is_empty()) {
+        name
+    } else if let Ok(v) = serde_json::from_str::<Value>(data) {
+        parsed_type = v
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        parsed_type.as_str()
+    } else {
+        ""
+    };
+    !matches!(
+        effective,
+        "response.created" | "response.in_progress" | "ping" | "keepalive"
+    )
+}
+
+/// 判断 JSON 值是否包含实际内容（过滤 `null`、`""`、`[]`、`{}`）。
+fn json_value_non_empty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// 判断一行 SSE data 是否标志着模型开始输出（按协议识别真实内容帧，跳过元数据/空壳帧）。
+// Adapted from farion1231/cc-switch d4290287 (MIT)
+fn sse_data_starts_output(event_name: Option<&str>, data: &str) -> bool {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| event_name.map(str::trim).filter(|name| !name.is_empty()))
+        .unwrap_or("");
+
+    match event_type {
+        // Anthropic Messages SSE
+        "content_block_delta" => {
+            let Some(delta) = value.get("delta") else {
+                return false;
+            };
+            json_value_non_empty(delta.get("text"))
+                || json_value_non_empty(delta.get("thinking"))
+                || json_value_non_empty(delta.get("partial_json"))
+        }
+        "content_block_start" => {
+            let Some(block) = value.get("content_block") else {
+                return false;
+            };
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("tool_use" | "server_tool_use" | "thinking" | "redacted_thinking")
+            ) || json_value_non_empty(block.get("text"))
+        }
+        "message_start" | "message_delta" | "message_stop" | "content_block_stop" | "ping"
+        | "keepalive" | "error" => false,
+
+        // OpenAI Responses SSE
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.reasoning.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => json_value_non_empty(value.get("delta")),
+        "response.output_item.added" => matches!(
+            value.pointer("/item/type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call" | "reasoning")
+        ),
+        other if other.starts_with("response.") => false,
+
+        // OpenAI Chat Completions & Gemini SSE (and untyped chunks)
+        _ => {
+            if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                return choices.iter().any(|choice| {
+                    let Some(delta) = choice.get("delta") else {
+                        return false;
+                    };
+                    json_value_non_empty(delta.get("role"))
+                        || json_value_non_empty(delta.get("content"))
+                        || json_value_non_empty(delta.get("refusal"))
+                        || json_value_non_empty(delta.get("reasoning_content"))
+                        || json_value_non_empty(delta.get("reasoning"))
+                        || json_value_non_empty(delta.get("tool_calls"))
+                        || json_value_non_empty(delta.get("function_call"))
+                });
+            }
+            if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+                return candidates.iter().any(|candidate| {
+                    candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                json_value_non_empty(part.get("text"))
+                                    || json_value_non_empty(part.get("functionCall"))
+                            })
+                        })
+                });
+            }
+            false
+        }
     }
 }
 
@@ -696,6 +928,13 @@ async fn log_usage_blocking(
     let dedup_scope = (app_type != "claude").then_some((app_type, provider_id));
     let request_id = usage.dedup_request_id(dedup_scope);
 
+    let first_token_ms = sanitize_stream_first_token_ms(
+        status_code,
+        usage.output_tokens,
+        latency_ms,
+        first_token_ms,
+    );
+
     log::debug!(
         "[{app_type}] 记录请求日志: id={request_id}, provider={provider_id}, model={model}, streaming={is_streaming}, status={status_code}, latency_ms={latency_ms}, first_token_ms={first_token_ms:?}, session={}, input={}, output={}, cache_read={}, cache_creation={}",
         session_id.as_deref().unwrap_or("none"),
@@ -784,6 +1023,53 @@ pub fn watch_upstream_silence(
     (watched, converted_config)
 }
 
+async fn inspect_sse_event_block(
+    tag: &'static str,
+    event_text: &str,
+    collector: &Option<SseUsageCollector>,
+) {
+    if event_text.trim().is_empty() {
+        return;
+    }
+    let lines = super::sse::split_sse_lines(event_text);
+    let event_name = lines.iter().find_map(|line| strip_sse_field(line, "event"));
+    let data_lines: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| strip_sse_field(line, "data"))
+        .collect();
+    if data_lines.is_empty() {
+        return;
+    }
+    let joined_owned;
+    let data: &str = if data_lines.len() == 1 {
+        data_lines[0]
+    } else {
+        joined_owned = data_lines.join("\n");
+        &joined_owned
+    };
+    if let Some(c) = collector {
+        c.observe_data(event_name, data);
+    }
+    if data.trim() != "[DONE]" {
+        let collected = match collector {
+            Some(c) if c.should_collect(data) => match serde_json::from_str::<Value>(data) {
+                Ok(json_value) => {
+                    c.push(json_value).await;
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        log::trace!(
+            "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
+            data.len()
+        );
+    } else {
+        log::debug!("[{tag}] <<< SSE: [DONE]");
+    }
+}
+
 pub fn create_logged_passthrough_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     tag: &'static str,
@@ -791,12 +1077,36 @@ pub fn create_logged_passthrough_stream(
     timeout_config: StreamingTimeoutConfig,
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_logged_passthrough_stream_with_model_rewrite(
+        stream,
+        tag,
+        usage_collector,
+        timeout_config,
+        connection_guard,
+        None,
+    )
+}
+
+/// 创建带日志记录、超时控制及可选 Claude 响应 `model` 回写的透传流
+// Adapted from farion1231/cc-switch 50473613 (MIT)
+pub fn create_logged_passthrough_stream_with_model_rewrite(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    tag: &'static str,
+    usage_collector: Option<SseUsageCollector>,
+    timeout_config: StreamingTimeoutConfig,
+    connection_guard: Option<ActiveConnectionGuard>,
+    force_response_model: Option<String>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let _conn_guard = connection_guard;
         let mut buffer = String::new();
         let mut utf8_remainder: Vec<u8> = Vec::new();
         let mut collector = usage_collector;
         let mut finish_guard = collector.clone().map(SseUsageFinishGuard::new);
+        let force_model = force_response_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
+        let mut rewrite_active = force_model.is_some();
         let inspect_sse_events =
             collector.is_some() || log::log_enabled!(log::Level::Debug);
         let mut is_first_chunk = true;
@@ -850,42 +1160,60 @@ pub fn create_logged_passthrough_stream(
                         );
                     }
                     is_first_chunk = false;
-                    if inspect_sse_events {
+                    if rewrite_active {
+                        let client_model = force_model.as_deref().unwrap_or("");
                         crate::proxy::sse::append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
-
-                        // 尝试解析并记录完整的 SSE 事件
                         while let Some(event_text) = take_sse_block(&mut buffer) {
-                            if !event_text.trim().is_empty() {
-                                // 提取 data 部分；只有 usage collector 存在时才解析 JSON。
-                                for line in event_text.lines() {
-                                    if let Some(data) = strip_sse_field(line, "data") {
-                                        if data.trim() != "[DONE]" {
-                                            let collected = match &collector {
-                                                Some(c) if c.should_collect(data) => {
-                                                    match serde_json::from_str::<Value>(data) {
-                                                        Ok(json_value) => {
-                                                            c.push(json_value).await;
-                                                            true
-                                                        }
-                                                        Err(_) => false,
-                                                    }
-                                                }
-                                                _ => false,
-                                            };
-                                            log::trace!(
-                                                "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
-                                                data.len()
-                                            );
-                                        } else {
-                                            log::debug!("[{tag}] <<< SSE: [DONE]");
-                                        }
-                                    }
-                                }
+                            inspect_sse_event_block(tag, &event_text, &collector).await;
+                            let is_message_start =
+                                super::sse::split_sse_lines(&event_text)
+                                    .iter()
+                                    .find_map(|line| strip_sse_field(line, "event"))
+                                    == Some("message_start")
+                                    || event_text.contains("\"message_start\"");
+                            let mut out = super::model_mapper::rewrite_anthropic_sse_event_block(
+                                &event_text,
+                                client_model,
+                            );
+                            out.push_str("\n\n");
+                            yield Ok(Bytes::from(out));
+                            if is_message_start {
+                                rewrite_active = false;
+                                break;
                             }
                         }
-                    }
+                        if !rewrite_active {
+                            let mut remainder = std::mem::take(&mut buffer).into_bytes();
+                            if !utf8_remainder.is_empty() {
+                                remainder.extend_from_slice(&utf8_remainder);
+                                utf8_remainder.clear();
+                            }
+                            if !remainder.is_empty() {
+                                if inspect_sse_events {
+                                    crate::proxy::sse::append_utf8_safe(
+                                        &mut buffer,
+                                        &mut utf8_remainder,
+                                        &remainder,
+                                    );
+                                    while let Some(event_text) = take_sse_block(&mut buffer) {
+                                        inspect_sse_event_block(tag, &event_text, &collector).await;
+                                    }
+                                }
+                                yield Ok(Bytes::from(remainder));
+                            }
+                        }
+                    } else {
+                        if inspect_sse_events {
+                            crate::proxy::sse::append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
 
-                    yield Ok(bytes);
+                            // 尝试解析并记录完整的 SSE 事件
+                            while let Some(event_text) = take_sse_block(&mut buffer) {
+                                inspect_sse_event_block(tag, &event_text, &collector).await;
+                            }
+                        }
+
+                        yield Ok(bytes);
+                    }
                 }
                 Some(Err(e)) => {
                     log::error!("[{tag}] 流错误: {e}");
@@ -893,6 +1221,27 @@ pub fn create_logged_passthrough_stream(
                     break;
                 }
                 None => {
+                    if rewrite_active {
+                        if !utf8_remainder.is_empty() {
+                            buffer.push_str(&String::from_utf8_lossy(&utf8_remainder));
+                            utf8_remainder.clear();
+                        }
+                        let tail = std::mem::take(&mut buffer);
+                        if !tail.trim().is_empty() {
+                            let client_model = force_model.as_deref().unwrap_or("");
+                            let body = tail.trim_end_matches(['\r', '\n']);
+                            let trailing = &tail[body.len()..];
+                            let mut out =
+                                super::model_mapper::rewrite_anthropic_sse_event_block(
+                                    body,
+                                    client_model,
+                                );
+                            out.push_str(trailing);
+                            yield Ok(Bytes::from(out));
+                        } else if !tail.is_empty() {
+                            yield Ok(Bytes::from(tail));
+                        }
+                    }
                     // 流正常结束
                     break;
                 }
@@ -1577,5 +1926,198 @@ pub(crate) mod tests {
             Decimal::from_str("1.5").unwrap()
         );
         Ok(())
+    }
+
+    // Adapted from farion1231/cc-switch d4290287 (MIT)
+    #[test]
+    fn sse_data_starts_output_skips_metadata_events_and_triggers_on_semantic_content() {
+        assert!(!sse_data_starts_output(Some("ping"), r#"{"type":"ping"}"#));
+        assert!(!sse_data_starts_output(
+            Some("keepalive"),
+            r#"{"type":"keepalive"}"#
+        ));
+        assert!(!sse_data_starts_output(None, "[DONE]"));
+        assert!(!sse_data_starts_output(None, "  "));
+        assert!(!sse_data_starts_output(None, "not-json"));
+
+        // Anthropic Messages SSE
+        assert!(!sse_data_starts_output(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"id":"msg_1","content":[]}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#
+        ));
+
+        // OpenAI Responses SSE
+        assert!(!sse_data_starts_output(
+            Some("response.created"),
+            r#"{"type":"response.created"}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.output_item.added"),
+            r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.output_item.added"),
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1"}}"#
+        ));
+
+        // OpenAI Chat Completions & Gemini
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#
+        ));
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":20}}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
+        ));
+    }
+
+    #[test]
+    fn sanitize_stream_first_token_ms_guards_non_2xx_and_tps_outliers() {
+        // Non-2xx never records TTFT
+        assert_eq!(
+            sanitize_stream_first_token_ms(500, 500, 2000, Some(100)),
+            None
+        );
+        assert_eq!(
+            sanitize_stream_first_token_ms(429, 200, 1500, Some(50)),
+            None
+        );
+        // Normal 2xx passes through (500 tok / 1.0s = 500 tok/s <= 10,000)
+        assert_eq!(
+            sanitize_stream_first_token_ms(200, 500, 1200, Some(200)),
+            Some(200)
+        );
+        // Sub-ms spike outlier (> 10,000 tok/s: 500 tok in 10ms = 50,000 tok/s) dropped
+        assert_eq!(
+            sanitize_stream_first_token_ms(200, 500, 210, Some(200)),
+            None
+        );
+        // Zero generation window with >=100 output tokens dropped
+        assert_eq!(
+            sanitize_stream_first_token_ms(200, 100, 200, Some(200)),
+            None
+        );
+    }
+
+    // Adapted from farion1231/cc-switch 50473613 (MIT)
+    #[tokio::test]
+    async fn logged_passthrough_stream_rewrites_claude_model_after_usage_collection() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"grok-4.5-build-free\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig_keep\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n",
+        );
+        let chunks: Vec<Result<Bytes, std::io::Error>> = sse
+            .as_bytes()
+            .chunks(19)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(crate::proxy::handler_config::claude_stream_usage_event_filter),
+            {
+                let collected = collected.clone();
+                move |events, _| {
+                    *collected.lock().unwrap() = events;
+                }
+            },
+        );
+
+        let stream = create_logged_passthrough_stream_with_model_rewrite(
+            futures::stream::iter(chunks),
+            "Claude",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            Some("claude-fable-5".to_string()),
+        );
+        futures::pin_mut!(stream);
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.expect("rewritten SSE chunk"));
+        }
+        let emitted = String::from_utf8(out).expect("valid utf8 SSE");
+
+        assert!(emitted.contains("\"model\":\"claude-fable-5\""));
+        assert!(!emitted.contains("grok-4.5-build-free"));
+        assert!(emitted.contains("\"signature\":\"sig_keep\""));
+
+        let events = collected.lock().unwrap().clone();
+        let usage = TokenUsage::from_claude_stream_events(&events).expect("usage parsed");
+        assert_eq!(usage.model.as_deref(), Some("grok-4.5-build-free"));
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 25);
+    }
+
+    #[tokio::test]
+    async fn logged_passthrough_stream_preserves_split_multibyte_utf8_across_passthrough_handoff() {
+        let full = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"grok-4.5-build-free\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"中文\"}}\n\n",
+        );
+        let zhong_start = full.find('中').unwrap();
+        let split_at = zhong_start + 1;
+        let chunk1 = Bytes::copy_from_slice(&full.as_bytes()[..split_at]);
+        let chunk2 = Bytes::copy_from_slice(&full.as_bytes()[split_at..]);
+
+        let stream = create_logged_passthrough_stream_with_model_rewrite(
+            futures::stream::iter(vec![Ok::<_, std::io::Error>(chunk1), Ok(chunk2)]),
+            "Claude",
+            None,
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            Some("claude-fable-5".to_string()),
+        );
+        futures::pin_mut!(stream);
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.expect("stream chunk"));
+        }
+        let emitted = String::from_utf8(out).expect("output must remain valid UTF-8");
+        assert!(emitted.contains("\"model\":\"claude-fable-5\""));
+        assert!(!emitted.contains("grok-4.5-build-free"));
+        assert!(emitted.contains("\"text\":\"中文\""));
+        assert!(!emitted.contains('\u{FFFD}'));
     }
 }

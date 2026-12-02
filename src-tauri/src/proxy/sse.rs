@@ -10,7 +10,7 @@ pub(crate) fn limit_sse_frames<E: std::error::Error + Send + 'static>(
     limit_sse_frames_with_limit(stream, crate::security_limits::MAX_SSE_FRAME_BYTES)
 }
 
-fn limit_sse_frames_with_limit<E: std::error::Error + Send + 'static>(
+pub(crate) fn limit_sse_frames_with_limit<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     limit: usize,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
@@ -53,15 +53,50 @@ fn limit_sse_frames_with_limit<E: std::error::Error + Send + 'static>(
 
 #[inline]
 pub(crate) fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
-    line.strip_prefix(&format!("{field}: "))
-        .or_else(|| line.strip_prefix(&format!("{field}:")))
+    let value = line.strip_prefix(field)?.strip_prefix(':')?;
+    Some(value.strip_prefix(' ').unwrap_or(value))
+}
+
+/// Split an SSE event block into lines per WHATWG SSE line endings (`\r\n`, `\n`, or bare `\r`).
+// Adapted from farion1231/cc-switch 50473613 (MIT)
+pub(crate) fn split_sse_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines.push(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&text[start..i]);
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    lines.push(&text[start..]);
+    lines
 }
 
 #[inline]
 pub(crate) fn take_sse_block(buffer: &mut String) -> Option<String> {
     let mut best: Option<(usize, usize)> = None;
 
-    for (delimiter, len) in [("\r\n\r\n", 4usize), ("\n\n", 2usize)] {
+    for (delimiter, len) in [
+        ("\r\n\r\n", 4usize),
+        ("\n\r\n", 3usize),
+        ("\r\n\n", 3usize),
+        ("\n\n", 2usize),
+        ("\r\r", 2usize),
+    ] {
         if let Some(pos) = buffer.find(delimiter) {
             if best.is_none_or(|(best_pos, _)| pos < best_pos) {
                 best = Some((pos, len));
@@ -73,6 +108,91 @@ pub(crate) fn take_sse_block(buffer: &mut String) -> Option<String> {
     let block = buffer[..pos].to_string();
     buffer.drain(..pos + len);
     Some(block)
+}
+
+/// Per-frame bounded SSE block decoder for streaming response rewriters.
+// Adapted from farion1231/cc-switch 9c2a2b9d / 8b045ff7 (MIT)
+pub(crate) struct SseBuffer {
+    buffer: String,
+    utf8_remainder: Vec<u8>,
+    blocks: std::collections::VecDeque<String>,
+    frame_bytes: usize,
+    tail: u32,
+    max_frame_bytes: usize,
+}
+
+impl SseBuffer {
+    pub(crate) fn new() -> Self {
+        Self::with_limit(crate::security_limits::MAX_SSE_FRAME_BYTES)
+    }
+
+    pub(crate) fn with_limit(max_frame_bytes: usize) -> Self {
+        Self {
+            buffer: String::new(),
+            utf8_remainder: Vec::new(),
+            blocks: std::collections::VecDeque::new(),
+            frame_bytes: 0,
+            tail: 0,
+            max_frame_bytes,
+        }
+    }
+
+    pub(crate) fn try_push_bytes(&mut self, bytes: &[u8]) -> Result<(), std::io::Error> {
+        let mut start = 0usize;
+        for (index, byte) in bytes.iter().enumerate() {
+            if self.frame_bytes == self.max_frame_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "SSE frame exceeds configured limit of {} bytes",
+                        self.max_frame_bytes
+                    ),
+                ));
+            }
+            self.frame_bytes += 1;
+            self.tail = (self.tail << 8) | u32::from(*byte);
+            let is_boundary = self.tail & 0xffff == 0x0a0a
+                || self.tail & 0xffff == 0x0d0d
+                || self.tail & 0x00ff_ffff == 0x0a0d0a
+                || self.tail & 0x00ff_ffff == 0x0d0a0a
+                || self.tail == 0x0d0a0d0a;
+            if is_boundary {
+                append_utf8_safe(
+                    &mut self.buffer,
+                    &mut self.utf8_remainder,
+                    &bytes[start..=index],
+                );
+                while let Some(block) = take_sse_block(&mut self.buffer) {
+                    self.blocks.push_back(block);
+                }
+                start = index + 1;
+                self.frame_bytes = 0;
+                self.tail = 0;
+            }
+        }
+        if start < bytes.len() {
+            append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, &bytes[start..]);
+            while let Some(block) = take_sse_block(&mut self.buffer) {
+                self.blocks.push_back(block);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_block(&mut self) -> Option<String> {
+        self.blocks
+            .pop_front()
+            .or_else(|| take_sse_block(&mut self.buffer))
+    }
+
+    pub(crate) fn take_tail(&mut self) -> String {
+        if !self.utf8_remainder.is_empty() {
+            self.buffer
+                .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
+            self.utf8_remainder.clear();
+        }
+        std::mem::take(&mut self.buffer)
+    }
 }
 
 /// Append raw bytes to a UTF-8 `String` buffer, correctly handling multi-byte

@@ -336,6 +336,17 @@ fn normalize_anthropic_tool_thinking_history(body: &mut Value) -> bool {
 }
 
 fn should_preserve_reasoning_content_for_openai_chat(provider: &Provider, body: &Value) -> bool {
+    // Mistral hosts DeepSeek models but rejects the non-standard field on
+    // assistant history (HTTP 422). The endpoint contract takes precedence
+    // over model-name hints; retain the existing behavior for other gateways.
+    // Adapted from farion1231/cc-switch 5e9812e0, e580a271 (MIT)
+    if ClaudeAdapter::new()
+        .extract_base_url(provider)
+        .is_ok_and(|base_url| super::is_mistral_api(&base_url))
+    {
+        return false;
+    }
+
     if body
         .get("model")
         .and_then(|m| m.as_str())
@@ -359,6 +370,30 @@ fn should_preserve_reasoning_content_for_openai_chat(provider: &Provider, body: 
         .into_iter()
         .flatten()
         .any(|url| matches_vendor_hint(url, REASONING_CONTENT_PRESERVE_VENDOR_HINTS))
+}
+
+fn is_gemini_model_in_body(body: &Value) -> bool {
+    body.get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.to_ascii_lowercase().contains("gemini"))
+}
+
+/// 发往 xAI Responses 的请求。OAuth 卡的地址可被改写，不能只看 base URL。
+// Adapted from farion1231/cc-switch 5ba95160 (MIT)
+fn claude_responses_targets_xai(provider: &Provider) -> bool {
+    if provider.is_xai_oauth() {
+        return true;
+    }
+    [
+        provider.settings_config.pointer("/env/ANTHROPIC_BASE_URL"),
+        provider.settings_config.get("base_url"),
+        provider.settings_config.get("baseURL"),
+        provider.settings_config.get("apiEndpoint"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .any(|url| url.to_ascii_lowercase().contains("api.x.ai"))
 }
 
 pub fn transform_claude_request_for_api_format(
@@ -417,6 +452,16 @@ pub fn transform_claude_request_for_api_format(
     } else {
         (None, "none")
     };
+    // 转换层只给认得的模型写思考档位，其余模型由 claude_reasoning 补判（#9062）。
+    // Adapted from farion1231/cc-switch 2122f7da (MIT)
+    let effort_plan = if matches!(api_format, "openai_chat" | "openai_responses") {
+        let base_url = ClaudeAdapter::new()
+            .extract_base_url(provider)
+            .unwrap_or_default();
+        super::claude_reasoning::plan(&body, provider, &base_url)
+    } else {
+        super::claude_reasoning::EffortPlan::Unchanged
+    };
     match api_format {
         "openai_responses" => {
             log::debug!(
@@ -433,6 +478,12 @@ pub fn transform_claude_request_for_api_format(
                 is_codex_oauth,
                 codex_fast_mode,
             )?;
+            // xAI 不认 Responses 的托管搜索选择器。只改发往 xAI 的请求，
+            // OpenAI 自己的 `{"type":"web_search"}` 保持不动。
+            // Adapted from farion1231/cc-switch 5ba95160 (MIT)
+            if claude_responses_targets_xai(provider) {
+                super::transform_responses::rewrite_xai_hosted_web_search_tool_choice(&mut result);
+            }
             if provider.is_xai_oauth() {
                 const REASONING_MARKER: &str = "reasoning.encrypted_content";
                 let mut include = result
@@ -448,6 +499,11 @@ pub fn transform_claude_request_for_api_format(
                 }
                 result["include"] = json!(include);
             }
+            // Adapted from farion1231/cc-switch 0afb1f26 (MIT)
+            if is_gemini_model_in_body(&result) {
+                super::transform_responses::demote_mid_conversation_system_messages(&mut result);
+            }
+            super::claude_reasoning::apply(&mut result, api_format, effort_plan);
             Ok(result)
         }
         "openai_chat" => {
@@ -469,6 +525,15 @@ pub fn transform_claude_request_for_api_format(
             // 不在 SSE 末尾吐 usage → 转换出的 Anthropic message_delta 全 0 →
             // 整笔 input/output/cache 漏记（与 Codex Responses→Chat 路径同源）。
             super::transform::inject_openai_stream_include_usage(&mut result);
+            // OpenAI 兼容网关（Copilot、第三方中转站等）给 Gemini 模型转格式时，
+            // 会把所有 system 消息提进开头的 systemInstruction；Claude Code /
+            // Desktop 每轮追加的中途 system 消息于是改写请求开头，打穿前缀缓存
+            // （#9613 / #10090）。对所有 Gemini 模型把中途 system 原位改成 user。
+            // Adapted from farion1231/cc-switch ed6d51e5, 0afb1f26 (MIT)
+            if is_gemini_model_in_body(&result) {
+                super::transform::demote_mid_conversation_system_messages(&mut result);
+            }
+            super::claude_reasoning::apply(&mut result, api_format, effort_plan);
             Ok(result)
         }
         "gemini_native" => super::transform_gemini::anthropic_to_gemini_with_shadow(
@@ -1267,7 +1332,7 @@ mod tests {
             .collect();
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(headers["originator"], "codex_cli_rs");
-        assert_eq!(headers["version"], "0.169.0");
+        assert_eq!(headers["version"], "0.173.0");
     }
 
     #[test]
@@ -2819,5 +2884,307 @@ mod tests {
         assert!(changed);
         assert_eq!(body["thinking"]["type"], "disabled");
         assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn gemini_chat_and_responses_send_mid_conversation_system_as_user() {
+        let copilot = create_provider(json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://api.githubcopilot.com" }
+        }));
+        let generic = create_provider(json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://openrouter.ai/api/v1" }
+        }));
+        let body = |model: &str| {
+            json!({
+                "model": model,
+                "system": "You are Claude Code.",
+                "max_tokens": 64,
+                "messages": [
+                    { "role": "user", "content": "hello" },
+                    { "role": "assistant", "content": "hi" },
+                    { "role": "system", "content": "<total_tokens>9 tokens left</total_tokens>" },
+                    { "role": "user", "content": "go on" }
+                ]
+            })
+        };
+        let chat_roles = |transformed: &Value| -> Vec<String> {
+            transformed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let responses_roles = |transformed: &Value| -> Vec<String> {
+            transformed["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        for provider in [&copilot, &generic] {
+            let chat = transform_claude_request_for_api_format(
+                body("gemini-4-carbon"),
+                provider,
+                "openai_chat",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                chat_roles(&chat),
+                ["system", "user", "assistant", "user", "user"]
+            );
+            assert_eq!(
+                chat["messages"][3]["content"],
+                "<total_tokens>9 tokens left</total_tokens>"
+            );
+
+            let responses = transform_claude_request_for_api_format(
+                body("gemini-4-hydrogen"),
+                provider,
+                "openai_responses",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(responses["instructions"], "You are Claude Code.");
+            assert_eq!(
+                responses_roles(&responses),
+                ["user", "assistant", "user", "user"]
+            );
+            assert_eq!(
+                responses["input"][2]["content"][0]["text"],
+                "<total_tokens>9 tokens left</total_tokens>"
+            );
+        }
+
+        for provider in [&copilot, &generic] {
+            let chat = transform_claude_request_for_api_format(
+                body("gpt-4.1"),
+                provider,
+                "openai_chat",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                chat_roles(&chat),
+                ["system", "user", "assistant", "system", "user"]
+            );
+
+            let responses = transform_claude_request_for_api_format(
+                body("gpt-5.4"),
+                provider,
+                "openai_responses",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                responses_roles(&responses),
+                ["user", "assistant", "system", "user"]
+            );
+        }
+    }
+
+    #[test]
+    fn test_transform_openai_chat_mistral_deepseek_tool_history() {
+        for settings in [
+            json!({"env": {"ANTHROPIC_BASE_URL": "https://api.mistral.ai"}}),
+            json!({"base_url": "https://api.mistral.ai/v1/"}),
+            json!({"baseURL": "https://API.MISTRAL.AI/v1"}),
+            json!({"apiEndpoint": "https://api.mistral.ai/v1/chat/completions"}),
+        ] {
+            let provider = create_provider_with_meta(
+                settings,
+                ProviderMeta {
+                    api_format: Some("openai_chat".to_string()),
+                    ..Default::default()
+                },
+            );
+            for with_thinking in [false, true] {
+                let mut content = vec![json!({
+                    "type": "tool_use", "id": "call_123",
+                    "name": "get_weather", "input": {"location": "Tokyo"}
+                })];
+                if with_thinking {
+                    content.insert(
+                        0,
+                        json!({"type": "thinking", "thinking": "I should call the tool."}),
+                    );
+                }
+                let body = json!({
+                    "model": "deepseek-v4-1-flash-1017",
+                    "max_tokens": 64,
+                    "messages": [
+                        {"role": "user", "content": "What is the weather in Tokyo?"},
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": [{
+                            "type": "tool_result", "tool_use_id": "call_123",
+                            "content": "Sunny"
+                        }]}
+                    ]
+                });
+                let transformed = transform_claude_request_for_api_format(
+                    body,
+                    &provider,
+                    "openai_chat",
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                let messages = transformed["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 3);
+                assert!(messages
+                    .iter()
+                    .all(|msg| msg.get("reasoning_content").is_none()));
+                let call = &messages[1]["tool_calls"][0];
+                assert_eq!(call["id"], "call_123");
+                assert_eq!(call["function"]["name"], "get_weather");
+                assert_eq!(call["function"]["arguments"], r#"{"location":"Tokyo"}"#);
+                assert_eq!(messages[2]["role"], "tool");
+                assert_eq!(messages[2]["tool_call_id"], "call_123");
+                assert_eq!(messages[2]["content"], "Sunny");
+            }
+        }
+    }
+
+    #[test]
+    fn test_reasoning_content_mistral_exception_does_not_match_other_gateways() {
+        for base_url in [
+            "https://relay.example/v1",
+            "https://api.mistral.ai.example/v1",
+            "https://relay.example/api.mistral.ai",
+        ] {
+            let provider = create_provider(json!({"env": {"ANTHROPIC_BASE_URL": base_url}}));
+            assert!(should_preserve_reasoning_content_for_openai_chat(
+                &provider,
+                &json!({"model": "deepseek-v4-1-flash-1017"}),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_responses_sends_effort_for_unlisted_deepseek_model() {
+        let provider = create_provider(json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://gateway.example.com/v1" }
+        }));
+        let body = json!({
+            "model": "deepseek-flash",
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 128
+        });
+
+        let transformed = transform_claude_request_for_api_format(
+            body,
+            &provider,
+            "openai_responses",
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(transformed["reasoning"], json!({ "effort": "high" }));
+    }
+
+    #[test]
+    fn test_chat_folds_effort_to_standard_tiers_for_unlisted_model() {
+        let provider = create_provider(json!({
+            "env": { "ANTHROPIC_BASE_URL": "https://api.groq.com/openai/v1" }
+        }));
+        let body = json!({
+            "model": "openai/gpt-oss-120b",
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 128
+        });
+
+        let transformed =
+            transform_claude_request_for_api_format(body, &provider, "openai_chat", None, None)
+                .unwrap();
+
+        assert_eq!(transformed["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn xai_oauth_forced_web_search_uses_string_tool_choice() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.x.ai/v1",
+                    "ANTHROPIC_API_KEY": "placeholder"
+                }
+            }),
+            ProviderMeta {
+                provider_type: Some("xai_oauth".to_string()),
+                api_format: Some("openai_responses".to_string()),
+                ..Default::default()
+            },
+        );
+        let transformed = transform_claude_request_for_api_format(
+            json!({
+                "model": "grok-4.5",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "search"}],
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object"}},
+                    {"type": "web_search_20250305", "name": "web_search"}
+                ],
+                "tool_choice": {"type": "tool", "name": "web_search"}
+            }),
+            &provider,
+            "openai_responses",
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(transformed["tool_choice"], json!("required"));
+        assert_eq!(transformed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(transformed["tools"][0]["type"], json!("web_search"));
+        assert!(transformed["include"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str() == Some("reasoning.encrypted_content")));
+    }
+
+    #[test]
+    fn openai_responses_keeps_hosted_web_search_selector() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1",
+                    "ANTHROPIC_API_KEY": "sk-test"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..Default::default()
+            },
+        );
+        let transformed = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-5",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "search"}],
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "tool_choice": {"type": "tool", "name": "web_search"}
+            }),
+            &provider,
+            "openai_responses",
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(transformed["tool_choice"], json!({"type": "web_search"}));
     }
 }

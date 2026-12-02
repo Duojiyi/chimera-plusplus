@@ -1005,10 +1005,27 @@ pub(crate) fn create_xai_native_responses_sse_stream<E>(
 where
     E: std::error::Error + Send + 'static,
 {
+    create_xai_native_responses_sse_stream_with_limit(
+        stream,
+        restore_map,
+        crate::security_limits::MAX_SSE_FRAME_BYTES,
+    )
+}
+
+// Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT).
+fn create_xai_native_responses_sse_stream_with_limit<E>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    restore_map: HashMap<String, NamespacedName>,
+    max_frame_bytes: usize,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send
+where
+    E: std::error::Error + Send + 'static,
+{
     async_stream::stream! {
         let mut buffer = String::new();
         let mut utf8_remainder: Vec<u8> = Vec::new();
 
+        let stream = crate::proxy::sse::limit_sse_frames_with_limit(stream, max_frame_bytes);
         tokio::pin!(stream);
 
         while let Some(chunk) = stream.next().await {
@@ -1023,7 +1040,7 @@ where
                     }
                 }
                 Err(e) => {
-                    yield Err(std::io::Error::other(e.to_string()));
+                    yield Err(e);
                     return;
                 }
             }
@@ -1579,5 +1596,20 @@ mod tests {
         assert_eq!(body["input"][0]["type"], "message");
         assert_eq!(body["input"][0]["role"], "user");
         assert!(!sanitize_xai_responses_request(&mut body));
+    }
+
+    #[tokio::test]
+    async fn xai_native_sse_stream_rejects_oversized_frame() {
+        let prefix = vec![b'x'; 64];
+        let upstream = futures::stream::iter([
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: ")),
+            Ok(Bytes::from(prefix)),
+        ]);
+        let stream =
+            create_xai_native_responses_sse_stream_with_limit(upstream, HashMap::new(), 32);
+        tokio::pin!(stream);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(stream.next().await.is_none());
     }
 }

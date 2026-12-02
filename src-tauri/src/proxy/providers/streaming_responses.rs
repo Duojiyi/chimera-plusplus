@@ -875,10 +875,14 @@ pub fn create_anthropic_sse_stream_from_responses<E: std::error::Error + Send + 
                                         continue;
                                     }
                                     if tool_name_by_index.get(&index).map(String::as_str) == Some("Read") {
+                                        // 有的兼容网关在 done 事件里给空串 arguments，完整参数只在分片里：
+                                        // 空串当作没给，回退到已缓冲的分片
+                                        // Adapted from farion1231/cc-switch de730a6d (MIT)
                                         let raw = data
                                             .get("arguments")
                                             .or_else(|| data.pointer("/item/arguments"))
                                             .and_then(|v| v.as_str())
+                                            .filter(|value| !value.is_empty())
                                             .map(str::to_string)
                                             .unwrap_or_else(|| {
                                                 tool_args_by_index
@@ -2413,5 +2417,32 @@ mod tests {
             1,
         )
         .await;
+    }
+
+    // Adapted from farion1231/cc-switch de730a6d (MIT)
+    #[tokio::test]
+    async fn test_streaming_read_tool_empty_arguments_on_done_falls_back_to_buffered_deltas() {
+        let input = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_read\",\"model\":\"gpt-5.5\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_read\",\"type\":\"function_call\",\"call_id\":\"call_read\",\"name\":\"Read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_read\",\"delta\":\"{\\\"file_path\\\":\"}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_read\",\"delta\":\"\\\"/tmp/demo.py\\\"}\"}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_read\",\"arguments\":\"\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_read\",\"type\":\"function_call\",\"call_id\":\"call_read\",\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"/tmp/demo.py\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+
+        let merged = convert_stream_text(input).await;
+
+        assert!(merged.contains("\"name\":\"Read\""));
+        assert!(merged.contains("\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/demo.py\\\"}\""));
+        assert!(merged.contains("event: content_block_stop"));
     }
 }

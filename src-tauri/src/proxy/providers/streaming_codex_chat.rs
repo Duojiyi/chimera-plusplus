@@ -3,13 +3,15 @@
 use super::codex_responses_sse as sse;
 use super::{
     codex_chat_common::{
-        extract_reasoning_field_text, tool_call_extra_content, InlineThinkParser, InlineThinkPart,
+        chat_content_segments, extract_reasoning_field_text, tool_call_extra_content,
+        ChatContentSegment, InlineThinkParser, InlineThinkPart,
     },
     transform_codex_chat::{
         chat_error_to_response_error, chat_usage_to_responses_usage,
-        custom_tool_input_from_chat_arguments, response_id_from_chat_id,
-        response_status_from_finish_reason, response_tool_call_item_from_chat_name,
-        response_tool_call_item_id_from_chat_name, response_tool_call_status, CodexToolContext,
+        custom_tool_input_from_chat_arguments, incomplete_reason_from_finish_reason,
+        response_id_from_chat_id, response_status_from_finish_reason,
+        response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
+        response_tool_call_status, CodexToolContext,
     },
 };
 use crate::proxy::json_canonical::canonicalize_tool_arguments_str;
@@ -136,10 +138,50 @@ impl ChatToResponsesState {
                 self.append_reasoning_to_active_tools(&reasoning);
             }
 
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                if !content.is_empty() {
-                    events.extend(self.push_content_delta(content));
+            // content 可能是分段数组（Mistral 的 thinking / text 段，#9902），按顺序处理。
+            // Adapted from farion1231/cc-switch 0c1121ce (MIT)
+            for segment in delta
+                .get("content")
+                .map(chat_content_segments)
+                .unwrap_or_default()
+            {
+                match segment {
+                    ChatContentSegment::Thinking(thinking) => {
+                        events.extend(self.flush_inline_think_at_boundary());
+                        events.extend(self.push_reasoning_delta(&thinking));
+                        self.append_reasoning_to_active_tools(&thinking);
+                    }
+                    ChatContentSegment::Text(content) => {
+                        events.extend(self.push_content_delta(&content));
+                    }
                 }
+            }
+
+            // Surface refusal parts inside array content and top-level `delta.refusal`
+            // as visible assistant output so Codex never silently finishes empty.
+            if let Some(parts) = delta.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                        if let Some(refusal) = part
+                            .get("refusal")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            events.extend(self.flush_inline_think_at_boundary());
+                            events.extend(self.finalize_reasoning());
+                            events.extend(self.push_text_delta(refusal));
+                        }
+                    }
+                }
+            }
+            if let Some(refusal) = delta
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                events.extend(self.flush_inline_think_at_boundary());
+                events.extend(self.finalize_reasoning());
+                events.extend(self.push_text_delta(refusal));
             }
 
             if let Some(tool_calls) = delta
@@ -439,12 +481,28 @@ impl ChatToResponsesState {
         events.extend(self.finalize_tools());
 
         let status = response_status_from_finish_reason(self.finish_reason.as_deref());
-        let mut response = self.base_response(status, self.completed_output_items());
-        if status == "incomplete" {
-            response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        let output_items = self.completed_output_items();
+        let has_visible_output = output_items.iter().any(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("message" | "function_call" | "custom_tool_call" | "tool_search_call")
+            )
+        });
+        let mut response = self.base_response(status, output_items);
+        if let Some(reason) = incomplete_reason_from_finish_reason(self.finish_reason.as_deref()) {
+            response["incomplete_details"] = json!({ "reason": reason });
         }
 
-        events.push(sse::response_completed(&response));
+        // Emit `response.incomplete` instead of silently completing when the upstream
+        // stopped on `content_filter` or exhausted `max_tokens` inside reasoning with
+        // zero visible text or tool calls.
+        let emit_incomplete_event = self.finish_reason.as_deref() == Some("content_filter")
+            || (self.finish_reason.as_deref() == Some("length") && !has_visible_output);
+        if emit_incomplete_event {
+            events.push(sse::response_incomplete(&response));
+        } else {
+            events.push(sse::response_completed(&response));
+        }
         self.completed = true;
         events
     }
@@ -1078,7 +1136,10 @@ mod tests {
             .collect();
         assert_eq!(reasoning, "Thinking about it carefully and more");
         assert!(output.contains("event: response.reasoning_summary_text.done"));
-        assert!(output.contains("event: response.completed"));
+        // Reasoning-only `finish_reason: "length"` terminates with `response.incomplete`
+        // so Codex surfaces the truncation instead of ending silently (ECO-11).
+        assert!(output.contains("event: response.incomplete"));
+        assert!(output.contains("\"reason\":\"max_output_tokens\""));
         assert!(!output.contains("<think>"));
     }
 
@@ -1585,5 +1646,82 @@ mod tests {
         )
         .await
         .expect("a terminal response must not await another upstream chunk");
+    }
+
+    #[tokio::test]
+    async fn converts_mistral_chunked_content_to_reasoning_and_text() {
+        let output = collect(vec![
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"We \"}]}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"add\"}],\"closed\":true},{\"type\":\"text\",\"text\":\"39\"}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":\"1\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let items = completed["response"]["output"].as_array().unwrap();
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "reasoning");
+        assert_eq!(items[0]["summary"][0]["text"], "We add");
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[1]["content"][0]["text"], "391");
+    }
+
+    #[tokio::test]
+    async fn surfaces_delta_refusal_and_content_filter_as_incomplete() {
+        let output = collect(vec![
+            "data: {\"id\":\"c_ref\",\"created\":1,\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"refusal\":\"Cannot comply with that request.\"}}]}\n\n",
+            "data: {\"id\":\"c_ref\",\"created\":1,\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let incomplete = events
+            .iter()
+            .find(|event| event["type"] == "response.incomplete")
+            .expect("content_filter should emit response.incomplete");
+        assert_eq!(incomplete["response"]["status"], "incomplete");
+        assert_eq!(
+            incomplete["response"]["incomplete_details"]["reason"],
+            "content_filter"
+        );
+        let items = incomplete["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "message");
+        assert_eq!(
+            items[0]["content"][0]["text"],
+            "Cannot comply with that request."
+        );
+        assert!(!output.contains("event: response.completed\n"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_length_truncation_emits_response_incomplete() {
+        let output = collect(vec![
+            "data: {\"id\":\"c_rlen\",\"created\":1,\"model\":\"deepseek-reasoner\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Still thinking deeply...\"}}]}\n\n",
+            "data: {\"id\":\"c_rlen\",\"created\":1,\"model\":\"deepseek-reasoner\",\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let incomplete = events
+            .iter()
+            .find(|event| event["type"] == "response.incomplete")
+            .expect("reasoning-only length truncation should emit response.incomplete");
+        assert_eq!(incomplete["response"]["status"], "incomplete");
+        assert_eq!(
+            incomplete["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        let items = incomplete["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "reasoning");
+        assert_eq!(items[0]["summary"][0]["text"], "Still thinking deeply...");
+        assert!(!output.contains("event: response.completed\n"));
     }
 }

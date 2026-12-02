@@ -58,7 +58,7 @@ const CODEX_USER_AGENT: &str = "cc-switch-codex-oauth";
 
 // The catalog gate can exceed model metadata. Share identity with generation,
 // following CC Switch db54a77510cf (MIT). Model availability remains account-driven.
-pub(crate) const CODEX_OAUTH_CLIENT_VERSION: &str = "0.169.0";
+pub(crate) const CODEX_OAUTH_CLIENT_VERSION: &str = "0.173.0";
 pub(crate) const CODEX_OAUTH_ORIGINATOR: &str = "codex_cli_rs";
 
 /// Codex OAuth 错误
@@ -489,12 +489,16 @@ impl CodexOAuthManager {
             .await?;
 
         let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(CodexOAuthError::RefreshTokenInvalid);
-        }
-
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
+            let refresh_error_code = extract_refresh_error_code(&text);
+            if refresh_rejection_is_permanent(status, refresh_error_code.as_deref()) {
+                log::warn!(
+                    "[CodexOAuth] refresh token rejected: HTTP {status}, code={}",
+                    refresh_error_code.as_deref().unwrap_or("none")
+                );
+                return Err(CodexOAuthError::RefreshTokenInvalid);
+            }
             return Err(CodexOAuthError::TokenFetchFailed(format!(
                 "Refresh 失败: {status} - {text}"
             )));
@@ -907,6 +911,39 @@ fn compute_expires_at_ms(expires_in: Option<i64>) -> i64 {
     now_ms + secs * 1000
 }
 
+/// Whether a failed refresh means the refresh token itself is dead.
+///
+/// Mirrors Codex CLI: HTTP 401, an explicit OpenAI refresh-token code, or the
+/// standard OAuth `invalid_grant` rejection (`400 invalid_grant`) mean the token
+/// is dead. Anything else (a bare 403 from a CDN/WAF or proxy, 429, 5xx) is
+/// transient, so the same refresh token can succeed on a later attempt.
+// Adapted from farion1231/cc-switch 9941a645 (MIT)
+fn refresh_rejection_is_permanent(status: reqwest::StatusCode, error_code: Option<&str>) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED
+        || matches!(
+            error_code,
+            Some(
+                "invalid_grant"
+                    | "refresh_token_expired"
+                    | "refresh_token_reused"
+                    | "refresh_token_invalidated"
+            )
+        )
+}
+
+fn extract_refresh_error_code(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("error")
+        .and_then(|error| match error {
+            serde_json::Value::Object(object) => object.get("code").and_then(|code| code.as_str()),
+            serde_json::Value::String(code) => Some(code.as_str()),
+            _ => None,
+        })
+        .or_else(|| value.get("code").and_then(|code| code.as_str()))
+        .map(|code| code.to_ascii_lowercase())
+}
+
 /// 解析 JWT 中的 claims
 fn parse_jwt_claims(token: &str) -> Option<IdTokenClaims> {
     let parts: Vec<&str> = token.split('.').collect();
@@ -1256,5 +1293,62 @@ mod tests {
         let accounts = manager.list_accounts().await;
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, "acc-456");
+    }
+
+    #[test]
+    fn extract_refresh_error_code_handles_nested_and_flat_oauth_shapes() {
+        assert_eq!(
+            extract_refresh_error_code(r#"{"error":"invalid_grant"}"#).as_deref(),
+            Some("invalid_grant")
+        );
+        assert_eq!(
+            extract_refresh_error_code(r#"{"error":{"code":"REFRESH_TOKEN_REUSED"}}"#).as_deref(),
+            Some("refresh_token_reused")
+        );
+        assert_eq!(
+            extract_refresh_error_code(r#"{"code":"refresh_token_expired"}"#).as_deref(),
+            Some("refresh_token_expired")
+        );
+        assert_eq!(extract_refresh_error_code("not json"), None);
+    }
+
+    #[test]
+    fn refresh_rejection_is_permanent_only_for_401_or_explicit_codes() {
+        use reqwest::StatusCode;
+        assert!(refresh_rejection_is_permanent(
+            StatusCode::UNAUTHORIZED,
+            None
+        ));
+        assert!(refresh_rejection_is_permanent(
+            StatusCode::BAD_REQUEST,
+            Some("refresh_token_reused")
+        ));
+        assert!(refresh_rejection_is_permanent(
+            StatusCode::FORBIDDEN,
+            Some("refresh_token_invalidated")
+        ));
+        // A bare 403 (CDN/WAF challenge, proxy) must stay retryable.
+        assert!(!refresh_rejection_is_permanent(StatusCode::FORBIDDEN, None));
+        assert!(!refresh_rejection_is_permanent(
+            StatusCode::TOO_MANY_REQUESTS,
+            None
+        ));
+        assert!(!refresh_rejection_is_permanent(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("server_error")
+        ));
+        // 400 invalid_grant is permanent; other 400s remain transient.
+        assert!(refresh_rejection_is_permanent(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_grant")
+        ));
+        assert!(!refresh_rejection_is_permanent(
+            StatusCode::BAD_REQUEST,
+            Some("temporarily_unavailable")
+        ));
+        assert!(!refresh_rejection_is_permanent(
+            StatusCode::BAD_REQUEST,
+            None
+        ));
     }
 }
