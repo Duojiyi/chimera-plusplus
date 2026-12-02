@@ -38,7 +38,12 @@ pub(crate) use live::{
     provider_uses_common_config, strip_common_config_from_live_settings,
     sync_current_provider_for_app_to_live, write_live_with_common_config, LiveSnapshot,
 };
-pub(crate) use live::{sanitize_claude_settings_for_live, write_claude_provider_settings};
+pub(crate) use live::{
+    flush_claude_tombstones, sanitize_claude_settings_for_live, write_claude_provider_settings,
+};
+// Re-exported for `services::proxy::ProxyService::write_claude_live` (R1A-05 / R1B-04).
+#[allow(unused_imports)]
+pub(crate) use live::write_claude_settings_coordinated;
 
 // Internal re-exports
 use live::{remove_opencode_provider_from_live, remove_provider_from_live, write_gemini_live};

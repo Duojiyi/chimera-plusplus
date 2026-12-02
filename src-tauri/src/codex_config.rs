@@ -195,6 +195,7 @@ impl CodexCatalogToolProfile {
 const CODEX_RESERVED_MODEL_PROVIDER_IDS: &[&str] = &[
     "amazon-bedrock",
     "amazon-bedrock-runtime",
+    "gcp",
     "openai",
     "ollama",
     "lmstudio",
@@ -8945,5 +8946,23 @@ approval_policy = "never"
         let entry =
             codex_vendor_catalog_model_entry(&vendor, &catalog_spec("deepseek-v4-flash"), 0);
         assert_eq!(entry["use_responses_lite"], json!(false));
+    }
+
+    #[test]
+    fn reserved_codex_model_provider_ids_include_gcp_and_bedrock_runtime() {
+        for builtin in [
+            "openai",
+            "ollama",
+            "lmstudio",
+            "amazon-bedrock",
+            "amazon-bedrock-runtime",
+            "gcp",
+        ] {
+            assert!(
+                !is_custom_codex_model_provider_id(builtin),
+                "built-in provider id '{builtin}' must be reserved"
+            );
+        }
+        assert!(is_custom_codex_model_provider_id("custom"));
     }
 }

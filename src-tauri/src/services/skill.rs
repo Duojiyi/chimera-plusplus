@@ -2496,7 +2496,11 @@ impl SkillService {
 
         let link = std::path::absolute(dest)?;
         let target = std::path::absolute(src)?;
-        let output = std::process::Command::new("cmd")
+        let cmd_exe = std::env::var_os("SystemRoot")
+            .filter(|root| !root.is_empty())
+            .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"))
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let output = std::process::Command::new(cmd_exe)
             .raw_arg(format!(
                 "/D /V:OFF /C mklink /J {} {}",
                 quoted(&link)?,

@@ -363,8 +363,8 @@ impl AgyLoginStore for SystemKeychain {
 pub fn unsupported_error() -> AppError {
     AppError::localized(
         "agy.account.unsupported_platform",
-        "切换 Antigravity 账号目前只支持 macOS、Windows 和 Linux",
-        "Switching Antigravity accounts is only supported on macOS, Windows, and Linux",
+        "切换 Antigravity 账号目前只支持 macOS 和 Windows",
+        "Switching Antigravity accounts is only supported on macOS and Windows",
     )
 }
 
@@ -421,5 +421,15 @@ mod tests {
         let credential = json!({"token": {"refresh_token": "x".repeat(3000)}});
         let encoded = encode(&credential).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), credential);
+    }
+
+    #[test]
+    fn unsupported_error_matches_supported_platforms() {
+        let msg = unsupported_error().to_string();
+        assert!(msg.contains("macOS") && msg.contains("Windows"));
+        assert!(
+            !msg.contains("Linux"),
+            "unsupported_error must not claim Linux is supported: {msg}"
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! Handles reading and writing live configuration files for Claude, Codex, and Gemini.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(not(test))]
@@ -16,7 +16,10 @@ use crate::app_config::AppType;
 use crate::codex_config::{
     get_codex_auth_path, get_codex_config_path, get_codex_model_catalog_path,
 };
-use crate::config::{delete_file, get_claude_settings_path, read_json_file, write_json_file};
+use crate::config::cas::{Changeset, ChangesetError, FileSnapshot};
+use crate::config::{
+    delete_file, get_claude_settings_path, json_file_text, read_json_file, write_json_file,
+};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::provider::Provider;
@@ -81,13 +84,15 @@ fn provider_env_targets_gpt56(provider_env: Option<&serde_json::Map<String, Valu
 }
 
 fn is_kimi_for_coding_provider(provider: &Provider) -> bool {
-    provider
-        .settings_config
-        .pointer("/env/ANTHROPIC_BASE_URL")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(|url| url.trim_end_matches('/'))
-        == Some("https://api.kimi.com/coding")
+    matches!(
+        provider
+            .settings_config
+            .pointer("/env/ANTHROPIC_BASE_URL")
+            .and_then(Value::as_str)
+            .map(|url| url.trim().trim_end_matches('/').to_ascii_lowercase())
+            .as_deref(),
+        Some("https://api.kimi.com/coding" | "https://api.kimi.ai/coding")
+    )
 }
 
 /// Claude Code assigns unknown non-Claude model ids a 200K context window.
@@ -248,6 +253,7 @@ const CLAUDE_HOT_UNSET_EXCLUSIVE_ENV: &[&str] = &[
 #[cfg(not(test))]
 const CLAUDE_TOMBSTONE_TTL: Duration = Duration::from_secs(10);
 
+static CLAUDE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static CLAUDE_LIVE_WRITES: AtomicU64 = AtomicU64::new(0);
 static CLAUDE_NEXT_SWEEP: AtomicU64 = AtomicU64::new(0);
 static CLAUDE_SCHEDULED_SWEEPS: Mutex<Vec<(u64, ClaudeTombstoneSweep)>> = Mutex::new(Vec::new());
@@ -256,6 +262,12 @@ struct ClaudeTombstoneSweep {
     generation: u64,
     path: PathBuf,
     keys: Vec<String>,
+}
+
+fn claude_settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    CLAUDE_SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn is_claude_hot_unset_env(key: &str) -> bool {
@@ -279,13 +291,36 @@ fn claude_scheduled_sweeps() -> std::sync::MutexGuard<'static, Vec<(u64, ClaudeT
 }
 
 fn sweep_claude_tombstones(sweep: &ClaudeTombstoneSweep) -> Result<(), AppError> {
+    sweep_claude_tombstones_inner(
+        sweep,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn sweep_claude_tombstones_inner(
+    sweep: &ClaudeTombstoneSweep,
+    #[cfg(test)] before_commit: Option<&dyn Fn(&Path)>,
+) -> Result<(), AppError> {
+    let _guard = claude_settings_lock();
     if CLAUDE_LIVE_WRITES.load(Ordering::SeqCst) != sweep.generation {
         return Ok(());
     }
-    if !sweep.path.exists() {
+    let snapshot = FileSnapshot::read(&sweep.path)?;
+    let Some(bytes) = snapshot.contents() else {
         return Ok(());
-    }
-    let mut live = read_json_file::<Value>(&sweep.path)?;
+    };
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        AppError::Config(format!(
+            "Failed to decode {}: {error}",
+            sweep.path.display()
+        ))
+    })?;
+    let mut live: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|source| AppError::Json {
+            path: sweep.path.display().to_string(),
+            source,
+        })?;
     let Some(env) = live.get_mut("env").and_then(Value::as_object_mut) else {
         return Ok(());
     };
@@ -297,7 +332,23 @@ fn sweep_claude_tombstones(sweep: &ClaudeTombstoneSweep) -> Result<(), AppError>
         }
     }
     if changed && CLAUDE_LIVE_WRITES.load(Ordering::SeqCst) == sweep.generation {
-        write_json_file(&sweep.path, &live)?;
+        #[cfg(test)]
+        if let Some(hook) = before_commit {
+            hook(&sweep.path);
+        }
+        let encoded = json_file_text(&live)?.into_bytes();
+        let mut changeset = Changeset::new();
+        changeset.write(snapshot, encoded)?;
+        match changeset.commit() {
+            Ok(_) => {}
+            Err(ChangesetError::Conflict { .. }) => {
+                log::info!(
+                    "[Claude] 跳过墓碑清理：{} 在清理前已被外部修改",
+                    sweep.path.display()
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -336,6 +387,41 @@ fn schedule_claude_tombstone_sweep(path: PathBuf, generation: u64, keys: Vec<Str
             log::warn!("[Claude] 无法安排空值墓碑清理线程: {error}");
         }
     }
+}
+
+/// Flushes any pending Claude tombstone sweeps synchronously (e.g. during app exit).
+pub(crate) fn flush_claude_tombstones() {
+    let sweeps: Vec<ClaudeTombstoneSweep> = std::mem::take(&mut *claude_scheduled_sweeps())
+        .into_iter()
+        .map(|(_, sweep)| sweep)
+        .collect();
+    for sweep in sweeps {
+        if let Err(error) = sweep_claude_tombstones(&sweep) {
+            log::warn!("[Claude] 退出前清理空值墓碑失败: {error}");
+        }
+    }
+}
+
+/// Writes Claude live `settings.json` while serialized with provider switches and
+/// tombstone sweeps, invalidating any earlier scheduled sweeps for `path`.
+pub(crate) fn write_claude_settings_coordinated(
+    path: &Path,
+    value: &Value,
+) -> Result<(), AppError> {
+    let _guard = claude_settings_lock();
+    CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
+    write_json_file(path, value)
+}
+
+fn delete_claude_settings_coordinated(path: &Path) -> Result<(), AppError> {
+    let _guard = claude_settings_lock();
+    CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
+    if path.exists() {
+        delete_file(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -418,6 +504,7 @@ fn preserve_claude_local_settings(target: Value, existing: Value) -> Result<Valu
 }
 
 pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppError> {
+    let _guard = claude_settings_lock();
     let path = get_claude_settings_path();
     let existing = if path.exists() {
         read_json_file::<Value>(&path)?
@@ -435,7 +522,7 @@ pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppEr
         .map(|env| env.keys().cloned().collect())
         .unwrap_or_default();
     let carried: Vec<String> = {
-        let queue = claude_scheduled_sweeps();
+        let mut queue = claude_scheduled_sweeps();
         let mut keys = Vec::new();
         for (_, sweep) in queue.iter() {
             if sweep.path == path {
@@ -449,12 +536,13 @@ pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppEr
                 }
             }
         }
+        queue.retain(|(_, sweep)| sweep.path != path);
         keys
     };
     tombstones.extend(carried);
 
-    write_json_file(&path, &settings)?;
     let generation = CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst) + 1;
+    write_json_file(&path, &settings)?;
     if !tombstones.is_empty() {
         schedule_claude_tombstone_sweep(path, generation, tombstones);
     }
@@ -1579,9 +1667,9 @@ impl LiveSnapshot {
             LiveSnapshot::Claude { settings } => {
                 let path = get_claude_settings_path();
                 if let Some(value) = settings {
-                    write_json_file(&path, value)?;
-                } else if path.exists() {
-                    delete_file(&path)?;
+                    write_claude_settings_coordinated(&path, value)?;
+                } else {
+                    delete_claude_settings_coordinated(&path)?;
                 }
             }
             LiveSnapshot::ClaudeDesktop { snapshot } => {
@@ -3557,5 +3645,154 @@ cwd = "/tmp"
 
         assert!(!config_text.contains("mcp_servers"));
         assert!(config_text.contains("model = \"grok-4.5\""));
+    }
+
+    #[test]
+    fn kimi_for_coding_provider_matches_cn_and_global_endpoints() {
+        for url in [
+            "https://api.kimi.com/coding",
+            "https://api.kimi.com/coding/",
+            "https://api.kimi.ai/coding",
+            "https://api.kimi.ai/coding/",
+            " https://API.KIMI.AI/coding/ ",
+        ] {
+            let provider = Provider::with_id(
+                "kimi".into(),
+                "Kimi".into(),
+                json!({ "env": { "ANTHROPIC_BASE_URL": url } }),
+                None,
+            );
+            assert!(
+                is_kimi_for_coding_provider(&provider),
+                "expected {url} to match Kimi for Coding"
+            );
+            let mut effective = json!({ "env": { "ANTHROPIC_BASE_URL": url } });
+            apply_kimi_for_coding_context_defaults(&mut effective, &provider);
+            assert_eq!(
+                effective["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
+                KIMI_FOR_CODING_CONTEXT_TOKENS
+            );
+            assert_eq!(
+                effective["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
+                KIMI_FOR_CODING_CONTEXT_TOKENS
+            );
+        }
+
+        let other = Provider::with_id(
+            "other".into(),
+            "Other".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": "https://api.kimi.ai/v1" } }),
+            None,
+        );
+        assert!(!is_kimi_for_coding_provider(&other));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claude_tombstone_coordinated_write_flush_and_cas_conflict_protection() {
+        let original = std::env::var_os("CC_SWITCH_TEST_HOME");
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("CC_SWITCH_TEST_HOME", temp.path());
+        let _ = crate::settings::reload_settings();
+        claude_scheduled_sweeps().clear();
+
+        let path = get_claude_settings_path();
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-old"
+                }
+            }),
+        )
+        .expect("seed live");
+
+        // 1. Coordinated write cancels pending sweep so stale sweep never overwrites proxy/restore write.
+        write_claude_provider_settings(&json!({ "env": {} })).expect("switch to empty");
+        let pending = claude_scheduled_sweeps()
+            .first()
+            .expect("pending sweep")
+            .1
+            .generation;
+        let stale_sweep = ClaudeTombstoneSweep {
+            generation: pending,
+            path: path.clone(),
+            keys: vec!["ANTHROPIC_BASE_URL".into(), "ANTHROPIC_AUTH_TOKEN".into()],
+        };
+        write_claude_settings_coordinated(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:15721",
+                    "ANTHROPIC_AUTH_TOKEN": ""
+                }
+            }),
+        )
+        .expect("coordinated write");
+        assert!(claude_scheduled_sweeps().is_empty());
+        sweep_claude_tombstones(&stale_sweep).expect("stale sweep is a no-op");
+        let live: Value = read_json_file(&path).expect("read after stale sweep");
+        assert_eq!(live["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:15721");
+        assert_eq!(
+            live["env"]["ANTHROPIC_AUTH_TOKEN"], "",
+            "stale sweep must not mutate file written by coordinated writer"
+        );
+
+        // 2. Concurrent external edit during sweep triggers CAS conflict and is preserved.
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example"
+                }
+            }),
+        )
+        .expect("reseed");
+        write_claude_provider_settings(&json!({ "env": {} })).expect("switch for cas test");
+        let sweep = claude_scheduled_sweeps().remove(0).1;
+        sweep_claude_tombstones_inner(
+            &sweep,
+            Some(&|target: &Path| {
+                write_json_file(
+                    target,
+                    &json!({
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://external-edit.example"
+                        },
+                        "customExternalKey": true
+                    }),
+                )
+                .expect("external edit");
+            }),
+        )
+        .expect("cas conflict handled without clobbering");
+        let after_conflict: Value = read_json_file(&path).expect("read after conflict");
+        assert_eq!(
+            after_conflict["env"]["ANTHROPIC_BASE_URL"],
+            "https://external-edit.example"
+        );
+        assert_eq!(after_conflict["customExternalKey"], true);
+
+        // 3. flush_claude_tombstones clears pending tombstones synchronously on exit.
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example"
+                }
+            }),
+        )
+        .expect("reseed for flush");
+        write_claude_provider_settings(&json!({ "env": {} })).expect("switch for flush");
+        flush_claude_tombstones();
+        let after_flush: Value = read_json_file(&path).expect("read after flush");
+        assert_eq!(after_flush["env"], json!({}));
+
+        match original {
+            Some(v) => std::env::set_var("CC_SWITCH_TEST_HOME", v),
+            None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+        }
+        let _ = crate::settings::reload_settings();
     }
 }

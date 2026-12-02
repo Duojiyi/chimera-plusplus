@@ -449,3 +449,39 @@ fn cli_auth_commands_delegate_to_real_agy_cli() {
         "env -u GEMINI_API_KEY -u GOOGLE_GEMINI_BASE_URL '/Users/me/.gemini/bin/agy' auth login"
     );
 }
+
+#[tokio::test]
+async fn failed_quarantine_latches_persist_error_and_collision_free_names_keep_both() {
+    let (dir, login, mut manager) = manager();
+    let store_path = dir.path().join(STORE_FILENAME);
+    let original = b"{broken-1";
+    std::fs::write(&store_path, original).unwrap();
+
+    let (_store, err) = load_store_or_set_aside_with(&store_path, |_, _| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file locked",
+        ))
+    });
+    assert!(err.is_some(), "failed rename must report quarantine error");
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+
+    manager.store_quarantine_error = err;
+    let persist_err = manager.persist(&StoreFile::default());
+    assert!(
+        persist_err.is_err(),
+        "persist must refuse to overwrite unquarantined store"
+    );
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+
+    // Back-to-back quarantines in the same millisecond produce distinct filenames.
+    let (_s1, err1) = load_store_or_set_aside(&store_path);
+    assert!(err1.is_none());
+    let second = b"{broken-2";
+    std::fs::write(&store_path, second).unwrap();
+    let (_s2, err2) = load_store_or_set_aside(&store_path);
+    assert!(err2.is_none());
+    assert!(dir_holds_file_with(dir.path(), original));
+    assert!(dir_holds_file_with(dir.path(), second));
+    let _ = login;
+}

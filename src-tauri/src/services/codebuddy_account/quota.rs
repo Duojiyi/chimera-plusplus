@@ -320,7 +320,7 @@ pub(super) async fn fetch(creds: &QuotaCredentials, lang: &str) -> CodebuddyQuot
         .header(reqwest::header::ACCEPT_LANGUAGE, lang)
         .header(
             reqwest::header::USER_AGENT,
-            format!("cc-switch/{}", env!("CARGO_PKG_VERSION")),
+            format!("Chimera-PlusPlus/{}", env!("CARGO_PKG_VERSION")),
         )
         .json(&serde_json::json!({}));
     if let Some(domain) = creds.domain.as_deref() {

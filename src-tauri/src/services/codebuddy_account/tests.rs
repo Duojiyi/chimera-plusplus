@@ -735,3 +735,34 @@ async fn an_unreadable_rescue_stash_is_kept_instead_of_overwritten() {
         "the unreadable rescue stash was overwritten"
     );
 }
+
+#[tokio::test]
+async fn failed_quarantine_refuses_persist_and_rapid_quarantines_do_not_collide() {
+    let mut fx = Fixture::new();
+    let store_path = fx.data_dir.join(STORE_FILENAME);
+    let original = b"{corrupt-1";
+    std::fs::write(&store_path, original).unwrap();
+
+    let (_store, err): (StoreFile, Option<String>) =
+        load_json_or_set_aside_with(&store_path, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file locked",
+            ))
+        });
+    assert!(err.is_some());
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+
+    fx.manager.store_quarantine_error = err;
+    assert!(fx.manager.persist(&StoreFile::default()).is_err());
+    assert_eq!(std::fs::read(&store_path).unwrap(), original);
+
+    let (_s1, e1): (StoreFile, Option<String>) = load_json_or_set_aside(&store_path);
+    assert!(e1.is_none());
+    let second = b"{corrupt-2";
+    std::fs::write(&store_path, second).unwrap();
+    let (_s2, e2): (StoreFile, Option<String>) = load_json_or_set_aside(&store_path);
+    assert!(e2.is_none());
+    assert!(dir_holds_file_with(&fx.data_dir, original));
+    assert!(dir_holds_file_with(&fx.data_dir, second));
+}

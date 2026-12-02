@@ -42,7 +42,6 @@
     "services/session_usage_codex.rs": 7,
     "services/session_usage_gemini.rs": 1,
     "services/session_usage_opencode.rs": 1,
-    "services/session_usage.rs": 4,
     "services/usage_stats.rs": 10
   },
   "R5": {

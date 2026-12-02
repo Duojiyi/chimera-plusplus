@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::codex_config::{get_codex_config_dir, read_codex_config_text};
 use crate::codex_state_db::{
-    backup_sqlite_online, codex_runtime_db_homes, codex_state_db_paths, CodexRuntimeDb,
-    CODEX_STATE_DB_FILENAME,
+    backup_sqlite_online, codex_sqlite_homes, codex_state_db_paths, log_dir_from_codex_config,
+    CodexRuntimeDb, CODEX_STATE_DB_FILENAME,
 };
 use crate::error::AppError;
 use crate::security_limits::{is_link_or_reparse_point, read_limited, MAX_CONFIG_FILE_BYTES};
@@ -817,23 +817,76 @@ impl SessionCleanup {
                 None
             }
         };
-        let current_homes = match config_text {
-            Some(text) => codex_runtime_db_homes(&config_dir, &text),
+        let normalize_home = |home: &Path| -> Result<PathBuf, String> {
+            let absolute = std::path::absolute(home)
+                .map_err(|error| format!("无法解析 SQLite 目录 {}：{error}", home.display()))?;
+            Ok(absolute.canonicalize().unwrap_or(absolute))
+        };
+        let (current_sqlite_homes, optional_log_dir) = match config_text.as_deref() {
+            Some(text) => (
+                codex_sqlite_homes(&config_dir, text),
+                log_dir_from_codex_config(&config_dir, text),
+            ),
             // With an unreadable config the external SQLite override is unknown.
             // Clean the known local stores; report the unresolved location for retry.
-            None => vec![config_dir.clone()],
+            None => (vec![config_dir.clone()], None),
         };
 
         // Keep both the configured and previously journaled stores. An offline
         // location still needs cleanup once it becomes reachable. Re-resolve it
         // on retry so that it is deduplicated with any now-resolvable aliases.
         let mut resolved_homes = Vec::new();
-        for home in homes.into_iter().chain(current_homes) {
-            let absolute = std::path::absolute(&home)
-                .map_err(|error| format!("无法解析 SQLite 目录 {}：{error}", home.display()))?;
-            let resolved = absolute.canonicalize().unwrap_or(absolute);
+        for home in homes.into_iter().chain(current_sqlite_homes) {
+            let resolved = normalize_home(&home)?;
             if !resolved_homes.contains(&resolved) {
                 resolved_homes.push(resolved);
+            }
+        }
+        // `log_dir` only holds optional `logs_2.sqlite`: if it does not exist yet
+        // (`NotFound`), there is nothing to clean rather than an unavailable SQLite home.
+        // Still fail closed on symlinks/reparse points, non-directories, or I/O errors.
+        let mut missing_optional_log_dir: Option<PathBuf> = None;
+        if let Some(raw_log_dir) = optional_log_dir {
+            let abs_log_dir = std::path::absolute(&raw_log_dir).map_err(|error| {
+                format!("无法解析 SQLite 目录 {}：{error}", raw_log_dir.display())
+            })?;
+            let canonical_log_dir = abs_log_dir
+                .canonicalize()
+                .unwrap_or_else(|_| abs_log_dir.clone());
+            let already_required = resolved_homes.contains(&abs_log_dir)
+                || resolved_homes.contains(&canonical_log_dir);
+            if !already_required {
+                match check_optional_log_dir(&abs_log_dir) {
+                    Ok(true) => {
+                        if !resolved_homes.contains(&canonical_log_dir) {
+                            resolved_homes.push(canonical_log_dir);
+                        }
+                    }
+                    Ok(false) => {
+                        missing_optional_log_dir = Some(abs_log_dir);
+                    }
+                    Err(error) => {
+                        errors.push(error);
+                    }
+                }
+            } else if resolved_homes.contains(&abs_log_dir)
+                && matches!(check_optional_log_dir(&abs_log_dir), Ok(false))
+            {
+                // A previously journaled missing `log_dir` from an older version should not
+                // keep the retry stuck when `log_dir` is still absent and not a required home.
+                missing_optional_log_dir = Some(abs_log_dir);
+            }
+        }
+        if let Some(missing_log) = missing_optional_log_dir.as_ref() {
+            let required_sqlite_homes: Vec<PathBuf> = match config_text.as_deref() {
+                Some(text) => codex_sqlite_homes(&config_dir, text)
+                    .into_iter()
+                    .filter_map(|h| normalize_home(&h).ok())
+                    .collect(),
+                None => vec![normalize_home(&config_dir)?],
+            };
+            if !required_sqlite_homes.contains(missing_log) {
+                resolved_homes.retain(|home| home != missing_log);
             }
         }
         let homes = resolved_homes;
@@ -1563,6 +1616,26 @@ fn check_sqlite_home(home: &Path) -> Result<(), String> {
     match std::fs::metadata(home) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(format!("SQLite 路径不是目录：{}", home.display())),
+        Err(error) => Err(format!("SQLite 目录暂不可用：{}：{error}", home.display())),
+    }
+}
+
+fn check_optional_log_dir(home: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(home) {
+        Ok(metadata) => {
+            if is_link_or_reparse_point(&metadata) {
+                return Err(format!(
+                    "SQLite 日志目录是符号链接或重解析点，已拒绝访问：{}",
+                    home.display()
+                ));
+            }
+            if metadata.is_dir() {
+                Ok(true)
+            } else {
+                Err(format!("SQLite 路径不是目录：{}", home.display()))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("SQLite 目录暂不可用：{}：{error}", home.display())),
     }
 }
@@ -5431,5 +5504,43 @@ mod tests {
         let mut ids = spawned_descendants(&conn, "root").unwrap();
         ids.sort();
         assert_eq!(ids, vec!["s1".to_string(), "s2".to_string()]);
+    }
+
+    #[test]
+    fn delete_session_succeeds_when_configured_log_dir_does_not_exist_yet() {
+        const SESSION_ID: &str = "019a0000-0000-7000-8000-000000000077";
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        let sessions = config_dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        // Point `log_dir` to a directory that Codex has not created yet.
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "log_dir = 'not-created-logs'\n",
+        )
+        .unwrap();
+
+        let main = sessions.join(rollout_name(SESSION_ID, "jsonl"));
+        write_codex_session(&main, SESSION_ID, "missing-log-dir");
+
+        let result = delete_session(&sessions, &main, SESSION_ID).unwrap();
+        assert!(
+            result.source_deleted && !result.cleanup_pending,
+            "missing log_dir must not stick in cleanup_pending: {:?}",
+            result.error
+        );
+        assert!(!main.exists());
+
+        // A non-directory file at `log_dir` must still fail closed.
+        const SESSION_ID_2: &str = "019a0000-0000-7000-8000-000000000078";
+        std::fs::write(config_dir.join("not-created-logs"), b"not-a-dir").unwrap();
+        let second = sessions.join(rollout_name(SESSION_ID_2, "jsonl"));
+        write_codex_session(&second, SESSION_ID_2, "file-log-dir");
+        let failed = delete_session(&sessions, &second, SESSION_ID_2).unwrap();
+        assert!(
+            failed.cleanup_pending,
+            "regular file at log_dir must still fail closed"
+        );
     }
 }

@@ -15,7 +15,7 @@ Codex 线路切换与桌面运行时管理工具
 
 </div>
 
-Chimera++ 用于管理 Codex 的供应商配置、模型和本机运行时。它把 API 地址、密钥、模型、官方账户和 Codex 安装维护集中在一个桌面界面中，避免手动修改 `auth.json` 与 `config.toml`。
+Chimera++ 以 Codex 为核心，提供 17 款 AI 编程工具的供应商配置、模型、提示词、MCP/Skills、会话与用量管理及 Codex 桌面运行时维护。它把 API 地址、密钥、模型、官方账户和本机工具配置集中在一个桌面界面中，避免手动修改 `auth.json`、`config.toml` 等配置文件。
 
 ## 主要功能
 
@@ -44,9 +44,11 @@ Chimera++ 用于管理 Codex 的供应商配置、模型和本机运行时。它
 
 ### 多工具管理
 
-- Claude Code、Gemini CLI 和 OpenCode 页面提供本机安装检测、当前/最新版本、安装与升级入口；也可在“设置 → 工具”统一检测 Codex CLI、Grok Build 和 Pi。
+- 支持 17 款工具的统一配置与能力分级管理：**Codex、Claude Code、Claude Desktop、Gemini CLI、Grok Build、OpenCode、OpenClaw、Hermes、Pi、oh-my-pi、Antigravity、MiniMax Code、Kimi Code、DeepSeek Harness、Copilot CLI、WorkBuddy、CodeBuddy Code**。首次启动侧栏默认聚焦 Codex，其余工具可在“设置 → 管理工具”按需开启，未启用时不静默修改本机配置。
+- 各工具按真实能力提供线路/条目管理、提示词文件管理、MCP / Skills 投影（支持的工具）、本机会话浏览（16 款）与本地用量统计（14 路会话/代理扫描器），并在“用量”页顶部应用切换栏统一展示。
+- Claude Code、Gemini CLI 和 OpenCode 页面提供本机安装检测、当前/最新版本、安装与升级入口；也可在“设置 → 工具”统一检测 Codex CLI、Grok Build、Pi、OpenClaw、Hermes、MiniMax Code、Kimi Code、DeepSeek Harness、Copilot CLI、WorkBuddy、CodeBuddy Code 等本机工具。
 - 检测失败不会显示成“未安装”；已安装但无法运行时显示环境异常。升级会复查版本，多处安装冲突需要确认。
-- “Skills 与 MCP”的“目标工具”支持分别配置 Claude Code、Codex、Gemini CLI、Grok Build、OpenCode。切换目标和启用开关不会改动其他工具的启用状态。
+- “Skills 与 MCP”的“目标工具”按工具支持情况独立配置启用状态，切换目标和启用开关不会改动其他工具的启用状态。
 - 资源库与备注为共享数据；导出包含全部工具的资源与启用状态，删除 MCP 会影响所有已启用的工具。MCP 编辑器允许显式选择多个客户端。
 - Pi 页面按模型线路、默认模型与 MCP、插件市场、安装与更新分区；支持安装管理、全局默认模型与原生 MCP 配置，以及内嵌插件市场：10 个固定版本精选候选、搜索分类、npm 来源安装、原生状态读取、更新与卸载。声明不代表已经安装；推荐清单仅核对 npm 元数据，不代表运行兼容或安全认证。git / 本地包仍由 Pi 终端管理。
 - 侧栏提供独立的 oh-my-pi 管理页面（与 Pi 分开）：Bun 全局安装固定版本 18.8.3（需 Bun >= 1.3.14）、版本检测、插件列表、安装 / 升级 / 卸载 / 启停，以及原生市场源的增删与刷新。OMP 市场发现暂展示上游文本结果，安装使用 npm 来源或 `插件名@市场名`。不会默认向 OMP 推荐 Pi 扩展，也不自动添加市场源。
@@ -197,4 +199,4 @@ Bug 报告和功能建议请使用 [GitHub Issues](https://github.com/Duojiyi/ch
 
 ## 许可与来源
 
-Chimera++ 自有源码采用 [MIT License](LICENSE)。发行版二进制链接了三个以 AGPL-3.0-only 授权的组件（`chimera-runtime`、`chimera-platform`、`chimera-domain`，来自本仓库的固定提交），因此发行版整体按 AGPL-3.0 条款提供，对应源码以仓库中的发行标签为准；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Chimera++ 延续了 CC Switch 的部分基础组件，并在此基础上聚焦 Codex 线路与桌面运行时管理；第三方组件分别遵循其原始许可证。
+Chimera++ 自有原创源码采用 [MIT License](LICENSE)。部分既有源码块改编自 AGPL-3.0-only 项目 `BigPizzaV3/CodexPlusPlus`，且发行版二进制链接了三个以 AGPL-3.0-only 授权的组件（`chimera-runtime`、`chimera-platform`、`chimera-domain`，来自本仓库的固定提交）；因此含 AGPL-3.0-only 改编代码的文件与发行版整体均按 [AGPL-3.0-only](LICENSE-AGPL-3.0) 条款提供，对应源码以仓库中的发行标签为准，完整清单与声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Chimera++ 延续了 CC Switch 的部分基础组件，并在此基础上聚焦 Codex 与多工具线路及桌面运行时管理；第三方组件分别遵循其原始许可证。

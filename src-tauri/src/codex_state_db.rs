@@ -74,7 +74,7 @@ pub(crate) fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<Pa
     let mut homes = Vec::new();
     push_unique_path(&mut homes, config_dir.to_path_buf());
     // Codex lets SQLite state move away from CODEX_HOME; config takes precedence.
-    if let Some(sqlite_home) = sqlite_home_from_codex_config(config_text) {
+    if let Some(sqlite_home) = sqlite_home_from_codex_config(config_dir, config_text) {
         push_unique_path(&mut homes, sqlite_home);
     } else if let Some(sqlite_home) = sqlite_home_from_env() {
         push_unique_path(&mut homes, sqlite_home);
@@ -86,6 +86,7 @@ pub(crate) fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<Pa
 // codex-rs/state/src/sqlite.rs (`SqliteConfig::with_local_logs_home`) (Apache-2.0, modified)
 /// Resolve every candidate SQLite home for session deletion, including
 /// `log_dir` from `config.toml` where Codex places `logs_2.sqlite` when set.
+#[cfg(test)]
 pub(crate) fn codex_runtime_db_homes(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
     let mut homes = codex_sqlite_homes(config_dir, config_text);
     if let Some(log_dir) = log_dir_from_codex_config(config_dir, config_text) {
@@ -160,16 +161,21 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn sqlite_home_from_codex_config(config_text: &str) -> Option<PathBuf> {
+fn sqlite_home_from_codex_config(config_dir: &Path, config_text: &str) -> Option<PathBuf> {
     let doc = config_text.parse::<DocumentMut>().ok()?;
     let raw = doc.get("sqlite_home")?.as_str()?.trim();
     if raw.is_empty() {
         return None;
     }
-    Some(resolve_user_path(raw))
+    let path = resolve_user_path(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    })
 }
 
-fn log_dir_from_codex_config(config_dir: &Path, config_text: &str) -> Option<PathBuf> {
+pub(crate) fn log_dir_from_codex_config(config_dir: &Path, config_text: &str) -> Option<PathBuf> {
     let doc = config_text.parse::<DocumentMut>().ok()?;
     let raw = doc.get("log_dir")?.as_str()?.trim();
     if raw.is_empty() {
@@ -332,6 +338,24 @@ mod tests {
         assert_eq!(
             codex_runtime_db_homes(temp.path(), "log_dir = '   '\n"),
             vec![temp.path().to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn relative_sqlite_home_resolves_against_config_dir() {
+        let temp = tempdir().expect("tempdir");
+        assert_eq!(
+            codex_sqlite_homes(temp.path(), "sqlite_home = 'db'\n"),
+            vec![temp.path().to_path_buf(), temp.path().join("db")]
+        );
+        assert_eq!(
+            codex_state_db_paths(temp.path(), "sqlite_home = 'nested/sqlite'\n"),
+            vec![
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+                temp.path()
+                    .join("nested/sqlite")
+                    .join(CODEX_STATE_DB_FILENAME),
+            ]
         );
     }
 }

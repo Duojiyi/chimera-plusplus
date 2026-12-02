@@ -1223,6 +1223,9 @@ enum StartupVerdict {
 // to accommodate cold Electron launches and in-root self-relaunch handoffs.
 const STARTUP_BUDGET: Duration = Duration::from_secs(90);
 const STARTUP_STABLE_FOR: Duration = Duration::from_secs(3);
+// Once a process has been seen, tolerate a brief NotRunning gap for Electron/launcher
+// self-relaunch, then fail fast instead of holding `operation.lock` for the full 90s.
+const STARTUP_RELAUNCH_GRACE: Duration = Duration::from_secs(8);
 const STARTUP_POLL: Duration = Duration::from_millis(250);
 
 const STARTUP_DIALOG_MESSAGE: &str = "Codex 启动时弹出了错误对话框，没有正常打开。请查看对话框中的提示，并在“Codex 管理”中运行诊断。";
@@ -1234,11 +1237,14 @@ const STARTUP_SLOW_NOTICE: &str = "Codex 已经启动，但 90 秒内还没有�
 
 /// The startup decision, free of clocks and processes so it can be tested.
 /// A dialog fails at once; a main window must stay up for `stable_for`;
+/// a process that disappears for at least `relaunch_grace` fails early;
 /// at the budget a still-running Codex is slow, a vanished one failed.
 struct StartupTracker {
     budget: Duration,
     stable_for: Duration,
+    relaunch_grace: Duration,
     ready_since: Option<Duration>,
+    vanished_since: Option<Duration>,
     saw_process: bool,
 }
 
@@ -1247,7 +1253,9 @@ impl StartupTracker {
         Self {
             budget,
             stable_for,
+            relaunch_grace: STARTUP_RELAUNCH_GRACE,
             ready_since: None,
+            vanished_since: None,
             saw_process: false,
         }
     }
@@ -1262,6 +1270,7 @@ impl StartupTracker {
             }
             StartupProbe::MainWindow => {
                 self.saw_process = true;
+                self.vanished_since = None;
                 let since = *self.ready_since.get_or_insert(elapsed);
                 if elapsed.saturating_sub(since) >= self.stable_for {
                     return Some(StartupVerdict::Ready);
@@ -1269,9 +1278,21 @@ impl StartupTracker {
             }
             StartupProbe::Running => {
                 self.saw_process = true;
+                self.vanished_since = None;
                 self.ready_since = None;
             }
-            StartupProbe::NotRunning => self.ready_since = None,
+            StartupProbe::NotRunning => {
+                self.ready_since = None;
+                if self.saw_process {
+                    let since = *self.vanished_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(since) >= self.relaunch_grace {
+                        return Some(StartupVerdict::Failed {
+                            kind: "immediate-exit",
+                            message: STARTUP_EXITED_MESSAGE.to_string(),
+                        });
+                    }
+                }
+            }
         }
         if elapsed < self.budget {
             return None;
@@ -1446,6 +1467,27 @@ mod portable_process {
         result.map_err(|error| format!("无法读取 Codex 进程列表：{error}"))
     }
 
+    fn is_access_denied_process_error(error: &std::io::Error) -> bool {
+        // ERROR_ACCESS_DENIED (5): another Windows user session or elevated/protected
+        // process running ChatGPT.exe/Codex.exe cannot be the current user's portable process.
+        error.raw_os_error() == Some(5)
+    }
+
+    pub(super) fn fold_running_probe_result(
+        probe_error: &mut Option<std::io::Error>,
+        result: std::io::Result<bool>,
+    ) -> bool {
+        match result {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) if is_access_denied_process_error(&error) => false,
+            Err(error) => {
+                *probe_error = Some(error);
+                false
+            }
+        }
+    }
+
     pub(super) fn running_in_root(root: &Path) -> Result<bool, String> {
         fn snapshot(snapshot: HANDLE, root: &Path) -> std::io::Result<bool> {
             let mut entry = PROCESSENTRY32W {
@@ -1461,12 +1503,13 @@ mod portable_process {
                     .position(|&unit| unit == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = OsString::from_wide(&entry.szExeFile[..length]);
-                if is_portable_app_exe_name(&name) {
-                    match image_matches_root(entry.th32ProcessID, root) {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => {}
-                        Err(error) => probe_error = Some(error),
-                    }
+                if is_portable_app_exe_name(&name)
+                    && fold_running_probe_result(
+                        &mut probe_error,
+                        image_matches_root(entry.th32ProcessID, root),
+                    )
+                {
+                    return Ok(true);
                 }
                 found = unsafe { Process32NextW(snapshot, &mut entry) };
             }
@@ -4570,6 +4613,90 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn startup_exits_early_after_relaunch_grace_on_crash_but_allows_handoff() {
+        use super::{StartupProbe::*, StartupVerdict};
+        let mut tracker = super::StartupTracker::new(
+            std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(3),
+        );
+        // Process starts, immediately crashes; within grace window (<8s) still waiting.
+        assert_eq!(
+            tracker.observe(std::time::Duration::from_millis(200), Running),
+            None
+        );
+        assert_eq!(
+            tracker.observe(std::time::Duration::from_millis(500), NotRunning),
+            None
+        );
+        assert_eq!(
+            tracker.observe(std::time::Duration::from_millis(8_499), NotRunning),
+            None
+        );
+        // Past 8s grace window: fails early instead of waiting for 90s budget.
+        let verdict = tracker.observe(std::time::Duration::from_millis(8_500), NotRunning);
+        assert!(matches!(
+            verdict,
+            Some(StartupVerdict::Failed {
+                kind: "immediate-exit",
+                ..
+            })
+        ));
+
+        // Brief self-relaunch gap (<8s) resets when child process appears.
+        let mut relaunch = super::StartupTracker::new(
+            std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(3),
+        );
+        assert_eq!(
+            relaunch.observe(std::time::Duration::from_millis(200), Running),
+            None
+        );
+        assert_eq!(
+            relaunch.observe(std::time::Duration::from_millis(1_000), NotRunning),
+            None
+        );
+        assert_eq!(
+            relaunch.observe(std::time::Duration::from_millis(4_000), Running),
+            None
+        );
+        assert_eq!(
+            relaunch.observe(std::time::Duration::from_millis(5_000), MainWindow),
+            None
+        );
+        assert_eq!(
+            relaunch.observe(std::time::Duration::from_millis(8_000), MainWindow),
+            Some(StartupVerdict::Ready)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_in_root_ignores_access_denied_on_unrelated_process() {
+        let mut probe_error = None;
+        // ERROR_ACCESS_DENIED (5) is skipped and does not record a blocking probe error.
+        assert!(!super::portable_process::fold_running_probe_result(
+            &mut probe_error,
+            Err(std::io::Error::from_raw_os_error(5)),
+        ));
+        assert!(probe_error.is_none());
+        assert!(!super::portable_process::fold_running_probe_result(
+            &mut probe_error,
+            Ok(false),
+        ));
+        assert!(probe_error.is_none());
+
+        // Unexpected non-access-denied OS errors are still recorded.
+        assert!(!super::portable_process::fold_running_probe_result(
+            &mut probe_error,
+            Err(std::io::Error::from_raw_os_error(14)),
+        ));
+        assert_eq!(
+            probe_error.as_ref().and_then(|e| e.raw_os_error()),
+            Some(14)
+        );
     }
 
     #[test]

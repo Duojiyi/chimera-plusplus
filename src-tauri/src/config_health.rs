@@ -478,7 +478,7 @@ fn analyze(root: &Table, base: &Path, report: &mut HealthReport) {
                     .at(&["model_providers", id], None);
                 continue;
             };
-            if !matches!(id, "amazon-bedrock" | "amazon-bedrock-runtime")
+            if !matches!(id, "amazon-bedrock" | "amazon-bedrock-runtime" | "gcp")
                 && table
                     .get("name")
                     .and_then(Item::as_str)
@@ -1300,5 +1300,19 @@ mod tests {
         let report = check();
         assert!(report.repair_token.is_none());
         assert!(report.issues.iter().all(|issue| !issue.repairable));
+    }
+
+    #[test]
+    fn builtin_provider_override_tables_exempt_gcp_and_bedrock_from_provider_name() {
+        for builtin in ["amazon-bedrock", "amazon-bedrock-runtime", "gcp"] {
+            let (report, _) = checked(&format!(
+                "model_provider = '{builtin}'\n[model_providers.{builtin}]\nbase_url = 'https://example.com/v1'\n"
+            ));
+            assert!(
+                report.issues.is_empty(),
+                "built-in provider '{builtin}' override without name must not emit issues: {:?}",
+                report.issues
+            );
+        }
     }
 }

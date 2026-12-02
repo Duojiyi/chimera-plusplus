@@ -95,6 +95,20 @@ fn fit_into(
     (fitted != window).then_some(fitted)
 }
 
+/// 当 `current_monitor()` 不可用并回退到主显示器时，忽略窗口残留的旧显示器缩放，
+/// 直接使用目标显示器的缩放系数，避免按过期 DPI 误算最小/默认尺寸。
+fn effective_scale_factor(
+    window_scale: Option<f64>,
+    monitor_scale: f64,
+    used_fallback_monitor: bool,
+) -> f64 {
+    if used_fallback_monitor {
+        monitor_scale
+    } else {
+        window_scale.unwrap_or(monitor_scale)
+    }
+}
+
 /// 窗口状态恢复后、首次显示或从托盘唤回时调用。
 pub fn fit_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     // 不把最小化的临时尺寸当成损坏；最大化 / 全屏窗口由系统负责。
@@ -107,13 +121,12 @@ pub fn fit_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     let (Ok(size), Ok(inner)) = (window.outer_size(), window.inner_size()) else {
         return;
     };
-    let Some(monitor) = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten())
-    else {
-        return;
+    let (monitor, used_fallback_monitor) = match window.current_monitor().ok().flatten() {
+        Some(monitor) => (monitor, false),
+        None => match window.primary_monitor().ok().flatten() {
+            Some(monitor) => (monitor, true),
+            None => return,
+        },
     };
     let work = monitor.work_area();
     let current = WindowGeometry {
@@ -138,7 +151,11 @@ pub fn fit_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     else {
         return;
     };
-    let scale = window.scale_factor().unwrap_or(monitor.scale_factor());
+    let scale = effective_scale_factor(
+        window.scale_factor().ok(),
+        monitor.scale_factor(),
+        used_fallback_monitor,
+    );
     let frame = PhysicalSize::new(
         size.width.saturating_sub(inner.width),
         size.height.saturating_sub(inner.height),
@@ -147,19 +164,24 @@ pub fn fit_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     let Some(fitted) = fit_into(current, work, minimum, default) else {
         return;
     };
-    if fitted.size != current.size {
+    // 先移动位置再应用尺寸：Windows 混合 DPI 多屏下 `set_position` 跨屏后会触发
+    // `WM_DPICHANGED` 重新缩放窗口，把 `set_size` 放在后面可确保最终尺寸精确。
+    let position_changed = fitted.position != current.position;
+    if let Some(position) = fitted.position {
+        if position_changed {
+            if let Err(error) = window.set_position(position) {
+                log::warn!("修正主窗口位置失败: {error}");
+                return;
+            }
+        }
+    }
+    if fitted.size != current.size || (used_fallback_monitor && position_changed) {
         // set_size 接收内容区尺寸；同时支持放大和缩小，避免无符号减法下溢。
         if let Err(error) = window.set_size(PhysicalSize::new(
             fitted.size.width.saturating_sub(frame.width).max(1),
             fitted.size.height.saturating_sub(frame.height).max(1),
         )) {
             log::warn!("修正主窗口尺寸失败: {error}");
-            return;
-        }
-    }
-    if let Some(position) = fitted.position {
-        if let Err(error) = window.set_position(position) {
-            log::warn!("修正主窗口位置失败: {error}");
             return;
         }
     }
@@ -438,5 +460,12 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn off_screen_monitor_fallback_uses_target_monitor_scale_factor() {
+        assert_eq!(effective_scale_factor(Some(2.0), 1.0, true), 1.0);
+        assert_eq!(effective_scale_factor(Some(1.5), 1.0, false), 1.5);
+        assert_eq!(effective_scale_factor(None, 1.25, false), 1.25);
     }
 }

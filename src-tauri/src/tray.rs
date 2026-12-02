@@ -31,13 +31,32 @@ const GEMINI_PRO_TIER_NAMES: &[&str] = &[crate::services::subscription::TIER_GEM
 const GEMINI_FLASH_TIER_NAMES: &[&str] = &[crate::services::subscription::TIER_GEMINI_FLASH];
 const GEMINI_FLASH_LITE_TIER_NAMES: &[&str] =
     &[crate::services::subscription::TIER_GEMINI_FLASH_LITE];
+const KIMI_MONTHLY_TOTAL_TIER_NAMES: &[&str] = &["kimi_monthly_total"];
+const KIMI_MONTHLY_CODE_TIER_NAMES: &[&str] = &["kimi_monthly_code"];
+const AGY_GEMINI_FIVE_HOUR_TIER_NAMES: &[&str] =
+    &[crate::services::subscription_agy::TIER_AGY_GEMINI_FIVE_HOUR];
+const AGY_GEMINI_WEEKLY_TIER_NAMES: &[&str] =
+    &[crate::services::subscription_agy::TIER_AGY_GEMINI_WEEKLY];
+const AGY_GEMINI_ARGON_WEEKLY_TIER_NAMES: &[&str] =
+    &[crate::services::subscription_agy::TIER_AGY_GEMINI_ARGON_WEEKLY];
+const AGY_THIRD_PARTY_FIVE_HOUR_TIER_NAMES: &[&str] =
+    &[crate::services::subscription_agy::TIER_AGY_THIRD_PARTY_FIVE_HOUR];
+const AGY_THIRD_PARTY_WEEKLY_TIER_NAMES: &[&str] =
+    &[crate::services::subscription_agy::TIER_AGY_THIRD_PARTY_WEEKLY];
 const TIER_LABEL_GROUPS: &[(&str, &[&str])] = &[
     ("h", H_TIER_NAMES),
     ("w", W_TIER_NAMES),
     ("m", M_TIER_NAMES),
+    ("月总", KIMI_MONTHLY_TOTAL_TIER_NAMES),
+    ("月编", KIMI_MONTHLY_CODE_TIER_NAMES),
     ("p", GEMINI_PRO_TIER_NAMES),
     ("f", GEMINI_FLASH_TIER_NAMES),
     ("l", GEMINI_FLASH_LITE_TIER_NAMES),
+    ("G5时", AGY_GEMINI_FIVE_HOUR_TIER_NAMES),
+    ("G周", AGY_GEMINI_WEEKLY_TIER_NAMES),
+    ("Argon周", AGY_GEMINI_ARGON_WEEKLY_TIER_NAMES),
+    ("三方5时", AGY_THIRD_PARTY_FIVE_HOUR_TIER_NAMES),
+    ("三方周", AGY_THIRD_PARTY_WEEKLY_TIER_NAMES),
 ];
 
 /// 每个 app 分区的子菜单句柄，用于 usage 更新时就地改 label 而非整菜单重建。
@@ -1726,5 +1745,75 @@ mod tests {
     fn script_summary_empty_data_returns_none() {
         let r = usage_result(true, vec![]);
         assert!(format_script_summary(&r).is_none());
+    }
+
+    #[test]
+    fn subscription_and_script_summary_include_agy_and_kimi_monthly_tiers() {
+        let agy_quota = make_quota(
+            "agy",
+            true,
+            vec![
+                tier(
+                    crate::services::subscription_agy::TIER_AGY_GEMINI_FIVE_HOUR,
+                    12.0,
+                ),
+                tier(
+                    crate::services::subscription_agy::TIER_AGY_GEMINI_WEEKLY,
+                    34.0,
+                ),
+                tier(
+                    crate::services::subscription_agy::TIER_AGY_GEMINI_ARGON_WEEKLY,
+                    56.0,
+                ),
+                tier(
+                    crate::services::subscription_agy::TIER_AGY_THIRD_PARTY_FIVE_HOUR,
+                    72.0,
+                ),
+                tier(
+                    crate::services::subscription_agy::TIER_AGY_THIRD_PARTY_WEEKLY,
+                    91.0,
+                ),
+            ],
+        );
+        let agy_summary = format_subscription_summary(&agy_quota).expect("agy summary");
+        assert!(
+            agy_summary.starts_with("\u{1F534}"),
+            "expected red emoji in {agy_summary}"
+        );
+        for expected in ["G5时12%", "G周34%", "Argon周56%", "三方5时72%", "三方周91%"] {
+            assert!(
+                agy_summary.contains(expected),
+                "expected {expected} in {agy_summary}"
+            );
+        }
+        assert!(
+            !agy_summary.contains("agy_"),
+            "raw agy tier names must not leak: {agy_summary}"
+        );
+
+        let kimi_script = usage_result(
+            true,
+            vec![
+                usage_data(Some("kimi_monthly_total"), 42.0),
+                usage_data(Some("kimi_monthly_code"), 75.0),
+            ],
+        );
+        let kimi_summary = format_script_summary(&kimi_script).expect("kimi summary");
+        assert!(
+            kimi_summary.starts_with("\u{1F7E0}"),
+            "expected orange emoji in {kimi_summary}"
+        );
+        assert!(
+            kimi_summary.contains("月总42%"),
+            "expected 月总42% in {kimi_summary}"
+        );
+        assert!(
+            kimi_summary.contains("月编75%"),
+            "expected 月编75% in {kimi_summary}"
+        );
+        assert!(
+            !kimi_summary.contains("kimi_monthly_"),
+            "raw kimi tier names must not leak: {kimi_summary}"
+        );
     }
 }

@@ -944,6 +944,28 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_omo_providers_current(
+        &self,
+        app_type: &str,
+        provider_ids: &[String],
+        category: &str,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        for provider_id in provider_ids {
+            tx.execute(
+                "UPDATE providers SET is_current = 0
+                 WHERE id = ?1 AND app_type = ?2 AND category = ?3",
+                params![provider_id, app_type, category],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn get_current_omo_provider(
         &self,
         app_type: &str,

@@ -30,6 +30,7 @@ mod stash;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -162,36 +163,77 @@ impl LiveLogin {
     }
 }
 
+static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_quarantine_path(path: &Path) -> PathBuf {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let pid = std::process::id();
+    loop {
+        let seq = QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(format!(".unreadable-{now_ms}-{pid}-{seq}"));
+        let candidate = PathBuf::from(aside);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+}
+
 /// 读账号表 JSON；不存在时返回默认值，损坏或不可读时重命名为
-/// `<文件名>.unreadable-<毫秒时间戳>` 保留，避免下一次 persist 用空表覆盖已保存凭据。
+/// `<文件名>.unreadable-<毫秒>-<pid>-<序号>` 保留，避免下一次 persist 用空表覆盖已保存凭据。
+/// 若改名也失败，则返回失败原因并锁死后续 `persist()`，拒绝覆盖原文件。
 // Adapted from farion1231/cc-switch 536eb802 (MIT)
-fn load_store_or_set_aside(path: &Path) -> StoreFile {
+fn load_store_or_set_aside(path: &Path) -> (StoreFile, Option<String>) {
+    load_store_or_set_aside_with(path, |from, to| std::fs::rename(from, to))
+}
+
+fn load_store_or_set_aside_with(
+    path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> (StoreFile, Option<String>) {
     let error = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => return value,
+            Ok(value) => return (value, None),
             Err(error) => error.to_string(),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StoreFile::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (StoreFile::default(), None);
+        }
         Err(error) => error.to_string(),
     };
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(format!(
-        ".unreadable-{}",
-        chrono::Utc::now().timestamp_millis()
-    ));
-    let aside = PathBuf::from(aside);
-    match std::fs::rename(path, &aside) {
-        Ok(()) => log::warn!(
-            "[AgyAccount] {} 读不了（{error}），已改名为 {} 保留，按空表继续",
-            path.display(),
-            aside.display()
-        ),
-        Err(rename_error) => log::warn!(
-            "[AgyAccount] {} 读不了（{error}），改名保留也失败（{rename_error}），按空表继续",
-            path.display()
-        ),
+    let aside = next_quarantine_path(path);
+    match rename(path, &aside) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(perm_err) =
+                    std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600))
+                {
+                    log::warn!(
+                        "[AgyAccount] 限制隔离文件权限失败 {}: {perm_err}",
+                        aside.display()
+                    );
+                }
+            }
+            log::warn!(
+                "[AgyAccount] {} 读不了（{error}），已改名为 {} 保留，按空表继续",
+                path.display(),
+                aside.display()
+            );
+            (StoreFile::default(), None)
+        }
+        Err(rename_error) => {
+            log::warn!(
+                "[AgyAccount] {} 读不了（{error}），改名保留也失败（{rename_error}），已禁止覆盖写入",
+                path.display()
+            );
+            (
+                StoreFile::default(),
+                Some(format!("read={error}; rename={rename_error}")),
+            )
+        }
     }
-    StoreFile::default()
 }
 
 pub struct AgyAccountManager {
@@ -199,6 +241,8 @@ pub struct AgyAccountManager {
     login: Arc<dyn AgyLoginStore>,
     /// 账号表；同时充当所有改动（含写钥匙串）的互斥锁
     store: Mutex<StoreFile>,
+    /// 若启动时账号表不可读且改名隔离失败，锁死后续 `persist()` 防止静默覆盖原凭据
+    store_quarantine_error: Option<String>,
     pending: Mutex<HashMap<String, PendingLogin>>,
 }
 
@@ -209,11 +253,12 @@ impl AgyAccountManager {
 
     pub fn with_login_store(data_dir: PathBuf, login: Arc<dyn AgyLoginStore>) -> Self {
         let path = data_dir.join(STORE_FILENAME);
-        let store = load_store_or_set_aside(&path);
+        let (store, store_quarantine_error) = load_store_or_set_aside(&path);
         Self {
             data_dir,
             login,
             store: Mutex::new(store),
+            store_quarantine_error,
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -575,6 +620,11 @@ impl AgyAccountManager {
     }
 
     fn persist(&self, store: &StoreFile) -> Result<(), AppError> {
+        if let Some(reason) = &self.store_quarantine_error {
+            return Err(AppError::Config(format!(
+                "无法保存 Antigravity 账号表：原有文件不可读且隔离改名失败（{reason}），已拒绝覆盖以保护历史凭据"
+            )));
+        }
         let snapshot = StoreFile {
             version: 1,
             accounts: store.accounts.clone(),

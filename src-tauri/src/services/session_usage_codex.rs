@@ -31,7 +31,7 @@ use crate::services::usage_stats::{
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
@@ -279,11 +279,13 @@ struct PendingEntry {
     reason: PendingReason,
 }
 
+const MAX_REPLAY_CACHE_ENTRIES: usize = 2048;
+
 #[derive(Debug, Default)]
 struct CodexReplayCaches {
     parent_signatures: HashMap<(PathBuf, i64), (ParentFileStamp, ParentSnapshot)>,
     fork_evidence: HashMap<PathBuf, Arc<ForkFileEvidence>>,
-    replay_prefixes: HashMap<(PathBuf, i64, u64), usize>,
+    replay_prefixes: HashMap<PathBuf, (i64, u64, usize)>,
     pending: HashMap<PathBuf, PendingEntry>,
 }
 
@@ -296,6 +298,47 @@ fn replay_caches() -> &'static Mutex<CodexReplayCaches> {
 pub(crate) fn clear_codex_replay_caches() {
     if let Ok(mut caches) = replay_caches().lock() {
         *caches = CodexReplayCaches::default();
+    }
+}
+
+fn trim_cache_map<K, V>(map: &mut HashMap<K, V>, max_entries: usize) {
+    if map.len() > max_entries {
+        let mut kept = 0usize;
+        map.retain(|_, _| {
+            if kept < max_entries {
+                kept += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+fn prune_codex_replay_caches(files: &[PathBuf], rollout_index: &RolloutIndex, max_entries: usize) {
+    let mut live_paths: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    for paths in rollout_index.values() {
+        for path in paths {
+            live_paths.insert(path.as_path());
+        }
+    }
+    if let Ok(mut caches) = replay_caches().lock() {
+        caches
+            .parent_signatures
+            .retain(|(path, _), _| live_paths.contains(path.as_path()));
+        caches
+            .fork_evidence
+            .retain(|path, _| live_paths.contains(path.as_path()));
+        caches
+            .replay_prefixes
+            .retain(|path, _| live_paths.contains(path.as_path()));
+        caches
+            .pending
+            .retain(|path, _| live_paths.contains(path.as_path()));
+        trim_cache_map(&mut caches.parent_signatures, max_entries);
+        trim_cache_map(&mut caches.fork_evidence, max_entries);
+        trim_cache_map(&mut caches.replay_prefixes, max_entries);
+        trim_cache_map(&mut caches.pending, max_entries);
     }
 }
 
@@ -789,6 +832,8 @@ fn sync_codex_files(
             }
         }
     }
+
+    prune_codex_replay_caches(files, &rollout_index, MAX_REPLAY_CACHE_ENTRIES);
 
     let result = &report.sync;
     if result.imported > 0 || result.deferred_files > 0 {
@@ -2370,10 +2415,45 @@ fn sync_single_codex_file(
                     ),
                 ));
             };
-            let cache_key = (file_path.to_path_buf(), file_modified, file_size);
             if let Ok(caches) = replay_caches().lock() {
-                if let Some(prefix) = caches.replay_prefixes.get(&cache_key) {
-                    *prefix
+                if let Some(&(cached_modified, cached_size, prefix)) =
+                    caches.replay_prefixes.get(file_path)
+                {
+                    if cached_modified == file_modified && cached_size == file_size {
+                        prefix
+                    } else {
+                        drop(caches);
+                        let prefix = match resolve_parent_replay_prefix(
+                            parent_id,
+                            cutoff,
+                            rollout_index,
+                            &parsed,
+                            file_path,
+                            child_file,
+                        ) {
+                            Ok(prefix) => prefix,
+                            Err(reason) => {
+                                let pending_reason = if rollout_index.contains_key(parent_id) {
+                                    PendingReason::Retryable(reason)
+                                } else {
+                                    PendingReason::MissingParent(parent_id.clone())
+                                };
+                                return Ok(mark_deferred(
+                                    file_path,
+                                    file_modified,
+                                    file_size,
+                                    pending_reason,
+                                ));
+                            }
+                        };
+                        if let Ok(mut caches) = replay_caches().lock() {
+                            caches.replay_prefixes.insert(
+                                file_path.to_path_buf(),
+                                (file_modified, file_size, prefix),
+                            );
+                        }
+                        prefix
+                    }
                 } else {
                     drop(caches);
                     let prefix = match resolve_parent_replay_prefix(
@@ -2400,7 +2480,9 @@ fn sync_single_codex_file(
                         }
                     };
                     if let Ok(mut caches) = replay_caches().lock() {
-                        caches.replay_prefixes.insert(cache_key, prefix);
+                        caches
+                            .replay_prefixes
+                            .insert(file_path.to_path_buf(), (file_modified, file_size, prefix));
                     }
                     prefix
                 }
@@ -5540,5 +5622,74 @@ mod tests {
         let stamp_b = ParentFileStamp::from_path(&parent).expect("parent stamp again");
         assert_eq!(stamp_a, stamp_b);
         Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_replay_caches_overwrite_by_path_and_prune_stale_and_excess_entries() {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let stamp_file = dir.path().join("stamp.jsonl");
+        fs::write(&stamp_file, "{}\n").unwrap();
+        let stamp = ParentFileStamp::from_path(&stamp_file).expect("stamp");
+        let keep_a =
+            PathBuf::from("rollout-2026-01-01T00-00-00-11111111-1111-7111-8111-111111111111.jsonl");
+        let keep_b =
+            PathBuf::from("rollout-2026-01-02T00-00-00-22222222-2222-7222-8222-222222222222.jsonl");
+        let keep_c =
+            PathBuf::from("rollout-2026-01-03T00-00-00-33333333-3333-7333-8333-333333333333.jsonl");
+        let stale =
+            PathBuf::from("rollout-2025-01-01T00-00-00-99999999-9999-7999-8999-999999999999.jsonl");
+
+        {
+            let mut caches = replay_caches().lock().unwrap();
+            // Overwriting same path with newer (modified, size) keeps a single entry.
+            caches.replay_prefixes.insert(keep_a.clone(), (100, 10, 1));
+            caches.replay_prefixes.insert(keep_a.clone(), (200, 20, 2));
+            assert_eq!(caches.replay_prefixes.len(), 1);
+            assert_eq!(caches.replay_prefixes.get(&keep_a), Some(&(200, 20, 2)));
+
+            caches.replay_prefixes.insert(keep_b.clone(), (100, 10, 1));
+            caches.replay_prefixes.insert(keep_c.clone(), (100, 10, 1));
+            caches.replay_prefixes.insert(stale.clone(), (100, 10, 1));
+
+            let empty_evidence = Arc::new(ForkFileEvidence {
+                requests: HashMap::new(),
+                token_lines: HashMap::new(),
+                stamp,
+            });
+            caches
+                .fork_evidence
+                .insert(keep_a.clone(), empty_evidence.clone());
+            caches
+                .fork_evidence
+                .insert(keep_b.clone(), empty_evidence.clone());
+            caches
+                .fork_evidence
+                .insert(keep_c.clone(), empty_evidence.clone());
+            caches.fork_evidence.insert(stale.clone(), empty_evidence);
+
+            caches.pending.insert(
+                stale.clone(),
+                PendingEntry {
+                    modified: 1,
+                    size: 1,
+                    reason: PendingReason::Stable("stale".into()),
+                },
+            );
+        }
+
+        let files = vec![keep_a.clone(), keep_b.clone(), keep_c.clone()];
+        let index = build_rollout_index(&files);
+        prune_codex_replay_caches(&files, &index, 2);
+
+        let caches = replay_caches().lock().unwrap();
+        assert!(!caches.replay_prefixes.contains_key(&stale));
+        assert!(!caches.fork_evidence.contains_key(&stale));
+        assert!(!caches.pending.contains_key(&stale));
+        assert_eq!(caches.replay_prefixes.len(), 2);
+        assert_eq!(caches.fork_evidence.len(), 2);
+        drop(caches);
+        clear_codex_replay_caches();
     }
 }

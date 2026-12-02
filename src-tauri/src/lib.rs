@@ -433,6 +433,12 @@ fn handle_deeplink_url(
             let _ = window.unminimize();
             window_fit::fit_to_work_area(&window);
             let _ = window.show();
+            #[cfg(target_os = "windows")]
+            {
+                let _ = window.set_decorations(false);
+                let _ = window.set_shadow(false);
+                apply_windows_rounded_corners(&window);
+            }
             let _ = window.set_focus();
             #[cfg(target_os = "linux")]
             {
@@ -829,6 +835,12 @@ pub fn run() {
                         }
                         window_fit::fit_to_work_area(&window);
                         let _ = window.show();
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = window.set_decorations(false);
+                            let _ = window.set_shadow(false);
+                            apply_windows_rounded_corners(&window);
+                        }
                         let _ = window.set_focus();
                     }
                     return Ok(());
@@ -2476,6 +2488,7 @@ pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
             }
         }
     }
+    let _ = tauri::async_runtime::spawn_blocking(services::provider::flush_claude_tombstones).await;
 }
 
 /// 主动从系统托盘移除托盘图标。

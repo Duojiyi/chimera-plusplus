@@ -425,14 +425,25 @@ fn global_proxy_env(
     socks: bool,
     is_set: impl Fn(&str) -> bool,
 ) -> Vec<(&'static str, String)> {
-    let url = url.trim();
-    let scheme = url::Url::parse(url)
-        .map(|parsed| parsed.scheme().to_string())
-        .unwrap_or_default();
-    let url = match scheme.as_str() {
-        "http" | "https" => url.to_string(),
-        "socks5" if socks => url.to_string(),
-        "socks5h" if socks => format!("socks5{}", &url["socks5h".len()..]),
+    let raw = url.trim();
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return Vec::new();
+    };
+    let mut normalized = parsed.as_str();
+    if parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && !raw.ends_with('/')
+    {
+        normalized = normalized.strip_suffix('/').unwrap_or(normalized);
+    }
+    if normalized.chars().any(char::is_control) {
+        return Vec::new();
+    }
+    let url = match parsed.scheme() {
+        "http" | "https" => normalized.to_string(),
+        "socks5" if socks => normalized.to_string(),
+        "socks5h" if socks => format!("socks5{}", &normalized["socks5h".len()..]),
         _ => return Vec::new(),
     };
     let mut vars: Vec<(&'static str, String)> =
@@ -1799,7 +1810,7 @@ fn pathext_shadowing_sibling(path: &Path, pathext: Option<&str>) -> Option<std::
 
 /// `path` 是否被同目录的 PATHEXT 兄弟遮住。调用方只对已知是同一处安装多出来的入口用它
 /// （Hermes 的 bin 目录里 `hermes.cmd` 与 `hermes.exe` 并存，#8839 / #9931）。
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn shadowed_by_pathext_sibling(path: &Path, pathext: Option<&str>) -> bool {
     pathext_shadowing_sibling(path, pathext).is_some()
 }
@@ -6088,6 +6099,22 @@ mod tests {
         assert_eq!(
             bat,
             "set \"HTTPS_PROXY=http://user:100%%!@127.0.0.1:7890\"\r\n"
+        );
+
+        // Embedded control characters stripped by WHATWG Url::parse must never leak to child env.
+        let sanitized = global_proxy_env("http://127.0.0.1:78\r\n90\t", false, |_| false);
+        assert_eq!(
+            sanitized[0],
+            ("HTTPS_PROXY", "http://127.0.0.1:7890".to_string())
+        );
+        assert!(sanitized
+            .iter()
+            .all(|(_, v)| !v.chars().any(char::is_control)));
+
+        let socks = global_proxy_env("socks5h://127.0.0.1:10\r\n80", true, |_| false);
+        assert_eq!(
+            socks[0],
+            ("HTTPS_PROXY", "socks5://127.0.0.1:1080".to_string())
         );
     }
 

@@ -665,11 +665,33 @@ fn refresh_token_of(oauth: &Value) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// Another saved login whose tokens are exactly the live ones. Then the live
-/// `.claude.json` names a different account than the tokens belong to (a
-/// switch was undone halfway, or Claude Code wrote back its old login), and
-/// the live tokens must not be saved under the account it names.
+/// Another saved login whose tokens belong to a different account than `ident`:
+/// either `oauth`'s embedded `(accountUuid, organizationUuid)` disagrees with
+/// `ident` or matches a different saved slot, or its `refreshToken` matches
+/// another saved slot. Then the live `.claude.json` names a different account
+/// than the tokens belong to (a switch was undone halfway, or Claude Code wrote
+/// back its old login), and the live tokens must not be saved under `ident`.
 fn tokens_owned_elsewhere(vault: &CodeVault, oauth: &Value, ident: &Identity) -> bool {
+    if let Some((acc_uuid, org_uuid)) = oauth_login_ids(oauth) {
+        if let Some(ident_uuid) = ident.account_uuid.as_deref() {
+            if ident_uuid != acc_uuid {
+                return true;
+            }
+            if let (Some(a), Some(b)) = (org_uuid.as_deref(), ident.organization_uuid.as_deref()) {
+                if a != b {
+                    return true;
+                }
+            }
+        }
+        let matches_other_slot = vault.readable_slots().iter().any(|slot| {
+            slot.kind == SlotKind::Oauth
+                && login_ids_fit_slot(slot, &acc_uuid, org_uuid.as_deref()) == Some(true)
+                && !same_login(&slot.identity(), ident)
+        });
+        if matches_other_slot {
+            return true;
+        }
+    }
     let Some(token) = refresh_token_of(oauth) else {
         return false;
     };
@@ -682,12 +704,86 @@ fn tokens_owned_elsewhere(vault: &CodeVault, oauth: &Value, ident: &Identity) ->
 const MISMATCHED_LOGIN: &str = "Claude Code 的账号信息和登录令牌不一致（可能是切换时 Claude Code 仍在运行）。请在 Claude Code 中用 /login 重新登录，再保存当前登录。";
 
 fn identity(account: Option<&Value>, oauth: Option<&Value>) -> Identity {
+    let oauth_ids = oauth.and_then(oauth_login_ids);
     Identity {
-        account_uuid: text_field(account, "accountUuid"),
-        organization_uuid: text_field(account, "organizationUuid"),
+        account_uuid: text_field(account, "accountUuid")
+            .or_else(|| oauth_ids.as_ref().map(|(acc, _)| acc.clone())),
+        organization_uuid: text_field(account, "organizationUuid")
+            .or_else(|| oauth_ids.and_then(|(_, org)| org)),
         email: text_field(account, "emailAddress"),
         fingerprint: token_fingerprint(oauth),
     }
+}
+
+/// Whether `.claude.json`'s `oauthAccount` disagrees with `(accountUuid, organizationUuid)`
+/// embedded inside `claudeAiOauth`.
+fn oauth_account_drifted(account: Option<&Value>, oauth: &Value) -> bool {
+    let Some((oauth_acc, oauth_org)) = oauth_login_ids(oauth) else {
+        return false;
+    };
+    let Some(account_acc) = text_field(account, "accountUuid") else {
+        return false;
+    };
+    if account_acc != oauth_acc {
+        return true;
+    }
+    match (
+        oauth_org.as_deref(),
+        text_field(account, "organizationUuid").as_deref(),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+struct EffectiveLiveIdentity {
+    identity: Identity,
+    account_drifted: bool,
+}
+
+/// Live login identity prioritizing `.credentials.json`'s embedded
+/// `(accountUuid, organizationUuid)` over `.claude.json`'s `oauthAccount`.
+/// When the two disagree, `account_drifted` is `true` and the drifted
+/// `.claude.json` profile fields are excluded so tokens are never attributed
+/// to the wrong slot.
+fn effective_live_identity(live: &Live) -> Option<EffectiveLiveIdentity> {
+    if let Some(oauth) = &live.oauth {
+        if is_setup_token_oauth(oauth) {
+            return Some(EffectiveLiveIdentity {
+                identity: Identity {
+                    fingerprint: token_fingerprint(Some(oauth)),
+                    ..Identity::default()
+                },
+                account_drifted: false,
+            });
+        }
+        let account_drifted = oauth_account_drifted(live.account.as_ref(), oauth);
+        let mut ident = if account_drifted {
+            Identity {
+                fingerprint: token_fingerprint(Some(oauth)),
+                ..Identity::default()
+            }
+        } else {
+            identity(live.account.as_ref(), Some(oauth))
+        };
+        if let Some((oauth_acc, oauth_org)) = oauth_login_ids(oauth) {
+            ident.account_uuid = Some(oauth_acc);
+            if oauth_org.is_some() || account_drifted {
+                ident.organization_uuid = oauth_org;
+            }
+        }
+        return Some(EffectiveLiveIdentity {
+            identity: ident,
+            account_drifted,
+        });
+    }
+    live.api_key.as_deref().map(|key| EffectiveLiveIdentity {
+        identity: Identity {
+            fingerprint: Some(secret_fingerprint(key)),
+            ..Identity::default()
+        },
+        account_drifted: false,
+    })
 }
 
 /// Same Claude login: account uuid (and organization, when both carry one),
@@ -1199,10 +1295,12 @@ pub(crate) fn save_current_in(
     if is_setup_token_oauth(&oauth) {
         return save_live_setup_token(vault, &oauth, name);
     }
-    let ident = identity(live.account.as_ref(), Some(&oauth));
-    if tokens_owned_elsewhere(vault, &oauth, &ident) {
+    let eff = effective_live_identity(&live)
+        .ok_or_else(|| AppError::Message(NO_LIVE_LOGIN.to_string()))?;
+    if eff.account_drifted || tokens_owned_elsewhere(vault, &oauth, &eff.identity) {
         return Err(AppError::Message(MISMATCHED_LOGIN.to_string()));
     }
+    let ident = eff.identity;
     let slot = match find_matching(vault, &ident) {
         // Already saved: take the newest tokens but keep its name. A name
         // typed for a "new" login that turned out to be this one (the
@@ -1402,8 +1500,13 @@ fn approved_responses(original: Option<&[u8]>, key: &str) -> Value {
 /// Refreshing or copying the saved tokens then would rotate them out from
 /// under Claude Code.
 fn live_holds(live: &Live, slot: &Slot) -> bool {
+    if let Some(live_oauth) = live.oauth.as_ref() {
+        if !oauth_ids_compatible_with_slot(live_oauth, slot) {
+            return false;
+        }
+    }
     let live_refresh = live.oauth.as_ref().and_then(refresh_token_of);
-    live_identity(live).is_some_and(|ident| same_login(&ident, &slot.identity()))
+    effective_live_identity(live).is_some_and(|eff| same_login(&eff.identity, &slot.identity()))
         || (live_refresh.is_some() && live_refresh == refresh_token_of(&slot.claude_ai_oauth))
 }
 
@@ -1537,23 +1640,29 @@ pub(crate) fn switch_in(
         return Err(AppError::Message(DESKTOP_ONLY_LOGIN.to_string()));
     }
 
-    if let Some(ident) = live_identity(&live) {
+    if let Some(eff) = effective_live_identity(&live) {
         // Not when `.claude.json` names this login but the tokens are another
         // saved login's: then they are written over, below.
         let tokens_are_its_own = !live
             .oauth
             .as_ref()
-            .is_some_and(|oauth| tokens_owned_elsewhere(vault, oauth, &ident));
-        if same_login(&ident, &target_ident) && tokens_are_its_own {
-            // Take the newest tokens Claude Code holds for this login.
+            .is_some_and(|oauth| tokens_owned_elsewhere(vault, oauth, &eff.identity));
+        if same_login(&eff.identity, &target_ident) && tokens_are_its_own {
+            // Take the newest tokens Claude Code holds for this login, never
+            // overwriting the slot's profile with a drifted `.claude.json`.
             if let (Some(oauth), SlotKind::Oauth) = (&live.oauth, target.kind) {
-                target.absorb(oauth.clone(), live.account.clone());
+                let account = (!eff.account_drifted)
+                    .then(|| live.account.clone())
+                    .flatten();
+                target.absorb(oauth.clone(), account);
                 vault.write_slot(&target)?;
             }
-            return Ok(SwitchOutcome {
-                status: SwitchStatus::AlreadyCurrent,
-                auto_saved_id: None,
-            });
+            if !eff.account_drifted {
+                return Ok(SwitchOutcome {
+                    status: SwitchStatus::AlreadyCurrent,
+                    auto_saved_id: None,
+                });
+            }
         }
     }
     if target.kind == SlotKind::Oauth && target.needs_relogin {
@@ -1578,13 +1687,17 @@ pub(crate) fn switch_in(
     // login already holds them, and saving them under the account the live
     // `.claude.json` names would overwrite its real tokens.
     let mut auto_saved_id = None;
-    let outgoing_live = match (&live.oauth, live_identity(&live)) {
-        (Some(oauth), Some(ident)) if !tokens_owned_elsewhere(vault, oauth, &ident) => {
-            Some((oauth, ident))
+    let outgoing_live = match (&live.oauth, effective_live_identity(&live)) {
+        (Some(oauth), Some(eff)) if !tokens_owned_elsewhere(vault, oauth, &eff.identity) => {
+            Some((oauth, eff))
         }
         _ => None,
     };
-    if let Some((oauth, ident)) = outgoing_live {
+    if let Some((oauth, eff)) = outgoing_live {
+        let ident = eff.identity;
+        let outgoing_account = (!eff.account_drifted)
+            .then(|| live.account.clone())
+            .flatten();
         if is_setup_token_oauth(oauth) {
             if find_matching(vault, &ident).is_none() {
                 let token = oauth
@@ -1602,13 +1715,13 @@ pub(crate) fn switch_in(
         } else {
             let outgoing = match find_matching(vault, &ident) {
                 Some(mut slot) => {
-                    slot.absorb(oauth.clone(), live.account.clone());
+                    slot.absorb(oauth.clone(), outgoing_account);
                     slot
                 }
                 None => {
                     let name =
                         fitted_name(ident.email.as_deref().unwrap_or_default(), DEFAULT_NAME);
-                    let slot = new_slot(vault, name, oauth.clone(), live.account.clone())?;
+                    let slot = new_slot(vault, name, oauth.clone(), outgoing_account)?;
                     auto_saved_id = Some(slot.id.clone());
                     slot
                 }
@@ -1887,6 +2000,9 @@ pub(crate) fn adopt_renewed_session_if_needed(
         return Ok(false);
     }
     if !oauth_ids_compatible_with_slot(session_oauth, &slot) {
+        return Ok(false);
+    }
+    if tokens_owned_elsewhere(vault, session_oauth, &slot.identity()) {
         return Ok(false);
     }
     let Ok(dir) = sessions::profile_dir(vault, id) else {
@@ -2636,5 +2752,126 @@ pub(crate) mod tests {
             quota_source(&fx.vault, &fx.paths, &beta.id).unwrap(),
             QuotaSource::Saved(_)
         ));
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    fn switch_and_save_never_overwrite_drifted_claude_json_slot_after_token_rotation() {
+        let fx = fixture();
+        login(&fx.paths, "alpha@example.com", "u-alpha", "tok-alpha");
+        let alpha = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        login(&fx.paths, "beta@example.com", "u-beta", "tok-beta");
+        let beta = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        login(&fx.paths, "gamma@example.com", "u-gamma", "tok-gamma");
+        let gamma = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+
+        // `.claude.json` drifted to alpha while `.credentials.json` holds beta's
+        // rotated token carrying beta's embedded `accountUuid`.
+        login(&fx.paths, "alpha@example.com", "u-alpha", "tok-placeholder");
+        fs::write(
+            &fx.paths.credentials,
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-beta-rotated",
+                    "refreshToken": "r-tok-beta-rotated",
+                    "expiresAt": 4_102_444_900_000_i64,
+                    "accountUuid": "u-beta",
+                    "subscriptionType": "pro"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // `save_current_in` must reject the drifted pair rather than overwriting alpha.
+        assert!(save_current_in(&fx.vault, &fx.paths, None).is_err());
+        assert_eq!(
+            fx.vault.read_slot(&alpha.id).unwrap().oauth()["accessToken"],
+            "tok-alpha"
+        );
+
+        // Switching to alpha must actually switch to alpha, preserve alpha's vault
+        // slot, and absorb beta's rotated token into beta without clobbering beta's profile.
+        let outcome = switch_in(&fx.vault, &fx.paths, &alpha.id, false, || false).unwrap();
+        assert_eq!(outcome.status, SwitchStatus::Switched);
+        assert_eq!(live_token(&fx.paths), "tok-alpha");
+        assert_eq!(
+            fx.vault.read_slot(&alpha.id).unwrap().oauth()["accessToken"],
+            "tok-alpha"
+        );
+        let beta_slot = fx.vault.read_slot(&beta.id).unwrap();
+        assert_eq!(beta_slot.oauth()["accessToken"], "tok-beta-rotated");
+        assert_eq!(
+            beta_slot.identity().email.as_deref(),
+            Some("beta@example.com")
+        );
+
+        // Repeat with switching to third account gamma when `.claude.json` drifted to alpha
+        // and `.credentials.json` holds beta's newer rotated token.
+        fs::write(
+            &fx.paths.credentials,
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-beta-rotated-2",
+                    "refreshToken": "r-tok-beta-rotated-2",
+                    "expiresAt": 4_102_445_000_000_i64,
+                    "accountUuid": "u-beta",
+                    "subscriptionType": "pro"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let outcome = switch_in(&fx.vault, &fx.paths, &gamma.id, false, || false).unwrap();
+        assert_eq!(outcome.status, SwitchStatus::Switched);
+        assert_eq!(live_token(&fx.paths), "tok-gamma");
+        assert_eq!(
+            fx.vault.read_slot(&alpha.id).unwrap().oauth()["accessToken"],
+            "tok-alpha"
+        );
+        assert_eq!(
+            fx.vault.read_slot(&beta.id).unwrap().oauth()["accessToken"],
+            "tok-beta-rotated-2"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    fn adopt_renewed_session_rejects_tokens_owned_by_another_slot() {
+        let fx = fixture();
+        login(&fx.paths, "alpha@example.com", "u-alpha", "tok-alpha");
+        let alpha = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        login(&fx.paths, "beta@example.com", "u-beta", "tok-beta");
+        let _beta = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        mark_needs_relogin(&fx.vault, &alpha.id).unwrap();
+
+        // Session dir has stale alpha `.claude.json`, but renewed token belongs to beta
+        // (matching beta's refresh token, without embedded `accountUuid`).
+        let session_dir = sessions::profile_dir(&fx.vault, &alpha.id).unwrap();
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join(".claude.json"),
+            json!({
+                "oauthAccount": {
+                    "accountUuid": "u-alpha",
+                    "emailAddress": "alpha@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let beta_owned_oauth = json!({
+            "accessToken": "tok-beta-fresh",
+            "refreshToken": "r-tok-beta",
+            "expiresAt": 4_102_444_900_000_i64,
+            "subscriptionType": "pro"
+        });
+        let adopted =
+            adopt_renewed_session_if_needed(&fx.vault, &alpha.id, &beta_owned_oauth).unwrap();
+        assert!(!adopted, "tokens owned by another slot must not be adopted");
+        let alpha_slot = fx.vault.read_slot(&alpha.id).unwrap();
+        assert!(alpha_slot.needs_relogin());
+        assert_eq!(alpha_slot.oauth()["accessToken"], "tok-alpha");
     }
 }

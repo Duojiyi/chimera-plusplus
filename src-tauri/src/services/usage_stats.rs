@@ -1043,8 +1043,9 @@ impl Database {
         let duration = end_ts - start_ts;
         if duration <= 24 * 60 * 60 {
             let bucket_seconds: i64 = 60 * 60;
-            // Inclusive end timestamps on an hour boundary get their own bucket.
-            let bucket_count = duration / bucket_seconds + 1;
+            // Exact hour-boundary ranges (e.g. 24h) emit 24 buckets, folding `created_at == end_ts`
+            // into the final bucket via `MIN(..., bucket_count - 1)` below.
+            let bucket_count = ((duration + bucket_seconds - 1) / bucket_seconds).max(1);
 
             let mut extra_conditions: Vec<String> = Vec::new();
             let mut extra_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -4579,10 +4580,11 @@ mod tests {
                 local_datetime_from_timestamp(start)?.to_rfc3339()
             );
             if duration <= 86400 {
-                assert_eq!(trends.len(), (duration / 3600 + 1) as usize);
+                let expected_buckets = ((duration + 3599) / 3600).max(1) as usize;
+                assert_eq!(trends.len(), expected_buckets);
                 assert_eq!(
                     trends.last().unwrap().request_count,
-                    if duration % 3600 == 0 { 1 } else { 2 }
+                    if expected_buckets == 1 { 3 } else { 2 }
                 );
             }
         }
@@ -4590,8 +4592,8 @@ mod tests {
     }
 
     #[test]
-    fn test_get_daily_trends_inclusive_hour_end_has_its_own_bucket() -> Result<(), AppError> {
-        for duration in [3600_i64, 86400] {
+    fn test_get_daily_trends_inclusive_hour_end_folds_into_last_bucket() -> Result<(), AppError> {
+        for (duration, expected_buckets) in [(3600_i64, 1_usize), (3601, 2), (86400, 24)] {
             let db = Database::memory()?;
             let start = local_ts(2024, 3, 1, 0, 0, 0);
             let end = start + duration;
@@ -4609,20 +4611,21 @@ mod tests {
                 }
             }
             let trends = db.get_daily_trends(Some(start), Some(end), Some("codex"), None, None)?;
-            let last = (duration / 3600) as usize;
-            assert_eq!(trends.len(), last + 1);
+            assert_eq!(trends.len(), expected_buckets);
+            let last = trends.last().unwrap();
             assert_eq!(
-                trends[last - 1].date,
-                local_datetime_from_timestamp(end - 3600)?.to_rfc3339()
+                last.date,
+                local_datetime_from_timestamp(start + (expected_buckets as i64 - 1) * 3600)?
+                    .to_rfc3339()
             );
-            assert_eq!(trends[last - 1].request_count, 1);
-            assert_eq!(trends[last - 1].total_tokens, 10);
-            assert_eq!(
-                trends[last].date,
-                local_datetime_from_timestamp(end)?.to_rfc3339()
-            );
-            assert_eq!(trends[last].request_count, 1);
-            assert_eq!(trends[last].total_tokens, 1000);
+            // For all three durations, both `end - 1` and exact `end` belong to the final bucket:
+            // - 3600 / 86400 fold exact `end` via `MIN(..., bucket_count - 1)` into bucket 0 / 23
+            // - 3601 starts bucket 1 at `start + 3600 == end - 1`, so both land in bucket 1.
+            assert_eq!(last.request_count, 2);
+            assert_eq!(last.total_tokens, 1010);
+            if expected_buckets > 1 {
+                assert_eq!(trends[0].request_count, 0);
+            }
             assert_eq!(trends.iter().map(|s| s.request_count).sum::<u64>(), 2);
             assert_eq!(trends.iter().map(|s| s.total_tokens).sum::<u64>(), 1010);
         }
@@ -4718,17 +4721,16 @@ mod tests {
         }
         // Compatibility only: an invalid reversed range still queries [end-24h, end].
         let trends = db.get_daily_trends(Some(end + 1), Some(end), Some("codex"), None, None)?;
-        assert_eq!(trends.len(), 25);
+        assert_eq!(trends.len(), 24);
         assert_eq!(
             trends[0].date,
             local_datetime_from_timestamp(end - 86400)?.to_rfc3339()
         );
         assert_eq!(trends[0].request_count, 1);
-        assert_eq!(trends[23].request_count, 1);
-        assert_eq!(trends[24].request_count, 1);
+        assert_eq!(trends[23].request_count, 2);
         assert_eq!(
-            trends[24].date,
-            local_datetime_from_timestamp(end)?.to_rfc3339()
+            trends[23].date,
+            local_datetime_from_timestamp(end - 3600)?.to_rfc3339()
         );
         assert_eq!(trends.iter().map(|s| s.request_count).sum::<u64>(), 3);
         Ok(())
@@ -4762,7 +4764,7 @@ mod tests {
         }
 
         let stats = db.get_daily_trends(Some(0), Some(15 * 60 * 60), Some("claude"), None, None)?;
-        assert_eq!(stats.len(), 16);
+        assert_eq!(stats.len(), 15);
         assert_eq!(stats[3].request_count, 1);
 
         Ok(())

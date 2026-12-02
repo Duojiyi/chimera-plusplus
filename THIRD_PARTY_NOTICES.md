@@ -9,14 +9,39 @@ https://github.com/Duojiyi/chimera-plusplus. Their workspace declares
 `AGPL-3.0-only`; the `LICENSE`, `NOTICE` and `THIRD_PARTY_SOURCES.md` files at that
 commit state the terms and the provenance of the code.
 
-Because the application links these crates, a distributed Chimera++ binary is a combined
-work that is provided under the GNU Affero General Public License v3.0 only. The complete
-corresponding source of every release is published at
-https://github.com/Duojiyi/chimera-plusplus at the release tag. Chimera++'s own code
-outside these crates remains available under the MIT License ([LICENSE](LICENSE)); MIT
-code may be combined into an AGPL-3.0 work.
+Because the application links these crates and incorporates pre-existing code adapted from
+`BigPizzaV3/CodexPlusPlus` (listed below), a distributed Chimera++ binary — as well as the
+adapted files listed below — is provided under the GNU Affero General Public License v3.0
+only ([LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)). The complete corresponding source of every
+release is published at https://github.com/Duojiyi/chimera-plusplus at the release tag.
+Chimera++'s own original code outside these linked AGPL crates and the AGPL-3.0-only
+adapted sections listed below remains available under the MIT License ([LICENSE](LICENSE));
+MIT code may be combined into an AGPL-3.0 work.
 
-This section states the licensing facts of the linked components. It is not legal advice.
+### BigPizzaV3/CodexPlusPlus (AGPL-3.0-only)
+
+Source: https://github.com/BigPizzaV3/CodexPlusPlus
+
+Licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`). The full
+license text is in [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0). Modified pre-existing code blocks
+in the following files carry inline attribution comments naming the upstream commits:
+
+- `src-tauri/src/codex_config.rs` (`0295c9f3`)
+- `src-tauri/src/codex_history_migration.rs` (`a6c8a7d6`)
+- `src-tauri/src/config.rs` (`d0fcf52c`, `7fe01311`)
+- `src-tauri/src/proxy/error.rs` (`a318d2fb`)
+- `src-tauri/src/proxy/forwarder.rs` (1.10 declared-window 1M beta header, `a95c683b`)
+- `src-tauri/src/proxy/http_client.rs` (`78162cbc`)
+- `src-tauri/src/proxy/image_generation_rectifier.rs` (`ab233054`)
+- `src-tauri/src/proxy/providers/codex_chat_common.rs` (`dbd6b30`)
+- `src-tauri/src/proxy/providers/transform_codex_anthropic.rs` (`4b25ee4`, `dbd6b30`)
+- `src-tauri/src/proxy/providers/transform_codex_chat.rs` (`dbd6b30`)
+- `src-tauri/src/proxy/providers/transform_codex_chat_gemini_schema.rs` (`57205ba2`, `c0514a22`)
+- `src-tauri/src/services/model_fetch.rs` (`254467f9`)
+- `src-tauri/src/session_manager/delete_backup.rs` (`4a5ad45d`, `5126bfd`)
+- `src-tauri/src/session_manager/providers/codex.rs` (`5126bfd`)
+
+This section states the licensing facts of the linked and adapted components. It is not legal advice.
 
 ## MIT-licensed components
 
