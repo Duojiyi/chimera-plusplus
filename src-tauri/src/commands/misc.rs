@@ -343,7 +343,10 @@ pub async fn run_tool_lifecycle_action(
 fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), String> {
     // command_line 是 bash 风格脚本（含 `set -e` 与多行命令）；强制用 bash 执行，
     // 避免用户默认 shell 为 fish/zsh 时 `set -e` 等语义不一致。
-    let command = posix_lifecycle_command(command_line, cli_execution_path());
+    let mut command = posix_lifecycle_command(command_line, cli_execution_path());
+    // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理。
+    // Adapted from farion1231/cc-switch 54d0faae (MIT)
+    apply_global_proxy_env(&mut command);
     let output = bounded_command_output(command, TOOL_LIFECYCLE_TIMEOUT)
         .map_err(|e| format!("启动安装进程失败: {e}"))?;
     finish_lifecycle_output(&output)
@@ -356,26 +359,138 @@ fn posix_lifecycle_command(script: &str, path: &std::ffi::OsStr) -> std::process
     command
 }
 
-/// Windows 静默执行：command_line 是 .bat 内容（@echo off + call/wsl 行，CRLF 分隔），
-/// 写临时 .bat 后用 `cmd /C` 执行，`CREATE_NO_WINDOW` 抑制 console 窗口。
+/// 去掉 Windows canonicalize 产生的 `\\?\` / `\\?\UNC\` 扩展路径前缀，避免批处理脚本
+/// 和部分 CLI 参数无法识别。
 #[cfg(target_os = "windows")]
-fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), String> {
+fn windows_shell_compatible_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// 构建 Windows 静默执行临时 `.bat` 的 `cmd` 命令。
+// Adapted from farion1231/cc-switch 889e3f94 (MIT)
+#[cfg(target_os = "windows")]
+fn windows_lifecycle_command(
+    bat_file: &Path,
+    effective_path: &std::ffi::OsStr,
+) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    let mut command = Command::new("cmd");
+    command
+        // 用户目录含空格加括号、`&`、`^` 等字符时（%TEMP% 随之带上），`cmd /C "<路径>"`
+        // 按 `cmd /?` 的引号规则会剥掉首尾引号，把路径在空格处切开，报
+        // "'C:\Users\<名字前半>' 不是内部或外部命令"（#10067）。`/S` 固定只剥最外层一对，
+        // 内层引号原样保留；路径经子进程环境变量展开，展开结果不会再被解析 `%`/`^`。
+        .args(["/D", "/V:OFF", "/S", "/C"])
+        .raw_arg("\"\"%CHIMERA_LIFECYCLE_SCRIPT%\"\"")
+        .env(
+            "CHIMERA_LIFECYCLE_SCRIPT",
+            windows_shell_compatible_path(bat_file),
+        )
+        .env("PATH", effective_path)
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Windows 静默执行：command_line 是 .bat 内容（@echo off + call/wsl 行，CRLF 分隔），
+/// 写临时 .bat 后用 `cmd /D /V:OFF /S /C` 执行，`CREATE_NO_WINDOW` 抑制 console 窗口。
+#[cfg(target_os = "windows")]
+fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), String> {
     let script = lifecycle_script(command_line)?;
     let bat_file = script.path().join("run.bat");
 
-    let mut command = Command::new("cmd");
-    command
-        .args(["/D", "/C"])
-        .arg(&bat_file)
-        .env("PATH", windows_cli_execution_path())
-        .creation_flags(CREATE_NO_WINDOW);
+    let mut command = windows_lifecycle_command(&bat_file, &windows_cli_execution_path());
+    // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理（WSL 里的安装不经这里）。
+    // Adapted from farion1231/cc-switch 54d0faae (MIT)
+    apply_global_proxy_env(&mut command);
     let output = bounded_command_output(command, TOOL_LIFECYCLE_TIMEOUT);
     drop(script);
 
     finish_lifecycle_output(&output.map_err(|e| format!("启动安装进程失败: {e}"))?)
+}
+
+/// 全局代理对应的子进程环境变量。`socks` 为 false 时只传 http(s)（Node CLI 不支持 SOCKS）；
+/// 为 true 时也传 SOCKS5（`socks5h` 改写成 `socks5`）。
+// Adapted from farion1231/cc-switch 54d0faae + 7c3d3f81 (MIT)
+fn global_proxy_env(
+    url: &str,
+    socks: bool,
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let url = url.trim();
+    let scheme = url::Url::parse(url)
+        .map(|parsed| parsed.scheme().to_string())
+        .unwrap_or_default();
+    let url = match scheme.as_str() {
+        "http" | "https" => url.to_string(),
+        "socks5" if socks => url.to_string(),
+        "socks5h" if socks => format!("socks5{}", &url["socks5h".len()..]),
+        _ => return Vec::new(),
+    };
+    let mut vars: Vec<(&'static str, String)> =
+        ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+            .into_iter()
+            .map(|key| (key, url.clone()))
+            .collect();
+    // 用户自己设了 NO_PROXY 就沿用，没设才补上本机地址，避免本地代理回环绕进代理。
+    if !is_set("NO_PROXY") && !is_set("no_proxy") {
+        for key in ["NO_PROXY", "no_proxy"] {
+            vars.push((key, "localhost,127.0.0.1,::1".to_string()));
+        }
+    }
+    vars
+}
+
+/// 把设置里的全局代理交给生命周期安装/更新子进程；若当前进程已自行导出代理变量则不覆盖。
+// Adapted from farion1231/cc-switch 54d0faae (MIT)
+fn apply_global_proxy_env(cmd: &mut std::process::Command) {
+    let Some(url) = crate::proxy::http_client::get_current_proxy_url() else {
+        return;
+    };
+    let inherited_proxy = std::env::vars_os().any(|(key, value)| {
+        !value.is_empty()
+            && ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+                .iter()
+                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
+    });
+    if inherited_proxy {
+        return;
+    }
+    for (key, value) in global_proxy_env(&url, false, |key| std::env::var_os(key).is_some()) {
+        cmd.env(key, value);
+    }
+}
+
+/// 计算打开终端启动 CLI 时应注入的全局代理环境变量。
+/// 若供应商卡片本身配置了任意代理变量（不分大小写），整组跳过，避免大小写两套变量指向不同代理。
+// Adapted from farion1231/cc-switch 54d0faae + 7c3d3f81 (MIT)
+fn terminal_proxy_env(
+    card_env: &[(String, String)],
+    proxy_url: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let Some(url) = proxy_url else {
+        return Vec::new();
+    };
+    let card_has = |key: &str| {
+        card_env
+            .iter()
+            .any(|(name, value)| !value.is_empty() && name.eq_ignore_ascii_case(key))
+    };
+    if ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|key| card_has(key))
+    {
+        return Vec::new();
+    }
+    global_proxy_env(url, false, card_has)
 }
 
 /// 把子进程退出结果转成 `Result`：成功返回 `Ok`；失败提取 stderr（空则回退 stdout）
@@ -1061,7 +1176,10 @@ async fn fetch_github_latest_version(client: &reqwest::Client, repo: &str) -> Op
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     match client
         .get(&url)
-        .header("User-Agent", "cc-switch")
+        .header(
+            "User-Agent",
+            concat!("Chimera-PlusPlus/", env!("CARGO_PKG_VERSION")),
+        )
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -1638,16 +1756,75 @@ fn grok_extra_search_paths(
     paths.into_iter().collect()
 }
 
+/// `PATHEXT` 里 `.CMD` 是否排在 `.EXE` 前面；未设置时按 Windows 默认（`.EXE` 在前）。
+// Adapted from farion1231/cc-switch 37ebb8aa (MIT)
+#[cfg(any(target_os = "windows", test))]
+fn pathext_prefers_cmd_over_exe(pathext: Option<&str>) -> bool {
+    let Some(pathext) = pathext else {
+        return false;
+    };
+    let mut cmd_pos = None;
+    let mut exe_pos = None;
+    for (idx, raw) in pathext.split(';').enumerate() {
+        let ext = raw.trim().trim_start_matches('.');
+        if ext.eq_ignore_ascii_case("cmd") && cmd_pos.is_none() {
+            cmd_pos = Some(idx);
+        } else if ext.eq_ignore_ascii_case("exe") && exe_pos.is_none() {
+            exe_pos = Some(idx);
+        }
+    }
+    match (cmd_pos, exe_pos) {
+        (Some(cmd), Some(exe)) => cmd < exe,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// 同一目录里 `<tool>.cmd` 和 `<tool>.exe` 并存时，命令行敲 `<tool>` 只会按 PATHEXT
+/// 顺序命中其中一个，另一个被遮住。返回遮住 `path` 的那个同目录兄弟（没有则 `None`）。
+// Adapted from farion1231/cc-switch 37ebb8aa (MIT)
+#[cfg(any(target_os = "windows", test))]
+fn pathext_shadowing_sibling(path: &Path, pathext: Option<&str>) -> Option<std::path::PathBuf> {
+    let ext = path.extension().and_then(|ext| ext.to_str())?;
+    let cmd_first = pathext_prefers_cmd_over_exe(pathext);
+    let shadowing_ext = if ext.eq_ignore_ascii_case("cmd") && !cmd_first {
+        "exe"
+    } else if ext.eq_ignore_ascii_case("exe") && cmd_first {
+        "cmd"
+    } else {
+        return None;
+    };
+    Some(path.with_extension(shadowing_ext)).filter(|sibling| sibling.is_file())
+}
+
+/// `path` 是否被同目录的 PATHEXT 兄弟遮住。调用方只对已知是同一处安装多出来的入口用它
+/// （Hermes 的 bin 目录里 `hermes.cmd` 与 `hermes.exe` 并存，#8839 / #9931）。
+#[cfg(any(target_os = "windows", test))]
+fn shadowed_by_pathext_sibling(path: &Path, pathext: Option<&str>) -> bool {
+    pathext_shadowing_sibling(path, pathext).is_some()
+}
+
 fn tool_executable_candidates(tool: &str, dir: &Path) -> Vec<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        let pathext = std::env::var("PATHEXT").ok();
         let extensionless = dir.join(tool);
+        let cmd = dir.join(format!("{tool}.cmd"));
         let exe = dir.join(format!("{tool}.exe"));
-        let mut candidates = vec![dir.join(format!("{tool}.cmd"))];
-        if let Some(exe) = windows_preferred_tool_executable(tool, &exe) {
-            candidates.push(exe);
+        let mut candidates = Vec::new();
+        if !is_vscode_copilot_shim(tool, &cmd)
+            && (tool != "hermes" || !shadowed_by_pathext_sibling(&cmd, pathext.as_deref()))
+        {
+            candidates.push(cmd);
         }
-        if windows_runnable_sibling_for_extensionless_tool(&extensionless).is_none() {
+        if let Some(exe) = windows_preferred_tool_executable(tool, &exe) {
+            if tool != "hermes" || !shadowed_by_pathext_sibling(&exe, pathext.as_deref()) {
+                candidates.push(exe);
+            }
+        }
+        if windows_runnable_sibling_for_extensionless_tool(&extensionless).is_none()
+            && !is_vscode_copilot_shim(tool, &extensionless)
+        {
             candidates.push(extensionless);
         }
         candidates
@@ -1655,7 +1832,11 @@ fn tool_executable_candidates(tool: &str, dir: &Path) -> Vec<std::path::PathBuf>
 
     #[cfg(not(target_os = "windows"))]
     {
-        vec![dir.join(tool)]
+        let candidate = dir.join(tool);
+        if is_vscode_copilot_shim_launcher(tool, &candidate) {
+            return Vec::new();
+        }
+        vec![candidate]
     }
 }
 
@@ -1800,13 +1981,59 @@ fn windows_runnable_sibling_for_extensionless_tool(path: &Path) -> Option<std::p
         .find(|candidate| candidate.is_file())
 }
 
+/// Pi ships only through npm, but PyPI has an unrelated Python 2 package also named
+/// `pi` whose console script lands in a Python `Scripts` dir as `pi.exe`. That file is
+/// never the Pi coding agent: probing it reports a Python traceback as "installed but
+/// broken", and uninstall would target it (#9267). Only pip's own layout is matched
+/// (`<tool>.exe` directly inside a `Scripts` dir); npm writes `.cmd` shims, so a custom
+/// npm prefix under some `Scripts` folder is left alone.
+// Adapted from farion1231/cc-switch 8dab4ed4 (MIT)
+#[cfg(any(target_os = "windows", test))]
+fn is_foreign_pip_launcher(tool: &str, path: &Path) -> bool {
+    tool == "pi"
+        && path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .ends_with(&format!("/scripts/{tool}.exe"))
+}
+
+/// VS Code's `bin\copilot-shim\copilot.exe` is a placeholder that only prints
+/// "GitHub Copilot CLI was not found" when the real CLI is missing. It sits on PATH under
+/// the tool's own name but is never the CLI, so probing it reports "installed but broken"
+/// instead of "not installed". Matched by its directory, which covers `.exe` and `.cmd`.
+// Adapted from farion1231/cc-switch f38a612c + ec997c4c (MIT)
+fn is_vscode_copilot_shim(tool: &str, path: &Path) -> bool {
+    tool == "copilot"
+        && path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/copilot-shim/")
+}
+
+/// On Linux the VS Code package links `/usr/bin/copilot` to its
+/// `bin/copilot-shim/copilot` placeholder (#10228), so the launcher path alone does not
+/// show it: follow the link and match the target as well.
+#[cfg(not(target_os = "windows"))]
+fn is_vscode_copilot_shim_launcher(tool: &str, path: &Path) -> bool {
+    tool == "copilot"
+        && (is_vscode_copilot_shim(tool, path)
+            || std::fs::canonicalize(path).is_ok_and(|real| is_vscode_copilot_shim(tool, &real)))
+}
+
 /// OpenCode Desktop has shipped both root-level and Electron `resources/` CLI
 /// sidecars, and some Electron releases omitted the sidecar. `resources/app.asar`
 /// still identifies the Desktop bundle, so its GUI executable is skipped instead
 /// of being probed with `--version` (which would launch the desktop app). A
 /// standalone OpenCode CLI install stays valid when no Desktop marker exists.
+/// Also skips launchers that only share the tool's name (`is_foreign_pip_launcher`,
+/// `is_vscode_copilot_shim`).
 #[cfg(target_os = "windows")]
 fn windows_preferred_tool_executable(tool: &str, path: &Path) -> Option<std::path::PathBuf> {
+    if is_foreign_pip_launcher(tool, path) || is_vscode_copilot_shim(tool, path) {
+        return None;
+    }
     if tool == "opencode"
         && path
             .file_name()
@@ -1836,18 +2063,28 @@ fn windows_preferred_tool_executable(tool: &str, path: &Path) -> Option<std::pat
     )
 }
 
-/// First entry of a `where` listing that can safely be probed: App Execution
-/// Aliases and Desktop GUI executables are skipped so a later real CLI can
-/// still be the PATH default.
+/// `where` 在同一目录里按文件名顺序列出（`hermes.cmd` 排在 `hermes.exe` 前），不按
+/// PATHEXT；命令行实际执行的是 PATHEXT 靠前的那个，所以先换成遮住它的同目录兄弟，
+/// 兄弟不可探测时再退回 `where` 给的这一行（#9931）。
+// Adapted from farion1231/cc-switch 37ebb8aa (MIT)
 #[cfg(target_os = "windows")]
-fn windows_preferred_path_default(tool: &str, raw: &str) -> Option<std::path::PathBuf> {
+fn windows_preferred_path_default(
+    tool: &str,
+    raw: &str,
+    pathext: Option<&str>,
+) -> Option<std::path::PathBuf> {
     raw.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .filter(|line| {
             !is_windows_app_execution_alias_dir(Path::new(line).parent().unwrap_or(Path::new("")))
         })
-        .find_map(|line| windows_preferred_tool_executable(tool, Path::new(line)))
+        .find_map(|line| {
+            let path = Path::new(line);
+            pathext_shadowing_sibling(path, pathext)
+                .and_then(|sibling| windows_preferred_tool_executable(tool, &sibling))
+                .or_else(|| windows_preferred_tool_executable(tool, path))
+        })
 }
 
 #[cfg(target_os = "windows")]
@@ -2089,7 +2326,11 @@ pub(crate) fn resolve_path_default(tool: &str) -> Option<std::path::PathBuf> {
     // 不能死取第一行：交互式 .zshrc 可能先打印欢迎语（如 "🚀 Welcome back"），
     // command -v 的真实路径在其后；取第一个 `/` 开头的行才稳。
     let first = first_abs_path_line(&raw)?;
-    std::fs::canonicalize(first).ok()
+    let real = std::fs::canonicalize(first).ok()?;
+    if is_vscode_copilot_shim(tool, Path::new(first)) || is_vscode_copilot_shim(tool, &real) {
+        return None;
+    }
+    Some(real)
 }
 
 #[cfg(target_os = "windows")]
@@ -2106,7 +2347,8 @@ pub(crate) fn resolve_path_default(tool: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let raw = decode_command_output(&out.stdout);
-    let preferred = windows_preferred_path_default(tool, &raw)?;
+    let pathext = std::env::var("PATHEXT").ok();
+    let preferred = windows_preferred_path_default(tool, &raw, pathext.as_deref())?;
     std::fs::canonicalize(preferred).ok()
 }
 
@@ -2999,16 +3241,7 @@ fn resolve_launch_cwd(cwd: Option<String>) -> Result<Option<PathBuf>, String> {
     // as it can break batch scripts and other shell commands.
     // Special-case \\?\UNC\server\share -> \\server\share for network/WSL paths.
     #[cfg(target_os = "windows")]
-    let resolved = {
-        let s = resolved.to_string_lossy();
-        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{unc}"))
-        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            PathBuf::from(stripped)
-        } else {
-            resolved
-        }
-    };
+    let resolved = windows_shell_compatible_path(&resolved);
 
     Ok(Some(resolved))
 }
@@ -3035,20 +3268,31 @@ fn launch_terminal_with_env(
         return Err(error);
     }
 
+    let proxy_env = terminal_proxy_env(
+        &env_vars,
+        crate::proxy::http_client::get_current_proxy_url().as_deref(),
+    );
+
     #[cfg(target_os = "macos")]
     {
-        discard_launch_dir_on_error(launch_macos_terminal(&config_file, cwd), &launch_dir)
+        discard_launch_dir_on_error(
+            launch_macos_terminal(&config_file, cwd, &proxy_env),
+            &launch_dir,
+        )
     }
 
     #[cfg(target_os = "linux")]
     {
-        discard_launch_dir_on_error(launch_linux_terminal(&config_file, cwd), &launch_dir)
+        discard_launch_dir_on_error(
+            launch_linux_terminal(&config_file, cwd, &proxy_env),
+            &launch_dir,
+        )
     }
 
     #[cfg(target_os = "windows")]
     {
         discard_launch_dir_on_error(
-            launch_windows_terminal(&launch_dir, &config_file, cwd),
+            launch_windows_terminal(&launch_dir, &config_file, cwd, &proxy_env),
             &launch_dir,
         )
     }
@@ -3111,7 +3355,11 @@ fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Resul
 
 /// macOS: 根据用户首选终端启动
 #[cfg(target_os = "macos")]
-fn launch_macos_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> Result<(), String> {
+fn launch_macos_terminal(
+    config_file: &std::path::Path,
+    cwd: Option<&Path>,
+    proxy_env: &[(&'static str, String)],
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
     let preferred = crate::settings::get_preferred_terminal();
@@ -3125,6 +3373,7 @@ fn launch_macos_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> R
     let script_file = launch_dir.join("launcher.sh");
     let config_path = config_file.to_string_lossy();
     let provider_command = build_provider_command_line(&shell, &config_path, cwd);
+    let (proxy_exports, proxy_unsets) = build_unix_proxy_lines(proxy_env);
 
     // Write the shell script to a temp file
     // 脚本使用 POSIX sh 语法确保可移植性，exec 行切换到用户交互式 shell
@@ -3136,13 +3385,15 @@ LAUNCH_DIR={quoted_launch_dir}
 trap 'rm -rf -- "$LAUNCH_DIR"' EXIT
 printf '%s\n' "Using provider-specific claude config:"
 printf '%s\n' {quoted_config_path}
-{provider_command}
-{final_cd_command}
+{proxy_exports}{provider_command}
+{proxy_unsets}{final_cd_command}
 {exec_line}
 "#,
         quoted_launch_dir = quoted_launch_dir,
         quoted_config_path = quoted_config_path,
+        proxy_exports = proxy_exports,
         provider_command = provider_command,
+        proxy_unsets = proxy_unsets,
         final_cd_command = final_cd_command,
         exec_line = exec_line,
     );
@@ -3434,7 +3685,11 @@ fn launch_macos_warp(script_file: &std::path::Path) -> Result<(), String> {
 
 /// Linux: 根据用户首选终端启动
 #[cfg(target_os = "linux")]
-fn launch_linux_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> Result<(), String> {
+fn launch_linux_terminal(
+    config_file: &std::path::Path,
+    cwd: Option<&Path>,
+    proxy_env: &[(&'static str, String)],
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
@@ -3461,6 +3716,7 @@ fn launch_linux_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> R
     let script_file = launch_dir.join("launcher.sh");
     let config_path = config_file.to_string_lossy();
     let provider_command = build_provider_command_line(&shell, &config_path, cwd);
+    let (proxy_exports, proxy_unsets) = build_unix_proxy_lines(proxy_env);
 
     let quoted_launch_dir = shell_single_quote(&launch_dir.to_string_lossy());
     let quoted_config_path = shell_single_quote(&config_path);
@@ -3470,13 +3726,15 @@ LAUNCH_DIR={quoted_launch_dir}
 trap 'rm -rf -- "$LAUNCH_DIR"' EXIT
 printf '%s\n' "Using provider-specific claude config:"
 printf '%s\n' {quoted_config_path}
-{provider_command}
-{final_cd_command}
+{proxy_exports}{provider_command}
+{proxy_unsets}{final_cd_command}
 {exec_line}
 "#,
         quoted_launch_dir = quoted_launch_dir,
         quoted_config_path = quoted_config_path,
+        proxy_exports = proxy_exports,
         provider_command = provider_command,
+        proxy_unsets = proxy_unsets,
         final_cd_command = final_cd_command,
         exec_line = exec_line,
     );
@@ -3554,24 +3812,49 @@ fn which_command(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn build_unix_proxy_lines(proxy_env: &[(&'static str, String)]) -> (String, String) {
+    if proxy_env.is_empty() {
+        return (String::new(), String::new());
+    }
+    let exports: String = proxy_env
+        .iter()
+        .map(|(name, value)| format!("export {name}={}\n", shell_single_quote(value)))
+        .collect();
+    let names: Vec<&str> = proxy_env.iter().map(|(name, _)| *name).collect();
+    let unsets = format!("unset {}\n", names.join(" "));
+    (exports, unsets)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_proxy_lines(proxy_env: &[(&'static str, String)]) -> String {
+    // 在 DisableDelayedExpansion 之后设置，密码里的 `!` 不会被吃掉；`%` 双写转义。
+    proxy_env
+        .iter()
+        .map(|(name, value)| format!("set \"{name}={}\"\r\n", escape_windows_batch_quoted(value)))
+        .collect()
+}
+
 /// Windows: 根据用户首选终端启动
 #[cfg(target_os = "windows")]
 fn launch_windows_terminal(
     launch_dir: &std::path::Path,
     config_file: &std::path::Path,
     cwd: Option<&Path>,
+    proxy_env: &[(&'static str, String)],
 ) -> Result<(), String> {
     let bat_file = launch_dir.join("launcher.bat");
     let launch_dir_quoted = escape_windows_batch_quoted(&launch_dir.to_string_lossy());
     let config_path_quoted = escape_windows_batch_quoted(&config_file.to_string_lossy());
     let config_path_echo = escape_windows_batch_value(&config_file.to_string_lossy());
     let cwd_command = build_windows_cwd_command(cwd);
+    let proxy_lines = build_windows_proxy_lines(proxy_env);
 
     let content = format!(
         "@echo off
 setlocal DisableDelayedExpansion
 set \"NoDefaultCurrentDirectoryInExePath=1\"
-{cwd_command}
+{proxy_lines}{cwd_command}
 echo Using provider-specific claude config:
 echo {}
 claude --settings \"{}\"
@@ -3583,6 +3866,7 @@ rmdir \"{}\" >nul 2>&1
         config_path_quoted,
         config_path_quoted,
         launch_dir_quoted,
+        proxy_lines = proxy_lines,
         cwd_command = cwd_command,
     );
 
@@ -5611,7 +5895,200 @@ mod tests {
 
         let raw = format!("{}\r\n{}\r\n", desktop.display(), cli.display());
 
-        assert_eq!(windows_preferred_path_default("opencode", &raw), Some(cli));
+        assert_eq!(
+            windows_preferred_path_default("opencode", &raw, None),
+            Some(cli)
+        );
+    }
+
+    #[test]
+    fn foreign_pip_launcher_only_rejects_pi_exe_in_scripts_dir() {
+        let pip_pi = Path::new(r"D:\soft\Python\Python311\Scripts\pi.exe");
+        assert!(is_foreign_pip_launcher("pi", pip_pi));
+        assert!(is_foreign_pip_launcher(
+            "pi",
+            Path::new(r"C:\venvs\tools\SCRIPTS\PI.EXE")
+        ));
+        assert!(!is_foreign_pip_launcher(
+            "pi",
+            Path::new(r"C:\Users\me\AppData\Roaming\npm\pi.cmd")
+        ));
+        assert!(!is_foreign_pip_launcher(
+            "pi",
+            Path::new(r"D:\Scripts\pi.cmd")
+        ));
+        assert!(!is_foreign_pip_launcher(
+            "pi",
+            Path::new(r"C:\Users\me\.bun\bin\pi.exe")
+        ));
+        assert!(!is_foreign_pip_launcher(
+            "hermes",
+            Path::new(r"D:\soft\Python\Python311\Scripts\hermes.exe")
+        ));
+    }
+
+    #[test]
+    fn vscode_copilot_shim_is_rejected_but_real_copilot_is_kept() {
+        assert!(is_vscode_copilot_shim(
+            "copilot",
+            Path::new(r"D:\Microsoft VS Code\bin\copilot-shim\copilot.exe")
+        ));
+        assert!(is_vscode_copilot_shim(
+            "copilot",
+            Path::new(r"C:\Program Files\Microsoft VS Code\bin\COPILOT-SHIM\copilot.cmd")
+        ));
+        assert!(!is_vscode_copilot_shim(
+            "copilot",
+            Path::new(r"C:\Users\me\AppData\Roaming\npm\copilot.cmd")
+        ));
+        assert!(!is_vscode_copilot_shim(
+            "codex",
+            Path::new(r"D:\x\copilot-shim\codex.exe")
+        ));
+    }
+
+    #[test]
+    fn pathext_shadowing_sibling_respects_pathext_precedence() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let cmd = dir.path().join("hermes.cmd");
+        let exe = dir.path().join("hermes.exe");
+        std::fs::write(&cmd, "").expect("cmd launcher should be created");
+        std::fs::write(&exe, "").expect("exe launcher should be created");
+
+        let default_pathext = Some(".COM;.EXE;.BAT;.CMD;.VBS;.JS");
+        assert_eq!(
+            pathext_shadowing_sibling(&cmd, default_pathext),
+            Some(exe.clone())
+        );
+        assert_eq!(pathext_shadowing_sibling(&exe, default_pathext), None);
+        assert_eq!(pathext_shadowing_sibling(&cmd, None), Some(exe.clone()));
+
+        let cmd_first = Some(".COM;.CMD;.EXE");
+        assert_eq!(pathext_shadowing_sibling(&cmd, cmd_first), None);
+        assert_eq!(
+            pathext_shadowing_sibling(&exe, cmd_first),
+            Some(cmd.clone())
+        );
+
+        std::fs::remove_file(&exe).expect("exe launcher should be removed");
+        assert_eq!(pathext_shadowing_sibling(&cmd, default_pathext), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_path_default_skips_pip_pi_copilot_shim_and_honors_hermes_pathext() {
+        let root = tempfile::tempdir().expect("temp dir should be created");
+        let scripts = root.path().join("Python311").join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let pip_pi = scripts.join("pi.exe");
+        std::fs::write(&pip_pi, "").unwrap();
+        assert!(tool_executable_candidates("pi", &scripts)
+            .iter()
+            .all(|candidate| candidate != &pip_pi));
+
+        let npm = root.path().join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        let npm_pi = npm.join("pi.cmd");
+        std::fs::write(&npm_pi, "").unwrap();
+        let raw_pi = format!("{}\r\n{}\r\n", pip_pi.display(), npm_pi.display());
+        assert_eq!(
+            windows_preferred_path_default("pi", &raw_pi, None),
+            Some(npm_pi)
+        );
+        assert_eq!(
+            windows_preferred_path_default("pi", &format!("{}\r\n", pip_pi.display()), None),
+            None
+        );
+
+        let shim_dir = root.path().join("VSCode").join("bin").join("copilot-shim");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let copilot_shim = shim_dir.join("copilot.exe");
+        std::fs::write(&copilot_shim, "").unwrap();
+        assert!(tool_executable_candidates("copilot", &shim_dir).is_empty());
+        assert_eq!(
+            windows_preferred_path_default(
+                "copilot",
+                &format!("{}\r\n", copilot_shim.display()),
+                None
+            ),
+            None
+        );
+
+        let hermes_dir = root.path().join("hermes").join("bin");
+        std::fs::create_dir_all(&hermes_dir).unwrap();
+        let h_cmd = hermes_dir.join("hermes.cmd");
+        let h_exe = hermes_dir.join("hermes.exe");
+        std::fs::write(&h_cmd, "").unwrap();
+        std::fs::write(&h_exe, "").unwrap();
+        let raw_hermes = format!("{}\r\n{}\r\n", h_cmd.display(), h_exe.display());
+        assert_eq!(
+            windows_preferred_path_default("hermes", &raw_hermes, Some(".COM;.EXE;.BAT;.CMD")),
+            Some(h_exe)
+        );
+        assert_eq!(
+            windows_preferred_path_default("hermes", &raw_hermes, Some(".COM;.CMD;.EXE")),
+            Some(h_cmd)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_lifecycle_runs_script_under_path_with_spaces_and_special_chars() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Name With (Space) & 100% ^caret!");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tool_install.bat");
+        std::fs::write(&script, "@echo off\r\necho lifecycle-ran\r\nexit /b 0\r\n").unwrap();
+
+        let output = windows_lifecycle_command(&script, &windows_cli_execution_path())
+            .current_dir(std::env::var_os("SystemRoot").unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            decode_command_output(&output.stdout).trim(),
+            "lifecycle-ran"
+        );
+    }
+
+    #[test]
+    fn global_proxy_env_propagates_http_and_respects_card_overrides() {
+        let vars = terminal_proxy_env(&[], Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            vars,
+            vec![
+                ("HTTPS_PROXY", "http://127.0.0.1:7890".to_string()),
+                ("https_proxy", "http://127.0.0.1:7890".to_string()),
+                ("HTTP_PROXY", "http://127.0.0.1:7890".to_string()),
+                ("http_proxy", "http://127.0.0.1:7890".to_string()),
+                ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
+                ("no_proxy", "localhost,127.0.0.1,::1".to_string()),
+            ]
+        );
+        // SOCKS5 skipped for Node CLI clients
+        assert!(terminal_proxy_env(&[], Some("socks5://127.0.0.1:1080")).is_empty());
+        // Card proxy override skips entire global proxy group
+        let card = vec![("https_proxy".to_string(), "http://card:8080".to_string())];
+        assert!(terminal_proxy_env(&card, Some("http://127.0.0.1:7890")).is_empty());
+        let card_all = vec![("ALL_PROXY".to_string(), "http://card:8080".to_string())];
+        assert!(terminal_proxy_env(&card_all, Some("http://127.0.0.1:7890")).is_empty());
+        // Card NO_PROXY preserved while still applying proxy
+        let card_no_proxy = vec![("no_proxy".to_string(), "internal.local".to_string())];
+        let vars = terminal_proxy_env(&card_no_proxy, Some("http://127.0.0.1:7890"));
+        assert_eq!(vars.len(), 4);
+        assert!(vars
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("NO_PROXY")));
+
+        // Batch formatting escapes `%` and quotes value safely
+        let bat = build_windows_proxy_lines(&[(
+            "HTTPS_PROXY",
+            "http://user:100%!@127.0.0.1:7890".to_string(),
+        )]);
+        assert_eq!(
+            bat,
+            "set \"HTTPS_PROXY=http://user:100%%!@127.0.0.1:7890\"\r\n"
+        );
     }
 
     #[cfg(target_os = "windows")]

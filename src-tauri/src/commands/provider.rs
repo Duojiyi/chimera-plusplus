@@ -20,44 +20,68 @@ const TEMPLATE_TYPE_BALANCE: &str = "balance";
 const TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION: &str = "official_subscription";
 const COPILOT_UNIT_PREMIUM: &str = "requests";
 
+/// Run DB-backed provider commands on the blocking thread pool so the Tauri UI
+/// thread never stalls waiting on SQLite lock contention during background syncs.
+/// Adapted from farion1231/cc-switch 91a76cfd, 98777515 (MIT).
+async fn run_db_task<T, F>(state: &State<'_, AppState>, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+{
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || task(&state))
+        .await
+        .map_err(|error| format!("数据库任务失败: {error}"))?
+}
+
 /// 获取所有供应商
 ///
 /// Rows cross into the renderer as `ProviderDto`, without OAuth material.
 #[tauri::command]
-pub fn get_providers(
+pub async fn get_providers(
     state: State<'_, AppState>,
     app: String,
 ) -> Result<IndexMap<String, ProviderDto>, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::list(state.inner(), app_type)
-        .map(provider_dto::provider_dtos)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::list(state, app_type)
+            .map(provider_dto::provider_dtos)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_current_provider(state: State<'_, AppState>, app: String) -> Result<String, String> {
+pub async fn get_current_provider(
+    state: State<'_, AppState>,
+    app: String,
+) -> Result<String, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::current(state.inner(), app_type).map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::current(state, app_type).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// The Codex line live config actually runs, as `{id, source}`. Matching
 /// needs raw credentials, so it runs here instead of in the renderer.
 #[tauri::command]
-pub fn get_codex_current_provider_resolution(
+pub async fn get_codex_current_provider_resolution(
     state: State<'_, AppState>,
 ) -> Result<CurrentProviderResolution, String> {
-    let providers =
-        ProviderService::list(state.inner(), AppType::Codex).map_err(|e| e.to_string())?;
-    let stored =
-        ProviderService::current(state.inner(), AppType::Codex).map_err(|e| e.to_string())?;
-    // An unreadable live config (Codex not set up yet) falls back to the
-    // stored selection, same as before this moved out of the renderer.
-    let live = ProviderService::read_live_settings(AppType::Codex).ok();
-    Ok(provider_dto::resolve_current_provider(
-        &providers,
-        &stored,
-        live.as_ref(),
-    ))
+    run_db_task(&state, |state| {
+        let providers = ProviderService::list(state, AppType::Codex).map_err(|e| e.to_string())?;
+        let stored = ProviderService::current(state, AppType::Codex).map_err(|e| e.to_string())?;
+        // An unreadable live config (Codex not set up yet) falls back to the
+        // stored selection, same as before this moved out of the renderer.
+        let live = ProviderService::read_live_settings(AppType::Codex).ok();
+        Ok(provider_dto::resolve_current_provider(
+            &providers,
+            &stored,
+            live.as_ref(),
+        ))
+    })
+    .await
 }
 
 /// Renderer writes carry `ProviderDto` rows: a withheld secret comes back
@@ -942,15 +966,18 @@ pub async fn delete_provider(
 }
 
 #[tauri::command]
-pub fn remove_provider_from_live_config(
+pub async fn remove_provider_from_live_config(
     state: tauri::State<'_, AppState>,
     app: String,
     id: String,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::remove_from_live_config(state.inner(), app_type, &id)
-        .map(|_| true)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::remove_from_live_config(state, app_type, &id)
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 fn switch_provider_internal(
@@ -1997,9 +2024,15 @@ fn import_default_config_command(state: &AppState, app_type: AppType) -> Result<
 }
 
 #[tauri::command]
-pub fn import_default_config(state: State<'_, AppState>, app: String) -> Result<bool, String> {
+pub async fn import_default_config(
+    state: State<'_, AppState>,
+    app: String,
+) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    import_default_config_command(&state, app_type).map_err(Into::into)
+    run_db_task(&state, move |state| {
+        import_default_config_command(state, app_type).map_err(Into::into)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2056,9 +2089,13 @@ pub fn get_claude_desktop_default_routes(
 }
 
 #[tauri::command]
-pub fn import_claude_desktop_providers_from_claude(
+pub async fn import_claude_desktop_providers_from_claude(
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
+    run_db_task(&state, import_claude_desktop_providers_from_claude_blocking).await
+}
+
+fn import_claude_desktop_providers_from_claude_blocking(state: &AppState) -> Result<usize, String> {
     let claude_providers = state
         .db
         .get_all_providers(AppType::Claude.as_str())
@@ -2110,25 +2147,35 @@ pub fn import_claude_desktop_providers_from_claude(
 }
 
 #[tauri::command]
-pub fn ensure_claude_desktop_official_provider(state: State<'_, AppState>) -> Result<bool, String> {
-    state
-        .db
-        .ensure_official_seed_by_id(
-            crate::database::CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID,
-            AppType::ClaudeDesktop,
-        )
-        .map_err(|e| e.to_string())
+pub async fn ensure_claude_desktop_official_provider(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    run_db_task(&state, |state| {
+        state
+            .db
+            .ensure_official_seed_by_id(
+                crate::database::CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID,
+                AppType::ClaudeDesktop,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn ensure_grokbuild_official_provider(state: State<'_, AppState>) -> Result<bool, String> {
-    state
-        .db
-        .ensure_official_seed_by_id(
-            crate::database::GROKBUILD_OFFICIAL_PROVIDER_ID,
-            AppType::GrokBuild,
-        )
-        .map_err(|e| e.to_string())
+pub async fn ensure_grokbuild_official_provider(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    run_db_task(&state, |state| {
+        state
+            .db
+            .ensure_official_seed_by_id(
+                crate::database::GROKBUILD_OFFICIAL_PROVIDER_ID,
+                AppType::GrokBuild,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 fn claude_provider_models_are_claude_safe(provider: &Provider) -> bool {
@@ -2599,10 +2646,15 @@ pub async fn testUsageScript(
 /// Live settings as `LiveSettingsDto`: for Codex, `auth` is reduced to
 /// `auth_mode` and a masked API-key-mode key.
 #[tauri::command]
-pub fn read_live_provider_settings(app: String) -> Result<LiveSettingsDto, String> {
+pub async fn read_live_provider_settings(app: String) -> Result<LiveSettingsDto, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    let live = ProviderService::read_live_settings(app_type.clone()).map_err(|e| e.to_string())?;
-    Ok(LiveSettingsDto::new(&app_type, live))
+    tauri::async_runtime::spawn_blocking(move || {
+        let live =
+            ProviderService::read_live_settings(app_type.clone()).map_err(|e| e.to_string())?;
+        Ok(LiveSettingsDto::new(&app_type, live))
+    })
+    .await
+    .map_err(|e| format!("读取 Live 配置任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2616,60 +2668,75 @@ pub async fn test_api_endpoints(
 }
 
 #[tauri::command]
-pub fn get_custom_endpoints(
+pub async fn get_custom_endpoints(
     state: State<'_, AppState>,
     app: String,
     #[allow(non_snake_case)] providerId: String,
 ) -> Result<Vec<crate::settings::CustomEndpoint>, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::get_custom_endpoints(state.inner(), app_type, &providerId)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::get_custom_endpoints(state, app_type, &providerId)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn add_custom_endpoint(
+pub async fn add_custom_endpoint(
     state: State<'_, AppState>,
     app: String,
     #[allow(non_snake_case)] providerId: String,
     url: String,
 ) -> Result<(), String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::add_custom_endpoint(state.inner(), app_type, &providerId, url)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::add_custom_endpoint(state, app_type, &providerId, url)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn remove_custom_endpoint(
+pub async fn remove_custom_endpoint(
     state: State<'_, AppState>,
     app: String,
     #[allow(non_snake_case)] providerId: String,
     url: String,
 ) -> Result<(), String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::remove_custom_endpoint(state.inner(), app_type, &providerId, url)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::remove_custom_endpoint(state, app_type, &providerId, url)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn update_endpoint_last_used(
+pub async fn update_endpoint_last_used(
     state: State<'_, AppState>,
     app: String,
     #[allow(non_snake_case)] providerId: String,
     url: String,
 ) -> Result<(), String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::update_endpoint_last_used(state.inner(), app_type, &providerId, url)
-        .map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::update_endpoint_last_used(state, app_type, &providerId, url)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn update_providers_sort_order(
+pub async fn update_providers_sort_order(
     state: State<'_, AppState>,
     app: String,
     updates: Vec<ProviderSortUpdate>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::update_sort_order(state.inner(), app_type, updates).map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::update_sort_order(state, app_type, updates).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 use crate::provider::UniversalProvider;
@@ -2692,30 +2759,49 @@ fn emit_universal_provider_synced(app: &AppHandle, action: &str, id: &str) {
     );
 }
 
-#[tauri::command]
-pub fn get_universal_providers(
-    state: State<'_, AppState>,
-) -> Result<HashMap<String, UniversalProvider>, String> {
-    ProviderService::list_universal(state.inner()).map_err(|e| e.to_string())
+static UNIVERSAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn universal_mutation<T, F>(state: &State<'_, AppState>, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+{
+    let _serial = UNIVERSAL_LOCK.lock().await;
+    run_db_task(state, task).await
 }
 
 #[tauri::command]
-pub fn get_universal_provider(
+pub async fn get_universal_providers(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, UniversalProvider>, String> {
+    run_db_task(&state, |state| {
+        ProviderService::list_universal(state).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_universal_provider(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<UniversalProvider>, String> {
-    ProviderService::get_universal(state.inner(), &id).map_err(|e| e.to_string())
+    run_db_task(&state, move |state| {
+        ProviderService::get_universal(state, &id).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn upsert_universal_provider(
+pub async fn upsert_universal_provider(
     app: AppHandle,
     state: State<'_, AppState>,
     provider: UniversalProvider,
 ) -> Result<bool, String> {
     let id = provider.id.clone();
-    let result =
-        ProviderService::upsert_universal(state.inner(), provider).map_err(|e| e.to_string())?;
+    let result = universal_mutation(&state, move |state| {
+        ProviderService::upsert_universal(state, provider).map_err(|e| e.to_string())
+    })
+    .await?;
 
     emit_universal_provider_synced(&app, "upsert", &id);
 
@@ -2728,13 +2814,11 @@ pub async fn delete_universal_provider(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, String> {
-    let state = state.inner().clone();
     let provider_id = id.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        ProviderService::delete_universal(&state, &provider_id).map_err(|e| e.to_string())
+    let result = universal_mutation(&state, move |state| {
+        ProviderService::delete_universal(state, &provider_id).map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| format!("统一供应商任务执行失败: {e}"))??;
+    .await?;
 
     emit_universal_provider_synced(&app, "delete", &id);
 
@@ -2747,13 +2831,11 @@ pub async fn sync_universal_provider(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, String> {
-    let state = state.inner().clone();
     let provider_id = id.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        ProviderService::sync_universal_to_apps(&state, &provider_id).map_err(|e| e.to_string())
+    let result = universal_mutation(&state, move |state| {
+        ProviderService::sync_universal_to_apps(state, &provider_id).map_err(|e| e.to_string())
     })
-    .await
-    .map_err(|e| format!("统一供应商任务执行失败: {e}"))??;
+    .await?;
 
     emit_universal_provider_synced(&app, "sync", &id);
 
@@ -2761,9 +2843,14 @@ pub async fn sync_universal_provider(
 }
 
 #[tauri::command]
-pub fn import_opencode_providers_from_live(state: State<'_, AppState>) -> Result<usize, String> {
-    crate::services::provider::import_opencode_providers_from_live(state.inner())
-        .map_err(|e| e.to_string())
+pub async fn import_opencode_providers_from_live(
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    run_db_task(&state, |state| {
+        crate::services::provider::import_opencode_providers_from_live(state)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]

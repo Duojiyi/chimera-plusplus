@@ -33,12 +33,80 @@ const MIMO_TOOL_CALL_THINKING_PLACEHOLDER: &str = "tool call";
 pub const CLAUDE_ROUTE_PREFIX: &str = "claude-";
 /// 替代前缀（与前端 `ANTHROPIC_CLAUDE_ROUTE_PREFIX` 一致）。
 pub const ANTHROPIC_CLAUDE_ROUTE_PREFIX: &str = "anthropic/claude-";
-/// Claude Code env 中通过 `[1M]` 后缀声明 1M 上下文能力（匹配用 `eq_ignore_ascii_case`）。
+/// Claude Code env 中通过 `[1m]` 后缀声明 1M 上下文能力（写侧使用官方小写 `[1m]`，
+/// 读侧通过 `eq_ignore_ascii_case` 兼容旧配置 `[1M]`；Adapted from farion1231/cc-switch 5909b050 (MIT)）。
 /// Claude Desktop schema 不接受此后缀，import 边界翻译为 `supports1m` 字段。
 pub const ONE_M_CONTEXT_MARKER: &str = "[1m]";
 
 const CURRENT_OPUS_ROUTE_ID: &str = "claude-opus-4-8";
 const LEGACY_OPUS_ROUTE_ID: &str = "claude-opus-4-7";
+const MODERN_OPUS_ROUTE_ID: &str = "claude-opus-5";
+/// 映射表 Haiku 档的键（前端 `CLAUDE_DESKTOP_ROLE_ROUTE_IDS.haiku`），目标不是旧 Haiku 时
+/// 发布成 [`CURRENT_HAIKU_ROUTE_ID`]。
+/// Adapted from farion1231/cc-switch 54115a8c (MIT).
+const LEGACY_HAIKU_ROUTE_ID: &str = "claude-haiku-4-5";
+const CURRENT_HAIKU_ROUTE_ID: &str = "claude-haiku-5-5";
+const PROXY_SONNET_ROUTE_ID: &str = "claude-sonnet-5";
+const PROXY_FABLE_ROUTE_ID: &str = "claude-fable-5";
+
+/// 上游是比代际别名更新的小版本（Opus / Sonnet 5.5、Fable 5.1 / 5.2）时，
+/// Claude Desktop 目录里对应的客户端 id。
+/// 每项是（路由键, 家族前缀, 小版本号, 目录 id）。
+/// Adapted from farion1231/cc-switch 058aa18c (MIT).
+const POINT_RELEASE_CLIENT_IDS: &[(&str, &str, &str, &str)] = &[
+    (MODERN_OPUS_ROUTE_ID, "opus-5", "5", "claude-opus-5-5"),
+    (CURRENT_OPUS_ROUTE_ID, "opus-5", "5", "claude-opus-5-5"),
+    (PROXY_SONNET_ROUTE_ID, "sonnet-5", "5", "claude-sonnet-5-5"),
+    (PROXY_FABLE_ROUTE_ID, "fable-5", "2", "claude-fable-5-2"),
+    (PROXY_FABLE_ROUTE_ID, "fable-5", "1", "claude-fable-5-1"),
+];
+
+pub(crate) fn point_release_client_id(family_alias: &str, upstream: &str) -> Option<&'static str> {
+    let id = strip_one_m_suffix_for_route_lookup(upstream).to_ascii_lowercase();
+    POINT_RELEASE_CLIENT_IDS
+        .iter()
+        .filter(|(alias, _, _, _)| *alias == family_alias)
+        .find(|(_, stem, minor, _)| {
+            ['.', '-'].iter().any(|sep| {
+                let needle = format!("{stem}{sep}{minor}");
+                id.find(&needle).is_some_and(|at| {
+                    let rest = &id[at + needle.len()..];
+                    !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                })
+            })
+        })
+        .map(|(_, _, _, client)| *client)
+}
+
+/// 上游是 Haiku 5 之前的 Claude Haiku（`claude-haiku-4-5-20251001`、`claude-3-5-haiku` 等）。
+/// Adapted from farion1231/cc-switch 54115a8c (MIT).
+fn is_pre_5_claude_haiku(upstream_model: &str) -> bool {
+    let id = upstream_model.to_ascii_lowercase();
+    ["haiku-4", "haiku-3", "-3-haiku", "-3-5-haiku", "-3.5-haiku"]
+        .iter()
+        .any(|old| id.contains(old))
+}
+
+/// 发布给 Claude Desktop 的目录 route_id：
+/// - 上游是小版本（Opus/Sonnet 5.5、Fable 5.1/5.2）时发布对应小版本目录 id；
+/// - Haiku 档键 `claude-haiku-4-5` 当目标不是旧 Haiku 时发布 `claude-haiku-5-5`；
+/// - 若目标目录 id 已被用户显式配置（在 `reserved` 中）则保留原键避免撞名。
+/// Adapted from farion1231/cc-switch 54115a8c, 058aa18c (MIT).
+fn published_route_id(
+    route_id: String,
+    upstream_model: &str,
+    reserved: &std::collections::HashSet<String>,
+) -> String {
+    point_release_client_id(&route_id, upstream_model)
+        .or_else(|| {
+            (route_id == LEGACY_HAIKU_ROUTE_ID
+                && reserved.contains(LEGACY_HAIKU_ROUTE_ID)
+                && !is_pre_5_claude_haiku(upstream_model))
+            .then_some(CURRENT_HAIKU_ROUTE_ID)
+        })
+        .filter(|catalog_id| !reserved.contains(*catalog_id))
+        .map_or(route_id, str::to_string)
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,7 +129,7 @@ pub const DEFAULT_PROXY_ROUTES: &[ClaudeDesktopDefaultRoute] = &[
         supports_1m: true,
     },
     ClaudeDesktopDefaultRoute {
-        route_id: "claude-haiku-4-5",
+        route_id: LEGACY_HAIKU_ROUTE_ID,
         env_key: "ANTHROPIC_DEFAULT_HAIKU_MODEL",
         supports_1m: true,
     },
@@ -828,8 +896,10 @@ pub fn proxy_model_routes(provider: &Provider) -> Result<Vec<ResolvedModelRoute>
         } else {
             next_catalog_safe_route_id(&result, &reserved_route_ids)
         };
+        let published_id =
+            published_route_id(repaired_route_id, upstream_model, &reserved_route_ids);
         result.push(ResolvedModelRoute {
-            route_id: repaired_route_id,
+            route_id: published_id,
             upstream_model: upstream_model.to_string(),
             label_override: route
                 .label_override
@@ -874,8 +944,15 @@ fn next_catalog_safe_route_id(
         .iter()
         .map(|route| route.route_id)
         .find(|route_id| {
+            // Adapted from farion1231/cc-switch 058aa18c (MIT):
+            // 借来的键会被 published_route_id 换成小版本目录名（claude-fable-5 →
+            // claude-fable-5-2），换了名也算占用，否则下一条会再借到它、两条撞名被去重。
             !reserved.contains(*route_id)
-                && !existing.iter().any(|route| route.route_id == *route_id)
+                && !existing.iter().any(|route| {
+                    route.route_id == *route_id
+                        || point_release_client_id(route_id, &route.upstream_model)
+                            == Some(route.route_id.as_str())
+                })
         })
     {
         return default_route.to_string();
@@ -1028,6 +1105,8 @@ fn is_compatible_opus_route_alias(route_id: &str, requested: &str) -> bool {
         (route_id, requested),
         (CURRENT_OPUS_ROUTE_ID, LEGACY_OPUS_ROUTE_ID)
             | (LEGACY_OPUS_ROUTE_ID, CURRENT_OPUS_ROUTE_ID)
+            | (CURRENT_OPUS_ROUTE_ID, MODERN_OPUS_ROUTE_ID)
+            | (MODERN_OPUS_ROUTE_ID, CURRENT_OPUS_ROUTE_ID)
     )
 }
 
@@ -3032,5 +3111,136 @@ mod tests {
             None,
         );
         assert!(!is_compatible_direct_provider(&missing_bearer));
+    }
+
+    #[test]
+    fn claude_desktop_proxy_publishes_current_haiku_and_point_releases() {
+        let route = |model: &str| ClaudeDesktopModelRoute {
+            model: model.to_string(),
+            label_override: None,
+            supports_1m: None,
+        };
+        let mut provider = proxy_provider("proxy-catalog");
+        provider
+            .meta
+            .as_mut()
+            .expect("meta")
+            .claude_desktop_model_routes = std::collections::HashMap::from([
+            (
+                "claude-sonnet-5".to_string(),
+                route("anthropic/claude-sonnet-5-5-20261001"),
+            ),
+            ("claude-opus-5".to_string(), route("claude-opus-5.5")),
+            ("claude-fable-5".to_string(), route("claude-fable-5.2[1M]")),
+            ("claude-haiku-4-5".to_string(), route("glm-5")),
+        ]);
+
+        let names: Vec<String> = proxy_model_routes(&provider)
+            .expect("routes")
+            .into_iter()
+            .map(|r| r.route_id)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5",
+            ]
+        );
+
+        for (requested, expected_upstream) in [
+            ("claude-opus-5-5", "claude-opus-5.5"),
+            ("claude-opus-5-5-20261001[1m]", "claude-opus-5.5"),
+            ("claude-sonnet-5-5", "anthropic/claude-sonnet-5-5-20261001"),
+            ("claude-fable-5-2", "claude-fable-5.2[1M]"),
+            ("claude-fable-5", "claude-fable-5.2[1M]"),
+            ("claude-haiku-5-5", "glm-5"),
+            ("claude-haiku-4-5", "glm-5"),
+            ("claude-haiku-4-5-20251001", "glm-5"),
+        ] {
+            let mapped =
+                map_proxy_request_model(json!({ "model": requested }), &provider).expect(requested);
+            assert_eq!(mapped["model"], json!(expected_upstream), "{requested}");
+        }
+
+        // Legacy Claude Haiku targets stay on claude-haiku-4-5
+        for old_haiku in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "anthropic/claude-haiku-4.5",
+            "claude-3-5-haiku-20241022",
+        ] {
+            provider
+                .meta
+                .as_mut()
+                .expect("meta")
+                .claude_desktop_model_routes = std::collections::HashMap::from([
+                ("claude-sonnet-5".to_string(), route("glm-5")),
+                ("claude-haiku-4-5".to_string(), route(old_haiku)),
+            ]);
+            let haiku = proxy_model_routes(&provider)
+                .expect("routes")
+                .into_iter()
+                .find(|r| r.route_id.contains("haiku"))
+                .expect("haiku route");
+            assert_eq!(haiku.route_id, "claude-haiku-4-5", "{old_haiku}");
+        }
+
+        // Fable 5.1 maps to claude-fable-5-1, while 5.25 does not falsely match 5.2
+        assert_eq!(
+            point_release_client_id("claude-fable-5", "claude-fable-5.1"),
+            Some("claude-fable-5-1")
+        );
+        assert_eq!(
+            point_release_client_id("claude-fable-5", "claude-fable-5.25"),
+            None
+        );
+
+        // Explicit claude-haiku-5-5 route prevents renaming claude-haiku-4-5
+        provider
+            .meta
+            .as_mut()
+            .expect("meta")
+            .claude_desktop_model_routes = std::collections::HashMap::from([
+            ("claude-sonnet-5".to_string(), route("glm-5")),
+            ("claude-haiku-4-5".to_string(), route("glm-5")),
+            ("claude-haiku-5-5".to_string(), route("minimax-m3")),
+        ]);
+        let names: Vec<String> = proxy_model_routes(&provider)
+            .expect("routes")
+            .into_iter()
+            .map(|r| r.route_id)
+            .collect();
+        assert_eq!(
+            names,
+            ["claude-sonnet-5", "claude-haiku-4-5", "claude-haiku-5-5"]
+        );
+    }
+
+    #[test]
+    fn claude_desktop_proxy_borrowed_point_release_routes_do_not_collide() {
+        let route = |model: &str| ClaudeDesktopModelRoute {
+            model: model.to_string(),
+            label_override: None,
+            supports_1m: None,
+        };
+        let mut provider = proxy_provider("proxy");
+        provider
+            .meta
+            .as_mut()
+            .expect("meta")
+            .claude_desktop_model_routes = std::collections::HashMap::from([
+            ("claude-sonnet-5".to_string(), route("glm-5")),
+            ("claude-opus-4-8".to_string(), route("glm-5.1")),
+            ("claude-haiku-4-5".to_string(), route("glm-4.7-air")),
+            ("legacy-a".to_string(), route("claude-fable-5.2")),
+            ("legacy-b".to_string(), route("anthropic/claude-fable-5.2")),
+        ]);
+
+        let routes = proxy_model_routes(&provider).expect("routes");
+        assert_eq!(routes.len(), 5, "{routes:?}");
+        assert!(routes.iter().any(|r| r.route_id == "claude-fable-5-2"));
     }
 }

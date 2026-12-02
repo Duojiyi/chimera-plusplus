@@ -11,10 +11,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
 
 use crate::app_config::{AppType, InstalledSkill, SkillApps, UnmanagedSkill};
@@ -36,6 +36,12 @@ const MAX_DISCOVERED_SKILLS: usize = 2048;
 const HASH_READ_BUFFER_BYTES: usize = 64 * 1024;
 const SKILL_PROJECTION_MARKER: &str = ".chimera-managed-skill";
 const SKILL_PROJECTION_MARKER_CONTENT: &[u8] = b"chimera++ managed skill projection v1\n";
+
+// Adapted from farion1231/cc-switch 6313363e (MIT)
+/// 下载停滞判定：连接、等响应头、相邻两块数据之间，任一处等这么久都没动静即放弃。
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// 一次仓库下载（分支回落 + 下载 + 解压）的总上限，与共享 HTTP 客户端单个请求的 600 秒上限对齐。
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 // ponytail: one process-wide lifecycle boundary also covers storage migration.
 // Split by skill only if concurrent downloads become necessary; migrations need exclusivity.
@@ -962,22 +968,7 @@ impl SkillService {
             };
 
             // 下载仓库
-            let (temp_dir, used_branch) = timeout(
-                std::time::Duration::from_secs(60),
-                self.download_repo(&repo),
-            )
-            .await
-            .map_err(|_| {
-                anyhow!(format_skill_error(
-                    "DOWNLOAD_TIMEOUT",
-                    &[
-                        ("owner", &repo.owner),
-                        ("name", &repo.name),
-                        ("timeout", "60")
-                    ],
-                    Some("checkNetwork"),
-                ))
-            })??;
+            let (temp_dir, used_branch) = self.download_repo_bounded(&repo).await?;
             let repo_branch = used_branch;
 
             // 复制到 SSOT
@@ -1401,19 +1392,10 @@ impl SkillService {
             };
 
             // 下载仓库 ZIP
-            let (temp_dir, _used_branch) = match timeout(
-                std::time::Duration::from_secs(60),
-                self.download_repo(&repo),
-            )
-            .await
-            {
-                Ok(Ok(result)) => result,
-                Ok(Err(e)) => {
+            let (temp_dir, _used_branch) = match self.download_repo_bounded(&repo).await {
+                Ok(result) => result,
+                Err(e) => {
                     log::warn!("检查更新时下载 {}/{} 失败: {e}", owner, name);
-                    continue;
-                }
-                Err(_) => {
-                    log::warn!("检查更新时下载 {}/{} 超时", owner, name);
                     continue;
                 }
             };
@@ -1524,18 +1506,7 @@ impl SkillService {
         let ssot_dir = Self::get_ssot_dir()?;
 
         // 下载仓库
-        let (temp_dir, used_branch) = timeout(
-            std::time::Duration::from_secs(60),
-            self.download_repo(&repo),
-        )
-        .await
-        .map_err(|_| {
-            anyhow!(format_skill_error(
-                "DOWNLOAD_TIMEOUT",
-                &[("owner", &owner), ("name", &name), ("timeout", "60")],
-                Some("checkNetwork"),
-            ))
-        })??;
+        let (temp_dir, used_branch) = self.download_repo_bounded(&repo).await?;
 
         // 在解压的仓库中查找 Skill 源目录
         let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
@@ -2463,20 +2434,86 @@ impl SkillService {
 
     // ========== 文件同步方法 ==========
 
+    // Adapted from farion1231/cc-switch 27b0a387 (MIT)
     /// 创建符号链接（跨平台）
     ///
     /// - Unix: 使用 std::os::unix::fs::symlink
-    /// - Windows: 使用 std::os::windows::fs::symlink_dir
-    #[cfg(unix)]
+    /// - Windows: 先用 std::os::windows::fs::symlink_dir；未开启开发者模式或非管理员时
+    ///   若返回 ERROR_PRIVILEGE_NOT_HELD (1314)，退回 NTFS 目录联接（junction），无需提权。
+    ///   std 将 junction 同样识别为符号链接（`is_symlink`、`read_link`、`remove_dir` 只删链接）。
     fn create_symlink(src: &Path, dest: &Path) -> Result<()> {
-        std::os::unix::fs::symlink(src, dest)
-            .with_context(|| format!("创建符号链接失败: {} -> {}", src.display(), dest.display()))
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(src, dest);
+        #[cfg(windows)]
+        let result = match std::os::windows::fs::symlink_dir(src, dest) {
+            Ok(()) => Ok(()),
+            // 1314 = ERROR_PRIVILEGE_NOT_HELD：缺建符号链接权限；其他错误原样报出。
+            Err(error) if error.raw_os_error() != Some(1314) => Err(error),
+            Err(error) => match Self::create_junction(src, dest) {
+                Ok(()) => {
+                    log::info!(
+                        "目录符号链接创建失败（{error}），已改用目录联接: {} -> {}",
+                        src.display(),
+                        dest.display()
+                    );
+                    Ok(())
+                }
+                Err(junction_error) => {
+                    log::warn!("目录联接也创建失败: {junction_error}");
+                    Err(error)
+                }
+            },
+        };
+        result.map_err(|error| {
+            anyhow!(
+                "创建符号链接失败: {} -> {}: {error}",
+                src.display(),
+                dest.display()
+            )
+        })
     }
 
+    // Adapted from farion1231/cc-switch 27b0a387 (MIT)
+    /// 用 `mklink /J` 建目录联接。junction 只认绝对路径，目标先转成绝对路径。
+    ///
+    /// 路径里有来自技能仓库的目录名，`cmd` 会解释 `&`、`|` 等元字符，`Command::arg`
+    /// 的转义防不住它，因此手工双引号包裹并经 `raw_arg` 传入；`/V:OFF` 禁用 `!` 延迟展开，
+    /// `/D` 跳过注册表 AutoRun，拒绝仍会在引号内展开的 `%` 和非法 `"`。
     #[cfg(windows)]
-    fn create_symlink(src: &Path, dest: &Path) -> Result<()> {
-        std::os::windows::fs::symlink_dir(src, dest)
-            .with_context(|| format!("创建符号链接失败: {} -> {}", src.display(), dest.display()))
+    fn create_junction(src: &Path, dest: &Path) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        fn quoted(path: &Path) -> std::io::Result<String> {
+            match path.to_str() {
+                Some(text) if !text.contains(['"', '%']) => Ok(format!("\"{text}\"")),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("路径不能交给 mklink: {}", path.display()),
+                )),
+            }
+        }
+
+        let link = std::path::absolute(dest)?;
+        let target = std::path::absolute(src)?;
+        let output = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/D /V:OFF /C mklink /J {} {}",
+                quoted(&link)?,
+                quoted(&target)?
+            ))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "mklink /J 失败（{}）: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
     }
 
     /// 检查路径是否为符号链接
@@ -2786,7 +2823,7 @@ impl SkillService {
                 log::debug!("Skill {safe_directory} 已通过复制同步到 {app:?}");
             }
             SyncMethod::Symlink => {
-                if Self::path_exists_no_follow(&dest)? {
+                if existing.is_some() {
                     Self::remove_path(&dest)?;
                 }
                 Self::create_symlink(&source, &dest)?;
@@ -3007,7 +3044,128 @@ impl SkillService {
         Ok(())
     }
 
-    /// 判断路径是否为指向 SSOT 目录内的符号链接。
+    fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
+        let mut stack: Vec<Component<'_>> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                    stack.push(component);
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(stack.last(), Some(Component::Normal(_))) {
+                        stack.pop();
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(stack.into_iter().collect())
+    }
+
+    fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let raw = path.to_string_lossy();
+            if let Some(rest) = raw
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| raw.strip_prefix(r"\??\UNC\"))
+            {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = raw
+                .strip_prefix(r"\\?\")
+                .or_else(|| raw.strip_prefix(r"\??\"))
+            {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    /// 规范化可能已悬空的目标路径：目标存在时直接 `canonicalize`，目标缺失时先消除
+    /// 词法 `..`，再自底向上对最深的存在祖先执行 `canonicalize` 并拼回剩余普通段，
+    /// 避免 Windows 8.3 短名、`\\?\` 前缀或 macOS `/var` 别名导致悬空链接比对失败。
+    fn canonicalize_or_normalize_target(path: &Path) -> Option<PathBuf> {
+        if let Ok(canonical) = path.canonicalize() {
+            return Some(canonical);
+        }
+        let normalized = Self::normalize_lexical_path(path)?;
+        let mut tail = Vec::new();
+        let mut cursor = normalized.as_path();
+        loop {
+            if let Ok(canonical) = cursor.canonicalize() {
+                let mut result = canonical;
+                for segment in tail.into_iter().rev() {
+                    result.push(segment);
+                }
+                return Some(result);
+            }
+            let Some(name) = cursor.file_name() else {
+                return Some(normalized);
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                return Some(normalized);
+            };
+            cursor = parent;
+        }
+    }
+
+    fn normalized_components_for_compare(path: &Path) -> Vec<String> {
+        let stripped = Self::strip_windows_verbatim_prefix(path);
+        stripped
+            .components()
+            .map(|c| {
+                let text = c.as_os_str().to_string_lossy();
+                #[cfg(windows)]
+                {
+                    text.to_lowercase()
+                }
+                #[cfg(not(windows))]
+                {
+                    text.into_owned()
+                }
+            })
+            .collect()
+    }
+
+    fn paths_equal_for_platform(left: &Path, right: &Path) -> bool {
+        Self::normalized_components_for_compare(left)
+            == Self::normalized_components_for_compare(right)
+    }
+
+    fn path_is_strict_descendant_for_platform(target: &Path, root: &Path) -> bool {
+        let target_parts = Self::normalized_components_for_compare(target);
+        let root_parts = Self::normalized_components_for_compare(root);
+        target_parts.len() > root_parts.len() && target_parts[..root_parts.len()] == root_parts[..]
+    }
+
+    // Adapted from farion1231/cc-switch bdbc9604 (MIT)
+    /// 判断符号链接解析后的目标是否指向指定的受管副本（含受管副本已删除时的悬空链接）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn link_points_to_managed_copy(resolved: &Path, source: &Path) -> bool {
+        if matches!(
+            (resolved.canonicalize(), source.canonicalize()),
+            (Ok(resolved), Ok(source)) if resolved == source
+        ) {
+            return true;
+        }
+        if source.exists() {
+            return false;
+        }
+        let Some(resolved_norm) = Self::canonicalize_or_normalize_target(resolved) else {
+            return false;
+        };
+        let Some(source_norm) = Self::canonicalize_or_normalize_target(source) else {
+            return false;
+        };
+        Self::paths_equal_for_platform(&resolved_norm, &source_norm)
+    }
+
+    // Adapted from farion1231/cc-switch bdbc9604 (MIT)
+    /// 判断路径是否为指向 SSOT 目录内的符号链接（含受管副本已被删除时的悬空链接）。
     fn is_symlink_to_ssot(path: &Path, ssot_dir: &Path) -> bool {
         if !Self::is_symlink(path) {
             return false;
@@ -3017,21 +3175,22 @@ impl SkillService {
             return false;
         };
 
-        if target.is_absolute() && target.starts_with(ssot_dir) {
-            return true;
-        }
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            path.parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        };
 
-        let resolved = path
-            .parent()
-            .map(|parent| parent.join(&target))
-            .unwrap_or(target.clone());
+        let Some(norm_ssot) = Self::canonicalize_or_normalize_target(ssot_dir) else {
+            return false;
+        };
+        let Some(norm_target) = Self::canonicalize_or_normalize_target(&resolved) else {
+            return false;
+        };
 
-        let canonical_ssot = ssot_dir
-            .canonicalize()
-            .unwrap_or_else(|_| ssot_dir.to_path_buf());
-        let canonical_target = resolved.canonicalize().unwrap_or(resolved);
-
-        canonical_target.starts_with(&canonical_ssot)
+        Self::path_is_strict_descendant_for_platform(&norm_target, &norm_ssot)
     }
 
     /// 从应用目录删除 Skill（仅允许删除 Chimera++ 自己创建的投影）。
@@ -3148,21 +3307,30 @@ impl SkillService {
         let results: Vec<Result<Vec<DiscoverableSkill>>> =
             futures::future::join_all(fetch_tasks).await;
 
-        let mut failures = Vec::new();
+        let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
         let repo_count = enabled_repos.len();
         for (repo, result) in enabled_repos.into_iter().zip(results) {
             match result {
                 Ok(repo_skills) => skills.extend(repo_skills),
                 Err(e) => {
                     log::warn!("获取仓库 {}/{} 技能失败: {}", repo.owner, repo.name, e);
-                    failures.push(format!("{}/{}", repo.owner, repo.name));
+                    failures.push((format!("{}/{}", repo.owner, repo.name), e));
                 }
             }
         }
         // Every enabled repo failed: that is a fetch error, not "no skills".
+        // Single-repo failure preserves structured errors (e.g. ARCHIVE_INVALID, DOWNLOAD_STALLED).
         // Partial failures keep the skills that did load.
         if repo_count > 0 && failures.len() == repo_count {
-            return Err(anyhow!("无法读取任何已启用的仓库：{}", failures.join("、")));
+            if failures.len() == 1 {
+                return Err(failures.into_iter().next().expect("single failure").1);
+            }
+            let summary = failures
+                .into_iter()
+                .map(|(repo, err)| format!("{repo} ({err})"))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(anyhow!("无法读取任何已启用的仓库：{summary}"));
         }
 
         // 去重并排序
@@ -3241,20 +3409,7 @@ impl SkillService {
 
     /// 从仓库获取技能列表
     async fn fetch_repo_skills(&self, repo: &SkillRepo) -> Result<Vec<DiscoverableSkill>> {
-        let (temp_dir, resolved_branch) =
-            timeout(std::time::Duration::from_secs(60), self.download_repo(repo))
-                .await
-                .map_err(|_| {
-                    anyhow!(format_skill_error(
-                        "DOWNLOAD_TIMEOUT",
-                        &[
-                            ("owner", &repo.owner),
-                            ("name", &repo.name),
-                            ("timeout", "60")
-                        ],
-                        Some("checkNetwork"),
-                    ))
-                })??;
+        let (temp_dir, resolved_branch) = self.download_repo_bounded(repo).await?;
 
         let mut skills = Vec::new();
         let scan_dir = temp_dir.clone();
@@ -3386,14 +3541,21 @@ impl SkillService {
 
         for entry in fs::read_dir(current_dir)? {
             let entry = entry?;
+            let entry_name = entry.file_name();
+            if entry_name.to_string_lossy() == ".git" {
+                continue;
+            }
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("读取远端 Skill 条目失败: {}", path.display()))?;
             if metadata.file_type().is_symlink() || Self::has_reparse_point(&metadata) {
-                return Err(anyhow!(
-                    "远端 Skill 扫描遇到符号链接或 junction: {}",
+                // Scope symlink rejection to target skill subtrees (SKILL.md / copy / hash)
+                // so unrelated symlinks elsewhere in the repository do not abort discovery.
+                log::warn!(
+                    "远端 Skill 扫描跳过非目标技能目录的符号链接或 junction: {}",
                     path.display()
-                ));
+                );
+                continue;
             }
             if metadata.is_dir() {
                 self.scan_dir_recursive_with_budget(
@@ -3604,13 +3766,21 @@ impl SkillService {
         Ok(())
     }
 
+    // Adapted from farion1231/cc-switch 31ef8c3a (MIT)
     /// 在目录树中查找名称匹配且包含 SKILL.md 的子目录。
     ///
     /// 用于 skills.sh 安装回退：API 只返回 skillId（如 "find-skills"），
     /// 但实际文件可能在仓库子目录中（如 "skills/find-skills"）。
-    /// 扫描错误必须向上传播，不能把权限错误或异常文件类型当成“没有找到”。
+    /// 先只走非隐藏目录（保持既有选择顺序）；找不到再放开点开头目录，
+    /// 因为不少仓库只把技能放在 `.claude/skills/<name>`、`.agents/skills/<name>`
+    /// 这类客户端目录里。`.git` 始终跳过；扫描过程中跳过无关符号链接而非中止整个仓库扫描。
     fn find_skill_dir_by_name(root: &Path, target_name: &str) -> Result<Option<PathBuf>> {
-        fn walk(dir: &Path, target: &str, depth: usize) -> Result<Option<PathBuf>> {
+        fn walk(
+            dir: &Path,
+            target: &str,
+            depth: usize,
+            include_hidden: bool,
+        ) -> Result<Option<PathBuf>> {
             if depth > 3 {
                 return Ok(None);
             }
@@ -3619,13 +3789,22 @@ impl SkillService {
             for entry in entries {
                 let entry =
                     entry.with_context(|| format!("读取 Skill 目录条目失败: {}", dir.display()))?;
-                let path = entry.path();
-                if !SkillService::normal_directory_exists(&path)? {
-                    continue;
-                }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with('.') {
+                if name_str.starts_with('.') && (!include_hidden || name_str == ".git") {
+                    continue;
+                }
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)
+                    .with_context(|| format!("读取 Skill 目录条目失败: {}", path.display()))?;
+                if metadata.file_type().is_symlink() || SkillService::has_reparse_point(&metadata) {
+                    log::warn!(
+                        "Skill 目录查找跳过无关符号链接或 junction: {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                if !metadata.is_dir() {
                     continue;
                 }
                 if name_str.eq_ignore_ascii_case(target)
@@ -3633,13 +3812,16 @@ impl SkillService {
                 {
                     return Ok(Some(path));
                 }
-                if let Some(found) = walk(&path, target, depth + 1)? {
+                if let Some(found) = walk(&path, target, depth + 1, include_hidden)? {
                     return Ok(Some(found));
                 }
             }
             Ok(None)
         }
-        walk(root, target_name, 0)
+        if let Some(found) = walk(root, target_name, 0, false)? {
+            return Ok(Some(found));
+        }
+        walk(root, target_name, 0, true)
     }
 
     /// 将 discoverable skill 的目录信息重新解析为解压目录中的真实源目录。
@@ -3741,6 +3923,71 @@ impl SkillService {
         Ok(())
     }
 
+    // Adapted from farion1231/cc-switch 6313363e (MIT)
+    fn download_timeout_error(repo: &SkillRepo) -> String {
+        let seconds = DOWNLOAD_TOTAL_TIMEOUT.as_secs().to_string();
+        format_skill_error(
+            "DOWNLOAD_TIMEOUT",
+            &[
+                ("owner", &repo.owner),
+                ("name", &repo.name),
+                ("timeout", &seconds),
+            ],
+            Some("checkNetwork"),
+        )
+    }
+
+    // Adapted from farion1231/cc-switch 6313363e (MIT)
+    /// 下载仓库并套上总时长上限。停滞判定在 `download_and_extract` 里逐块做，
+    /// 这里只兜底「一直有零星数据却始终下不完」的情况。
+    async fn download_repo_bounded(&self, repo: &SkillRepo) -> Result<(PathBuf, String)> {
+        timeout(DOWNLOAD_TOTAL_TIMEOUT, self.download_repo(repo))
+            .await
+            .map_err(|_| anyhow!(Self::download_timeout_error(repo)))?
+    }
+
+    // Adapted from farion1231/cc-switch 6313363e (MIT)
+    /// 下载停滞的结构化错误。owner / name 由 `with_repo_context` 补上。
+    fn download_stalled_error() -> anyhow::Error {
+        let seconds = DOWNLOAD_STALL_TIMEOUT.as_secs().to_string();
+        anyhow!(format_skill_error(
+            "DOWNLOAD_STALLED",
+            &[("timeout", &seconds)],
+            Some("checkNetwork"),
+        ))
+    }
+
+    /// 为结构化技能错误补齐仓库坐标（owner / name），非结构化错误保持原样。
+    fn with_repo_context(error: anyhow::Error, repo: &SkillRepo) -> anyhow::Error {
+        let raw = error.to_string();
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return error;
+        };
+        let Some(obj) = value.as_object_mut() else {
+            return error;
+        };
+        if !obj.get("code").is_some_and(|v| v.is_string()) {
+            return error;
+        }
+        let ctx = obj
+            .entry("context")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(map) = ctx.as_object_mut() {
+            map.entry("owner".to_string())
+                .or_insert_with(|| serde_json::Value::String(repo.owner.clone()));
+            map.entry("name".to_string())
+                .or_insert_with(|| serde_json::Value::String(repo.name.clone()));
+        }
+        let Ok(enriched) = serde_json::to_string(&value) else {
+            return error;
+        };
+        if is_missing_branch_archive(&error) {
+            anyhow::Error::new(BranchArchiveMissing(enriched))
+        } else {
+            anyhow!(enriched)
+        }
+    }
+
     async fn download_repo(&self, repo: &SkillRepo) -> Result<(PathBuf, String)> {
         Self::validate_skill_repo(repo)?;
         // The archive has no checksum and installs scripts that agents run,
@@ -3770,7 +4017,8 @@ impl SkillService {
             let dest = temp_path.as_path();
             async move { Self::download_and_extract(client, &url, dest).await }
         })
-        .await?;
+        .await
+        .map_err(|err| Self::with_repo_context(err, repo))?;
         Ok((temp_path, branch))
     }
 
@@ -3806,9 +4054,40 @@ impl SkillService {
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("所有分支下载失败")))
     }
 
+    // Adapted from farion1231/cc-switch a5fd82b6 (MIT)
+    /// 打开下载到的归档，先校验 ZIP 魔数再交给 `ZipArchive::new`。
+    /// 不兼容 GitHub 归档接口的站点常对未知路径返回 200 HTML 网页，映射为结构化
+    /// `ARCHIVE_INVALID` 错误（非 404，不触发无效分支回退）。
+    fn open_downloaded_archive<R: Read + Seek>(mut reader: R) -> Result<zip::ZipArchive<R>> {
+        let invalid_archive = |reason: &str| {
+            log::warn!("下载到的内容不是 ZIP 归档: {reason}");
+            anyhow!(format_skill_error(
+                "ARCHIVE_INVALID",
+                &[],
+                Some("checkRepoUrl"),
+            ))
+        };
+
+        let mut magic = [0u8; 4];
+        if let Err(err) = reader.read_exact(&mut magic) {
+            return Err(invalid_archive(&format!("读取 ZIP 文件头失败: {err}")));
+        }
+        let valid_magic = matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08");
+        if !valid_magic {
+            return Err(invalid_archive(&format!("无效的 ZIP 魔数: {magic:02x?}")));
+        }
+        if let Err(err) = reader.seek(SeekFrom::Start(0)) {
+            return Err(invalid_archive(&format!("重置 ZIP 读取位置失败: {err}")));
+        }
+        zip::ZipArchive::new(reader).map_err(|e| invalid_archive(&e.to_string()))
+    }
+
+    // Adapted from farion1231/cc-switch 6313363e, a5fd82b6 (MIT)
     /// 下载并解压 ZIP
     async fn download_and_extract(client: &reqwest::Client, url: &str, dest: &Path) -> Result<()> {
-        let response = client.get(url).send().await?;
+        let response = timeout(DOWNLOAD_STALL_TIMEOUT, client.get(url).send())
+            .await
+            .map_err(|_| Self::download_stalled_error())??;
         if !response.status().is_success() {
             return Err(archive_download_status_error(response.status().as_u16()));
         }
@@ -3825,7 +4104,10 @@ impl SkillService {
 
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = timeout(DOWNLOAD_STALL_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| Self::download_stalled_error())?
+        {
             let chunk = chunk?;
             let next_len = bytes
                 .len()
@@ -3840,13 +4122,22 @@ impl SkillService {
             bytes.extend_from_slice(&chunk);
         }
 
-        Self::extract_zip_archive(Cursor::new(bytes), dest, true)
+        let archive = Self::open_downloaded_archive(Cursor::new(bytes))?;
+        Self::extract_opened_zip_archive(archive, dest, true)
     }
 
     /// 使用统一资源预算解压 ZIP。GitHub 归档会去掉最外层仓库目录，
     /// 本地 ZIP 则保留原始相对路径。
     fn extract_zip_archive<R: Read + Seek>(reader: R, dest: &Path, strip_root: bool) -> Result<()> {
-        let mut archive = zip::ZipArchive::new(reader)?;
+        let archive = zip::ZipArchive::new(reader)?;
+        Self::extract_opened_zip_archive(archive, dest, strip_root)
+    }
+
+    fn extract_opened_zip_archive<R: Read + Seek>(
+        mut archive: zip::ZipArchive<R>,
+        dest: &Path,
+        strip_root: bool,
+    ) -> Result<()> {
         if archive.is_empty() {
             return Err(anyhow!(format_skill_error(
                 "EMPTY_ARCHIVE",
@@ -4390,6 +4681,19 @@ impl SkillService {
                 Err(_) => continue,
             };
             let candidate = app_dir.join(&skill.directory);
+            // Adapted from farion1231/cc-switch bdbc9604 (MIT):
+            // 符号链接/junction（含受管副本已删除时的悬空链接）只是投影而非物理备份源，
+            // 跳过后交给 remove_from_app_locked 校验并清理（外部链接仍会被拒绝并保留）。
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_symlink() => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("读取 Skill 备份候选目录失败: {}", candidate.display())
+                    })
+                }
+            }
             if Self::normal_directory_exists(&candidate)? {
                 return Ok(Some(candidate));
             }
@@ -4976,17 +5280,22 @@ impl SkillService {
         for entry in entries {
             let entry = entry?;
             let dir_name = entry.file_name().to_string_lossy().to_string();
-            if dir_name.starts_with('.') {
+            // Descend into known hidden skill client roots (`.claude`, `.agents`),
+            // while skipping `.git` and other dotfiles/dotdirs.
+            if dir_name.starts_with('.') && !matches!(dir_name.as_str(), ".claude" | ".agents") {
                 continue;
             }
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("读取 Skill 扫描条目失败: {}", path.display()))?;
             if metadata.file_type().is_symlink() || Self::has_reparse_point(&metadata) {
-                return Err(anyhow!(
-                    "Skill ZIP 扫描遇到符号链接或 junction: {}",
+                // Scope symlink rejection to target skill subtrees (SKILL.md / copy / hash)
+                // so unrelated symlinks outside skill directories do not abort the repo scan.
+                log::warn!(
+                    "Skill ZIP 扫描跳过非目标技能目录的符号链接或 junction: {}",
                     path.display()
-                ));
+                );
+                continue;
             }
             if metadata.is_dir() {
                 Self::scan_skills_recursive_with_budget(&path, results, directories, depth + 1)?;
@@ -5664,6 +5973,315 @@ mod tests {
             .expect("download_repo body");
         assert!(download.contains("crate::proxy::http_client::get_for_download()"));
         assert!(!source.contains("http_client::get()"));
+    }
+
+    // Adapted from farion1231/cc-switch 27b0a387 (MIT)
+    #[cfg(windows)]
+    #[test]
+    fn junction_fallback_is_treated_as_a_managed_link() {
+        let temp = tempdir().expect("tempdir");
+        let ssot_dir = temp.path().join("ssot");
+        let source = ssot_dir.join("demo");
+        write_skill(&source, "demo");
+        let app_dir = temp.path().join("app-skills");
+        fs::create_dir_all(&app_dir).unwrap();
+        let native = app_dir.join("demo");
+
+        SkillService::create_junction(&source, &native).expect("create junction");
+
+        assert!(SkillService::is_symlink(&native));
+        assert!(native.join("SKILL.md").is_file());
+        assert!(SkillService::is_symlink_to_ssot(&native, &ssot_dir));
+        assert!(SkillService::validate_existing_projection_destination(&native, &ssot_dir).is_ok());
+
+        SkillService::remove_path(&native).expect("remove junction");
+        assert!(!native.exists() && !SkillService::is_symlink(&native));
+        assert!(
+            source.join("SKILL.md").is_file(),
+            "removing the junction must not touch the managed copy"
+        );
+
+        let probe = "chimera-junction-injection-probe";
+        let odd_name = format!("a&md {probe}&(1)^");
+        let odd_source = ssot_dir.join(&odd_name);
+        write_skill(&odd_source, "odd");
+        let odd_native = app_dir.join(&odd_name);
+        SkillService::create_junction(&odd_source, &odd_native)
+            .expect("metacharacters stay literal");
+        assert!(SkillService::is_symlink(&odd_native));
+        assert!(odd_native.join("SKILL.md").is_file());
+        assert!(!std::env::current_dir().unwrap().join(probe).exists());
+
+        let percent_source = ssot_dir.join("%PATH%");
+        write_skill(&percent_source, "percent");
+        assert!(SkillService::create_junction(&percent_source, &app_dir.join("%PATH%")).is_err());
+    }
+
+    // Adapted from farion1231/cc-switch bdbc9604 (MIT)
+    #[test]
+    #[serial_test::serial]
+    fn uninstall_removes_a_dangling_link_to_a_missing_managed_copy() {
+        let _home = crate::services::live_backup::tests::TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let skill = InstalledSkill {
+            id: "owner/repo:test-skill".into(),
+            name: "test-skill".into(),
+            directory: "test-skill".into(),
+            description: None,
+            repo_owner: Some("owner".into()),
+            repo_name: Some("repo".into()),
+            repo_branch: Some("main".into()),
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 0,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).unwrap();
+
+        let ssot_dir = SkillService::get_ssot_dir().unwrap();
+        let source = ssot_dir.join("test-skill");
+        let native = SkillService::get_app_skills_dir(&AppType::Claude)
+            .unwrap()
+            .join("test-skill");
+        write_skill(&source, "managed");
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        link_skill_directory(&source, &native);
+        // Remove the managed SSOT copy so the app link becomes dangling.
+        fs::remove_dir_all(&source).unwrap();
+
+        assert!(SkillService::is_symlink(&native));
+        assert!(SkillService::is_symlink_to_ssot(&native, &ssot_dir));
+        assert!(SkillService::link_points_to_managed_copy(&source, &source));
+
+        SkillService::uninstall(&db, &skill.id).expect("uninstall with a missing managed copy");
+
+        assert!(db.get_installed_skill(&skill.id).unwrap().is_none());
+        assert!(
+            !SkillService::is_symlink(&native),
+            "dangling managed link must be removed"
+        );
+    }
+
+    // Adapted from farion1231/cc-switch bdbc9604 (MIT)
+    #[test]
+    #[serial_test::serial]
+    fn uninstall_keeps_a_dangling_link_to_another_path_when_the_managed_copy_is_missing() {
+        let home = crate::services::live_backup::tests::TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let skill = InstalledSkill {
+            id: "owner/repo:foreign-skill".into(),
+            name: "foreign-skill".into(),
+            directory: "foreign-skill".into(),
+            description: None,
+            repo_owner: Some("owner".into()),
+            repo_name: Some("repo".into()),
+            repo_branch: Some("main".into()),
+            readme_url: None,
+            apps: SkillApps::only(&AppType::Claude),
+            installed_at: 0,
+            content_hash: None,
+            updated_at: 0,
+        };
+        db.save_skill(&skill).unwrap();
+
+        let native = SkillService::get_app_skills_dir(&AppType::Claude)
+            .unwrap()
+            .join("foreign-skill");
+        let elsewhere = home.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        link_skill_directory(&elsewhere, &native);
+        fs::remove_dir_all(&elsewhere).unwrap();
+
+        assert!(SkillService::uninstall(&db, &skill.id).is_err());
+        assert!(db.get_installed_skill(&skill.id).unwrap().is_some());
+        assert!(
+            SkillService::is_symlink(&native),
+            "foreign dangling link must be preserved"
+        );
+    }
+
+    // Adapted from farion1231/cc-switch 6313363e (MIT)
+    #[tokio::test]
+    async fn stalled_download_stops_branch_fallback_and_carries_repo_coordinates() {
+        let temp = tempdir().expect("tempdir");
+        let dest = temp.path().join("extracted");
+        fs::create_dir_all(&dest).expect("create dest");
+        let repo = SkillRepo {
+            owner: "acme".into(),
+            name: "skills".into(),
+            branch: "main".into(),
+            enabled: true,
+        };
+        let mut attempted = Vec::new();
+        let result =
+            SkillService::download_first_existing_branch(&["main", "master"], &dest, |branch| {
+                attempted.push(branch.clone());
+                async move {
+                    if branch == "main" {
+                        Err(SkillService::download_stalled_error())
+                    } else {
+                        Err(archive_download_status_error(404))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| SkillService::with_repo_context(err, &repo));
+
+        assert_eq!(attempted, ["main"]);
+        let err: serde_json::Value =
+            serde_json::from_str(&result.unwrap_err().to_string()).expect("structured skill error");
+        assert_eq!(err["code"], "DOWNLOAD_STALLED");
+        assert_eq!(err["context"]["owner"], "acme");
+        assert_eq!(err["context"]["name"], "skills");
+        assert_eq!(
+            err["context"]["timeout"],
+            DOWNLOAD_STALL_TIMEOUT.as_secs().to_string()
+        );
+        assert_eq!(err["suggestion"], "checkNetwork");
+    }
+
+    // Adapted from farion1231/cc-switch 6313363e (MIT)
+    #[test]
+    fn total_download_timeout_reports_the_real_ceiling() {
+        let repo = SkillRepo {
+            owner: "acme".into(),
+            name: "skills".into(),
+            branch: "main".into(),
+            enabled: true,
+        };
+        let err: serde_json::Value =
+            serde_json::from_str(&SkillService::download_timeout_error(&repo))
+                .expect("structured skill error");
+        assert_eq!(err["code"], "DOWNLOAD_TIMEOUT");
+        assert_eq!(
+            err["context"]["timeout"],
+            DOWNLOAD_TOTAL_TIMEOUT.as_secs().to_string()
+        );
+    }
+
+    // Adapted from farion1231/cc-switch 31ef8c3a (MIT)
+    #[test]
+    fn resolve_skill_source_dir_finds_skill_under_hidden_client_dir() {
+        let temp = tempdir().expect("tempdir");
+        let hidden_skill = temp
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("ui-ux-pro-max");
+        write_skill(&hidden_skill, "ui-ux-pro-max");
+        write_skill(
+            &temp
+                .path()
+                .join("cli")
+                .join("assets")
+                .join("skills")
+                .join("brand"),
+            "brand",
+        );
+
+        let resolved = SkillService::resolve_skill_source_dir_checked(temp.path(), "ui-ux-pro-max")
+            .expect("hidden lookup should not fail")
+            .expect("skill stored only under .claude/skills should resolve");
+
+        assert_eq!(resolved, hidden_skill);
+    }
+
+    // Adapted from farion1231/cc-switch 31ef8c3a (MIT)
+    #[test]
+    fn resolve_skill_source_dir_prefers_visible_copy_over_hidden_dir() {
+        let temp = tempdir().expect("tempdir");
+        write_skill(
+            &temp.path().join(".agents").join("skills").join("foo"),
+            "foo",
+        );
+        let visible = temp.path().join("skills").join("foo");
+        write_skill(&visible, "foo");
+
+        let resolved = SkillService::resolve_skill_source_dir_checked(temp.path(), "foo")
+            .expect("lookup should not fail")
+            .expect("should resolve foo");
+
+        assert_eq!(resolved, visible);
+    }
+
+    // Adapted from farion1231/cc-switch 31ef8c3a (MIT)
+    #[test]
+    fn find_skill_dir_by_name_never_enters_git_dir() {
+        let temp = tempdir().expect("tempdir");
+        write_skill(&temp.path().join(".git").join("foo"), "foo");
+
+        assert!(SkillService::find_skill_dir_by_name(temp.path(), "foo")
+            .unwrap()
+            .is_none());
+    }
+
+    // Adapted from farion1231/cc-switch a5fd82b6 (MIT)
+    #[test]
+    fn downloaded_html_page_is_reported_as_invalid_archive() {
+        let page = Cursor::new(b"<!DOCTYPE html><html><body>app</body></html>".to_vec());
+        let err = SkillService::open_downloaded_archive(page).unwrap_err();
+        let value: serde_json::Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(value["code"], "ARCHIVE_INVALID");
+        assert_eq!(value["suggestion"], "checkRepoUrl");
+        assert!(!is_missing_branch_archive(&err));
+
+        // Short/truncated bodies without ZIP magic bytes also produce ARCHIVE_INVALID.
+        let truncated = Cursor::new(b"PK".to_vec());
+        let err = SkillService::open_downloaded_archive(truncated).unwrap_err();
+        let value: serde_json::Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(value["code"], "ARCHIVE_INVALID");
+    }
+
+    #[test]
+    fn eco15_repo_scan_skips_unrelated_symlink_while_skill_subtree_rejects_symlink() {
+        let temp = tempdir().expect("tempdir");
+        let repo_root = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "outside").unwrap();
+
+        let good_skill = repo_root.join(".agents").join("skills").join("good-skill");
+        write_skill(&good_skill, "Good Skill");
+
+        // Unrelated symlink outside any skill directory must not abort repo discovery.
+        let unrelated_link = repo_root.join("docs").join("linked-outside");
+        link_skill_directory(&outside, &unrelated_link);
+
+        let discovered_local = SkillService::scan_skills_in_dir(&repo_root)
+            .expect("scan_skills_in_dir must skip unrelated symlinks");
+        assert_eq!(discovered_local, vec![good_skill.clone()]);
+
+        let repo = SkillRepo {
+            owner: "acme".into(),
+            name: "skills".into(),
+            branch: "main".into(),
+            enabled: true,
+        };
+        let mut discovered_remote = Vec::new();
+        SkillService::new()
+            .scan_dir_recursive(&repo_root, &repo_root, &repo, &mut discovered_remote)
+            .expect("scan_dir_recursive must skip unrelated symlinks");
+        assert_eq!(discovered_remote.len(), 1);
+        assert_eq!(discovered_remote[0].directory, ".agents/skills/good-skill");
+
+        assert_eq!(
+            SkillService::find_skill_dir_by_name(&repo_root, "good-skill")
+                .unwrap()
+                .as_deref(),
+            Some(good_skill.as_path())
+        );
+
+        // Symlinks inside a target skill directory MUST still be rejected on copy/hash.
+        let poisoned_skill = repo_root.join("skills").join("poisoned-skill");
+        write_skill(&poisoned_skill, "Poisoned Skill");
+        link_skill_directory(&outside, &poisoned_skill.join("linked-dir"));
+        let copy_dest = temp.path().join("copied");
+        assert!(SkillService::copy_dir_recursive(&poisoned_skill, &copy_dest).is_err());
+        assert!(SkillService::compute_dir_hash(&poisoned_skill).is_err());
     }
 }
 

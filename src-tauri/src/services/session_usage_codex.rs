@@ -34,9 +34,19 @@ use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+};
 
 pub(crate) mod conversations;
 
@@ -108,7 +118,7 @@ pub(super) fn read_capped_line(
 }
 
 /// 累计 token 用量（跟踪 total_token_usage 字段）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CumulativeTokens {
     input: u64,
     cached_input: u64,
@@ -235,6 +245,7 @@ enum ParentResolution {
 #[derive(Debug)]
 struct ParsedCodexFile {
     root_thread_id: Option<String>,
+    meta_thread_id: Option<String>,
     source_session_id: Option<String>,
     root_meta_seen: bool,
     /// `session_meta.payload.history_base`: a fork that references its parent's
@@ -242,6 +253,7 @@ struct ParsedCodexFile {
     bounded_history: Option<serde_json::Value>,
     /// The child starts at the parent cutoff without copying the parent records.
     starts_at_fork_ordinal: bool,
+    has_fork_provenance: bool,
     root_timestamp: Option<DateTime<Utc>>,
     parent: ParentResolution,
     token_events: Vec<ParsedTokenEvent>,
@@ -270,6 +282,7 @@ struct PendingEntry {
 #[derive(Debug, Default)]
 struct CodexReplayCaches {
     parent_signatures: HashMap<(PathBuf, i64), (ParentFileStamp, ParentSnapshot)>,
+    fork_evidence: HashMap<PathBuf, Arc<ForkFileEvidence>>,
     replay_prefixes: HashMap<(PathBuf, i64, u64), usize>,
     pending: HashMap<PathBuf, PendingEntry>,
 }
@@ -1014,6 +1027,10 @@ fn bounded_zstd_reader<R: Read>(
 /// both fail closed, so no partial file is imported or acknowledged.
 fn open_rollout_reader(path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = open_regular_file_no_symlink(path).map_err(|e| format!("无法打开文件: {e}"))?;
+    open_rollout_reader_from_file(path, file)
+}
+
+fn open_rollout_reader_from_file(path: &Path, file: fs::File) -> Result<Box<dyn BufRead>, String> {
     if !path.to_string_lossy().ends_with(".jsonl.zst") {
         return Ok(Box::new(BufReader::new(file)));
     }
@@ -1059,7 +1076,9 @@ fn parse_codex_file(
     let mut root_meta_seen = false;
     let mut bounded_history = None;
     let mut starts_at_fork_ordinal = false;
+    let mut has_fork_provenance = false;
     let mut root_timestamp = None;
+    let mut meta_thread_id = None;
     let mut parent = ParentResolution::None;
     let mut current_model = "unknown".to_string();
     let mut prev_total: Option<CumulativeTokens> = None;
@@ -1184,14 +1203,18 @@ fn parse_codex_file(
                                 == Some(cutoff)
                     });
 
-                let meta_thread_id = non_empty_string(
+                let parsed_meta_thread_id = non_empty_string(
                     payload
                         .get("id")
                         .or_else(|| payload.get("thread_id"))
                         .or_else(|| payload.get("threadId")),
                 );
-                if let Some(meta_id) = meta_thread_id.as_ref() {
+                if let Some(meta_id) = parsed_meta_thread_id.as_ref() {
                     source_session_id = Some(meta_id.clone());
+                    meta_thread_id = uuid::Uuid::parse_str(meta_id)
+                        .ok()
+                        .map(|value| value.hyphenated().to_string())
+                        .or_else(|| Some(meta_id.clone()));
                 }
                 // Codex's revert/resume writes a fresh rollout whose file name
                 // carries a new UUID while `session_meta.id` keeps the thread's
@@ -1202,7 +1225,8 @@ fn parse_codex_file(
                 // so nothing is double counted against the original rollout).
                 // The metadata ID, not the file UUID, is the shared proxy/session
                 // identity used for cross-source matching on resumed rollouts.
-                if let (Some(filename_id), Some(meta_id)) = (&root_thread_id, meta_thread_id) {
+                if let (Some(filename_id), Some(meta_id)) = (&root_thread_id, parsed_meta_thread_id)
+                {
                     if filename_id != &meta_id {
                         log::debug!(
                             "[CODEX-SYNC] rollout {} continues thread {meta_id} under file id {filename_id} (revert/resume)",
@@ -1359,12 +1383,20 @@ fn parse_codex_file(
                 if delta.is_zero() {
                     continue;
                 }
-                let key = payload
+                let response_id = payload
                     .get("response_id")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map_or_else(|| format!("line{line_offset}"), str::to_string);
+                    .unwrap_or("");
+                has_fork_provenance |= !response_id.trim().is_empty()
+                    && non_empty_string(payload.get("thread_id")).is_some();
+                let key = {
+                    let trimmed = response_id.trim();
+                    if trimmed.is_empty() {
+                        format!("line{line_offset}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
                 pending_usage = Some(PendingUsageRecord {
                     event: UsageRecordEvent {
                         line_offset,
@@ -1410,10 +1442,12 @@ fn parse_codex_file(
 
     Ok(ParsedCodexFile {
         root_thread_id,
+        meta_thread_id,
         source_session_id,
         root_meta_seen,
         bounded_history,
         starts_at_fork_ordinal,
+        has_fork_provenance,
         root_timestamp,
         parent,
         token_events,
@@ -1432,19 +1466,107 @@ struct ParentSnapshot {
     signatures: Vec<TokenUsageSignature>,
     /// The latest timestamp in the file, however far past the cutoff.
     max_timestamp: Option<DateTime<Utc>>,
+    /// Every record decoded successfully and the file stamp stayed unchanged.
+    /// Required before treating an archived, idle parent as a complete snapshot.
+    verified_snapshot: bool,
 }
 
-/// Modification time and size: a snapshot is reused only while both match.
-type ParentFileStamp = (i64, u64);
+/// File stamp combining modification time, size, and platform file identity.
+// Adapted from farion1231/cc-switch 506f3cf8 (MIT)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParentFileStamp {
+    modified_nanos: i64,
+    size: u64,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    /// 卷序列号 + 文件 ID。`None`：文件系统不提供文件 ID（Windows 访问
+    /// `\\wsl.localhost\...` 的 9P 共享时返回 ERROR_NOT_SUPPORTED），只凭
+    /// 修改时间和大小判断文件变没变，否则 WSL 上的父 rollout 永远验证不了。
+    #[cfg(windows)]
+    identity: Option<(u64, [u8; 16])>,
+}
+
+impl ParentFileStamp {
+    fn from_file(file: &fs::File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        #[cfg(windows)]
+        let identity = windows_file_identity(file).ok()?;
+        Some(Self {
+            modified_nanos: metadata_modified_nanos(&metadata),
+            size: metadata.len(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(windows)]
+            identity,
+        })
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let file = open_regular_file_no_symlink(path).ok()?;
+        Self::from_file(&file)
+    }
+}
+
+/// `Ok(None)`：文件系统不支持查询文件 ID；其他失败照常报错。
+// Adapted from farion1231/cc-switch 506f3cf8 (MIT)
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> std::io::Result<Option<(u64, [u8; 16])>> {
+    let mut information = FILE_ID_INFO::default();
+    // SAFETY: `file` owns a live handle for this call, and `information` is a
+    // valid writable FILE_ID_INFO buffer of the size passed to Windows.
+    let succeeded = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            std::ptr::addr_of_mut!(information).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0;
+    if succeeded {
+        return Ok(Some((
+            information.VolumeSerialNumber,
+            information.FileId.Identifier,
+        )));
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+fn cache_parent_snapshot(
+    cache_key: (PathBuf, i64),
+    stamp: Option<ParentFileStamp>,
+    after_stamp: Option<ParentFileStamp>,
+    snapshot: &ParentSnapshot,
+) {
+    // A failed final metadata read is transient, not a stable invalid snapshot.
+    if stamp.is_some() && stamp == after_stamp {
+        if let (Some(stamp), Ok(mut caches)) = (stamp, replay_caches().lock()) {
+            caches
+                .parent_signatures
+                .insert(cache_key, (stamp, snapshot.clone()));
+        }
+    }
+}
 
 fn parent_snapshot_before(
     parent_path: &Path,
     cutoff: DateTime<Utc>,
 ) -> Result<ParentSnapshot, String> {
     let cache_key = (parent_path.to_path_buf(), cutoff.timestamp_micros());
-    let stamp: Option<ParentFileStamp> = fs::metadata(parent_path)
-        .ok()
-        .map(|metadata| (metadata_modified_nanos(&metadata), metadata.len()));
+    let file = open_regular_file_no_symlink(parent_path).map_err(|error| {
+        format!(
+            "父 rollout {}: 无法打开文件: {error}",
+            parent_path.display()
+        )
+    })?;
+    let stamp = ParentFileStamp::from_file(&file);
     if let Ok(caches) = replay_caches().lock() {
         if let Some((cached_stamp, snapshot)) = caches.parent_signatures.get(&cache_key) {
             // Signatures up to a cutoff the file already reached never change as
@@ -1460,10 +1582,11 @@ fn parent_snapshot_before(
     }
 
     // A compressed parent is read through the same bounded decoder.
-    let mut reader = open_rollout_reader(parent_path)
+    let mut reader = open_rollout_reader_from_file(parent_path, file)
         .map_err(|error| format!("父 rollout {}: {error}", parent_path.display()))?;
     let mut signatures = Vec::new();
     let mut max_timestamp: Option<DateTime<Utc>> = None;
+    let mut complete_records = true;
 
     // 必须扫描完整父文件并逐行应用 cutoff，不能在首个未来时间戳处 break：
     // rollout 写入顺序不承诺时间戳严格单调。
@@ -1480,6 +1603,7 @@ fn parent_snapshot_before(
             ));
         }
         if truncated {
+            complete_records = false;
             log::warn!(
                 "[CODEX-SYNC] 跳过父 rollout 超长行（>{MAX_SESSION_LINE_BYTES} 字节）: {}",
                 parent_path.display()
@@ -1487,9 +1611,14 @@ fn parent_snapshot_before(
             continue;
         }
         let Ok(line) = String::from_utf8(raw_line) else {
+            complete_records = false;
             continue;
         };
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            complete_records = false;
             continue;
         };
         let timestamp = parse_timestamp(value.get("timestamp"));
@@ -1526,15 +1655,13 @@ fn parent_snapshot_before(
         }
     }
 
+    let after_stamp = ParentFileStamp::from_path(parent_path);
     let snapshot = ParentSnapshot {
         signatures,
         max_timestamp,
+        verified_snapshot: complete_records && stamp.is_some() && stamp == after_stamp,
     };
-    if let (Some(stamp), Ok(mut caches)) = (stamp, replay_caches().lock()) {
-        caches
-            .parent_signatures
-            .insert(cache_key, (stamp, snapshot.clone()));
-    }
+    cache_parent_snapshot(cache_key, stamp, after_stamp, &snapshot);
     Ok(snapshot)
 }
 
@@ -1542,6 +1669,7 @@ fn resolve_parent_signatures(
     parent_id: &str,
     cutoff: DateTime<Utc>,
     rollout_index: &RolloutIndex,
+    child: &ParsedCodexFile,
 ) -> Result<Vec<TokenUsageSignature>, String> {
     let Some(candidates) = rollout_index.get(parent_id) else {
         return Err(format!("找不到父 rollout: {parent_id}"));
@@ -1553,12 +1681,19 @@ fn resolve_parent_signatures(
     // the thread. Once a page fills up the first one stops growing, so the
     // segments are joined in file-name (start time) order before checking that
     // the thread was written up to the child's fork time.
-    // Adapted from farion1231/cc-switch c05906bb
+    // Adapted from farion1231/cc-switch c05906bb + 34734871 (MIT)
     let mut ordered: Vec<&PathBuf> = candidates.iter().collect();
     ordered.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
     let mut segments: Vec<(Option<String>, ParentSnapshot)> = Vec::new();
+    let mut all_verified_archived = true;
     for candidate in ordered {
         let snapshot = parent_snapshot_before(candidate, cutoff)?;
+        // Any live copy or malformed/unstable archive retains the timestamp guard.
+        all_verified_archived &= snapshot.verified_snapshot
+            && candidate
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "archived_sessions");
         let rollout_id = thread_id_from_filename(candidate);
         if let Some((_, segment)) = segments.iter_mut().find(|(id, _)| *id == rollout_id) {
             if segment.signatures != snapshot.signatures {
@@ -1583,6 +1718,37 @@ fn resolve_parent_signatures(
         .iter()
         .filter_map(|(_, segment)| segment.max_timestamp)
         .max();
+    // Legacy forks copy token snapshots and may rewrite their timestamps to the
+    // fork time, without recording ordinal/history_base boundaries. An archived
+    // parent will never advance to that time. Use its verified snapshot only
+    // when we can identify a copied prefix and all child events have exact
+    // request usage after the fork. Keep prefix stripping and native request IDs.
+    if all_verified_archived
+        && written_until.is_some_and(|timestamp| timestamp < cutoff)
+        && child.bounded_history.is_none()
+    {
+        let signatures: Vec<TokenUsageSignature> = segments
+            .iter()
+            .flat_map(|(_, segment)| segment.signatures.iter().cloned())
+            .collect();
+        let prefix = matching_replay_prefix(&child.token_events, &signatures);
+        if let Some(last_replayed) = prefix
+            .checked_sub(1)
+            .and_then(|index| child.token_events.get(index))
+        {
+            if child
+                .usage_record_events
+                .iter()
+                .all(|event| event.line_offset > last_replayed.line_offset)
+                && child_events_after_replay(child, prefix).is_some()
+                && child.token_events[prefix..]
+                    .iter()
+                    .all(|event| !signatures.contains(&event.signature))
+            {
+                return Ok(signatures);
+            }
+        }
+    }
     if written_until.is_none_or(|timestamp| timestamp < cutoff) {
         return Err(format!("父 rollout {parent_id} 尚未写到 child fork 时刻"));
     }
@@ -1642,6 +1808,39 @@ fn mark_deferred(
     }
 }
 
+/// Copied legacy snapshots are verified by prefix alignment, so their original
+/// timestamps and cumulative-only usage must not constrain the child's requests.
+// Adapted from farion1231/cc-switch 34734871 (MIT)
+fn child_events_after_replay(parsed: &ParsedCodexFile, prefix: usize) -> Option<()> {
+    let cutoff = parsed.root_timestamp?;
+    let replay_end = if prefix == 0 {
+        0
+    } else {
+        parsed.token_events.get(prefix - 1)?.line_offset
+    };
+    let after_fork = |timestamp: &Option<String>, undated: bool| -> Option<()> {
+        let at = DateTime::parse_from_rfc3339(timestamp.as_deref()?).ok()?;
+        (!undated && at.with_timezone(&Utc) > cutoff).then_some(())
+    };
+    for event in parsed.token_events.get(prefix..)? {
+        let last = event.signature.last.as_ref()?;
+        last.input?;
+        last.output?;
+        after_fork(&event.timestamp, event.undated)?;
+    }
+    for event in parsed
+        .usage_record_events
+        .iter()
+        .filter(|event| event.line_offset > replay_end)
+    {
+        if !event.exact_request_counters {
+            return None;
+        }
+        after_fork(&event.timestamp, event.undated)?;
+    }
+    Some(())
+}
+
 /// Adapted from CC Switch (MIT), commit 457f898c771cc142cd2219037b8107e225deda6b.
 /// Codex 0.167+ can start a fork at the parent's cutoff ordinal without copying
 /// history. Accept only explicit fork edges and exact, dated child requests;
@@ -1653,24 +1852,268 @@ fn verified_ordinal_fork(parsed: &ParsedCodexFile) -> Option<()> {
     {
         return None;
     }
-    let cutoff = parsed.root_timestamp?;
-    let after_fork = |timestamp: &Option<String>, undated: bool| -> Option<()> {
-        let at = DateTime::parse_from_rfc3339(timestamp.as_deref()?).ok()?;
-        (!undated && at.with_timezone(&Utc) > cutoff).then_some(())
-    };
-    for event in &parsed.token_events {
-        let last = event.signature.last.as_ref()?;
-        last.input?;
-        last.output?;
-        after_fork(&event.timestamp, event.undated)?;
+    child_events_after_replay(parsed, 0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForkRequestEvidence {
+    response_id: String,
+    thread_id: String,
+    usage: CumulativeTokens,
+}
+
+#[derive(Debug)]
+struct ForkFileEvidence {
+    requests: HashMap<String, (DateTime<Utc>, ForkRequestEvidence)>,
+    token_lines: HashMap<i64, ForkRequestEvidence>,
+    stamp: ParentFileStamp,
+}
+
+/// Legacy copied history retains response IDs and the original request owner,
+/// even when every envelope timestamp is rewritten. Read a complete, stable
+/// snapshot and pair records exactly as the ordinary token parser does.
+// Adapted from farion1231/cc-switch 34734871 (MIT)
+fn read_fork_file_evidence(path: &Path) -> Option<Arc<ForkFileEvidence>> {
+    let file = open_regular_file_no_symlink(path).ok()?;
+    let stamp = ParentFileStamp::from_file(&file)?;
+    if let Some(cached) = replay_caches().lock().ok().and_then(|caches| {
+        caches
+            .fork_evidence
+            .get(path)
+            .filter(|entry| entry.stamp == stamp)
+            .cloned()
+    }) {
+        return Some(cached);
     }
-    for event in &parsed.usage_record_events {
-        if !event.exact_request_counters {
+    let mut reader = open_rollout_reader_from_file(path, file).ok()?;
+    let mut requests: HashMap<String, (DateTime<Utc>, ForkRequestEvidence)> = HashMap::new();
+    let mut token_lines = HashMap::new();
+    let mut pending: Option<ForkRequestEvidence> = None;
+    let mut line_offset = 0i64;
+    while let Some((raw_line, truncated, terminated)) =
+        read_capped_line(&mut reader, MAX_SESSION_LINE_BYTES).ok()?
+    {
+        if truncated {
             return None;
         }
-        after_fork(&event.timestamp, event.undated)?;
+        line_offset += 1;
+        let line = std::str::from_utf8(&raw_line).ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        if !terminated && value.is_null() {
+            return None;
+        }
+        let kind = value.get("type").and_then(serde_json::Value::as_str);
+        if kind == Some("token_usage_record") {
+            pending = None;
+            let payload = value.get("payload")?;
+            let usage = payload.get("usage").and_then(parse_cumulative_tokens)?;
+            if counters_are_zero(&usage) {
+                continue;
+            }
+            let response_id = non_empty_string(payload.get("response_id"))?;
+            let owner = non_empty_string(payload.get("thread_id"))?;
+            let thread_id = uuid::Uuid::parse_str(&owner).ok()?.hyphenated().to_string();
+            if let Some(session_id) = payload
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                if uuid::Uuid::parse_str(session_id)
+                    .ok()?
+                    .hyphenated()
+                    .to_string()
+                    != thread_id
+                {
+                    return None;
+                }
+            }
+            let evidence = ForkRequestEvidence {
+                response_id: response_id.clone(),
+                thread_id,
+                usage,
+            };
+            let timestamp = parse_timestamp(value.get("timestamp"))?;
+            if let Some((previous_ts, previous)) = requests.get_mut(&response_id) {
+                if previous != &evidence {
+                    return None;
+                }
+                *previous_ts = (*previous_ts).max(timestamp);
+            } else {
+                requests.insert(response_id, (timestamp, evidence.clone()));
+            }
+            pending = Some(evidence);
+        } else if kind == Some("event_msg")
+            && value
+                .get("payload")
+                .and_then(|payload| payload.get("type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("token_count")
+        {
+            let Some(info) = value
+                .get("payload")
+                .and_then(|payload| payload.get("info"))
+                .filter(|info| !info.is_null())
+                .filter(|info| parse_token_signature(info).is_some())
+            else {
+                continue;
+            };
+            if let Some(evidence) = pending.take() {
+                let last = info
+                    .get("last_token_usage")
+                    .and_then(parse_cumulative_tokens);
+                // Total-only copied history can be paired too: the caller checks
+                // its computed delta. New child requests still require exact last.
+                if last.as_ref().is_none_or(|last| {
+                    same_request_counters(last, &evidence.usage) || counters_are_zero(last)
+                }) {
+                    token_lines.insert(line_offset, evidence);
+                }
+            }
+        }
     }
-    Some(())
+    if ParentFileStamp::from_path(path)? != stamp {
+        return None;
+    }
+    let evidence = Arc::new(ForkFileEvidence {
+        requests,
+        token_lines,
+        stamp,
+    });
+    if let Ok(mut caches) = replay_caches().lock() {
+        caches
+            .fork_evidence
+            .insert(path.to_path_buf(), Arc::clone(&evidence));
+    }
+    Some(evidence)
+}
+
+/// A non-archived parent can remain idle forever too. Do not waive the time
+/// guard based on idleness alone: verify each copied response against its parent
+/// and require explicit child ownership for every new billable request.
+// Adapted from farion1231/cc-switch 34734871 (MIT)
+fn verified_owned_fork_prefix(
+    parsed: &ParsedCodexFile,
+    child_path: &Path,
+    index: &RolloutIndex,
+    child_file: Option<ParentFileStamp>,
+) -> Option<usize> {
+    let ParentResolution::Parent { id: parent_id, .. } = &parsed.parent else {
+        return None;
+    };
+    if parsed.bounded_history.is_some() || !parsed.has_fork_provenance {
+        return None;
+    }
+    let candidates = index.get(parent_id)?;
+    // Multiple copies/pages need their existing resolution and conflict checks.
+    if candidates.len() != 1 {
+        return None;
+    }
+    let parent_path = &candidates[0];
+    let cutoff = parsed.root_timestamp?;
+    let snapshot = parent_snapshot_before(parent_path, cutoff).ok()?;
+    if !snapshot.verified_snapshot {
+        return None;
+    }
+    // Recovery is only needed for the idle-parent timestamp failure. Normal
+    // forks must not trigger a second read/decompression of either rollout.
+    if snapshot.max_timestamp.is_none_or(|last| last >= cutoff) {
+        return None;
+    }
+    let prefix = matching_replay_prefix(&parsed.token_events, &snapshot.signatures);
+    let replay_end = parsed.token_events.get(prefix.checked_sub(1)?)?.line_offset;
+    child_events_after_replay(parsed, prefix)?;
+    let child_id = parsed.meta_thread_id.as_deref()?;
+    let parent = read_fork_file_evidence(parent_path)?;
+    let child = read_fork_file_evidence(child_path)?;
+    if Some(child.stamp) != child_file {
+        return None;
+    }
+    for event in parsed
+        .token_events
+        .iter()
+        .filter(|event| event.event_index.is_some())
+    {
+        let evidence = child.token_lines.get(&event.line_offset)?;
+        let delta = clamp_cache_counters(request_delta(&evidence.usage));
+        if (
+            delta.input,
+            delta.cached_input,
+            delta.cache_write_input,
+            delta.output,
+        ) != (
+            event.delta.input,
+            event.delta.cached_input,
+            event.delta.cache_write_input,
+            event.delta.output,
+        ) {
+            return None;
+        }
+        if event.line_offset <= replay_end {
+            if evidence.thread_id == child_id {
+                return None;
+            }
+            let (timestamp, inherited) = parent.requests.get(&evidence.response_id)?;
+            if *timestamp > cutoff || inherited != evidence {
+                return None;
+            }
+        } else if evidence.thread_id != child_id
+            || parent.requests.contains_key(&evidence.response_id)
+        {
+            return None;
+        }
+    }
+    for event in &parsed.usage_record_events {
+        // Fallback records have a separate insertion path; copied fallbacks
+        // must stay deferred until that path can also strip them safely.
+        if event.line_offset <= replay_end {
+            return None;
+        }
+        // `usage_record_events` record the line_offset of the `token_usage_record`;
+        // match it against the paired `token_count` line or direct child request.
+        let matching_evidence = child.token_lines.iter().find_map(|(&token_line, ev)| {
+            (token_line > event.line_offset
+                && same_request_counters(
+                    &ev.usage,
+                    &CumulativeTokens {
+                        input: u64::from(event.delta.input),
+                        cached_input: u64::from(event.delta.cached_input),
+                        cache_write_input: u64::from(event.delta.cache_write_input),
+                        output: u64::from(event.delta.output),
+                    },
+                ))
+            .then_some(ev)
+        })?;
+        if matching_evidence.thread_id != child_id
+            || parent.requests.contains_key(&matching_evidence.response_id)
+        {
+            return None;
+        }
+    }
+    // The parent must still be the same snapshot used for the identity checks.
+    if ParentFileStamp::from_path(parent_path)? != parent.stamp {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// Called only on a replay-cache miss. Successful normal alignment needs no
+/// request-evidence scan; an idle-parent recovery shares the same prefix cache.
+fn resolve_parent_replay_prefix(
+    parent_id: &str,
+    cutoff: DateTime<Utc>,
+    index: &RolloutIndex,
+    parsed: &ParsedCodexFile,
+    child_path: &Path,
+    child_file: Option<ParentFileStamp>,
+) -> Result<usize, String> {
+    match resolve_parent_signatures(parent_id, cutoff, index, parsed) {
+        Ok(signatures) => Ok(matching_replay_prefix(&parsed.token_events, &signatures)),
+        Err(reason) => {
+            verified_owned_fork_prefix(parsed, child_path, index, child_file).ok_or(reason)
+        }
+    }
 }
 
 /// Largest parent prefix a bounded reference may ask to be verified.
@@ -1743,12 +2186,9 @@ fn verified_bounded_fork(parsed: &ParsedCodexFile, index: &RolloutIndex) -> Opti
         if thread_id_from_filename(path).as_deref() != Some(parent_id) {
             continue;
         }
-        let stamp = |path: &Path| -> Option<ParentFileStamp> {
-            let metadata = fs::metadata(path).ok()?;
-            Some((metadata_modified_nanos(&metadata), metadata.len()))
-        };
-        let before = stamp(path)?;
-        let mut reader = open_rollout_reader(path).ok()?;
+        let file = open_regular_file_no_symlink(path).ok()?;
+        let before = ParentFileStamp::from_file(&file)?;
+        let mut reader = open_rollout_reader_from_file(path, file).ok()?;
         let mut used = 0u64;
         let mut ordinal = 0u64;
         let mut first_record = true;
@@ -1795,7 +2235,7 @@ fn verified_bounded_fork(parsed: &ParsedCodexFile, index: &RolloutIndex) -> Opti
             }
         }
         // The prefix must not have changed while it was verified.
-        if stamp(path)? != before {
+        if ParentFileStamp::from_path(path)? != before {
             return None;
         }
         if used != end || ordinal != count || parent_total.as_ref() != Some(&baseline) {
@@ -1856,6 +2296,7 @@ fn sync_single_codex_file(
         }
     }
 
+    let child_file = ParentFileStamp::from_path(file_path);
     let parsed = parse_codex_file(file_path, thread_id_from_filename(file_path), strict)?;
     // Retry unfinished tails even if the writer's timestamp has coarse resolution.
     let acknowledged_modified = if parsed.incomplete_tail {
@@ -1935,33 +2376,44 @@ fn sync_single_codex_file(
                     *prefix
                 } else {
                     drop(caches);
-                    let parent_signatures =
-                        match resolve_parent_signatures(parent_id, cutoff, rollout_index) {
-                            Ok(signatures) => signatures,
-                            Err(reason) => {
-                                let pending_reason = if rollout_index.contains_key(parent_id) {
-                                    PendingReason::Retryable(reason)
-                                } else {
-                                    PendingReason::MissingParent(parent_id.clone())
-                                };
-                                return Ok(mark_deferred(
-                                    file_path,
-                                    file_modified,
-                                    file_size,
-                                    pending_reason,
-                                ));
-                            }
-                        };
-                    let prefix = matching_replay_prefix(&parsed.token_events, &parent_signatures);
+                    let prefix = match resolve_parent_replay_prefix(
+                        parent_id,
+                        cutoff,
+                        rollout_index,
+                        &parsed,
+                        file_path,
+                        child_file,
+                    ) {
+                        Ok(prefix) => prefix,
+                        Err(reason) => {
+                            let pending_reason = if rollout_index.contains_key(parent_id) {
+                                PendingReason::Retryable(reason)
+                            } else {
+                                PendingReason::MissingParent(parent_id.clone())
+                            };
+                            return Ok(mark_deferred(
+                                file_path,
+                                file_modified,
+                                file_size,
+                                pending_reason,
+                            ));
+                        }
+                    };
                     if let Ok(mut caches) = replay_caches().lock() {
                         caches.replay_prefixes.insert(cache_key, prefix);
                     }
                     prefix
                 }
             } else {
-                let parent_signatures = resolve_parent_signatures(parent_id, cutoff, rollout_index)
-                    .map_err(AppError::Config)?;
-                matching_replay_prefix(&parsed.token_events, &parent_signatures)
+                resolve_parent_replay_prefix(
+                    parent_id,
+                    cutoff,
+                    rollout_index,
+                    &parsed,
+                    file_path,
+                    child_file,
+                )
+                .map_err(AppError::Config)?
             }
         }
     };
@@ -4837,5 +5289,256 @@ mod tests {
         let delta = compute_delta(&Some(CumulativeTokens::default()), &huge);
         assert_eq!((delta.input, delta.output), (u32::MAX, u32::MAX));
         assert_eq!(request_delta(&huge).input, u32::MAX);
+    }
+
+    fn append_jsonl_line(path: &Path, value: serde_json::Value) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{value}").unwrap();
+    }
+
+    fn token_usage_record_json(
+        response_id: &str,
+        input: u64,
+        cached: u64,
+        output: u64,
+        timestamp: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "token_usage_record",
+            "payload": {
+                "response_id": response_id,
+                "usage": {
+                    "input_tokens": input,
+                    "cached_input_tokens": cached,
+                    "output_tokens": output
+                }
+            }
+        })
+    }
+
+    fn archived_legacy_fork_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        let archive = dir.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let parent = rollout_path(&archive, PARENT_ID);
+        let child = rollout_path(dir, CHILD_A_ID);
+        write_jsonl(
+            &parent,
+            &[
+                session_meta(PARENT_ID),
+                token_count_with_last_at([100, 50, 10], [100, 50, 10], "2026-07-10T03:00:01Z"),
+                token_count_with_last_at([200, 100, 20], [100, 50, 10], "2026-07-10T03:00:02Z"),
+                token_count_with_last_at([300, 150, 30], [100, 50, 10], "2026-07-10T03:00:03Z"),
+            ],
+        );
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(CHILD_A_ID, Some(PARENT_ID), None, "2026-07-10T03:00:20Z"),
+                turn_context_at("2026-07-10T03:00:20Z"),
+                token_count_with_last_at([100, 50, 10], [100, 50, 10], "2026-07-10T03:00:20.001Z"),
+                token_count_with_last_at([200, 100, 20], [100, 50, 10], "2026-07-10T03:00:20.002Z"),
+                token_count_with_last_at([250, 125, 25], [50, 25, 5], "2026-07-10T03:00:21Z"),
+            ],
+        );
+        (parent, child)
+    }
+
+    fn owned_legacy_fork_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        let (archived, child) = archived_legacy_fork_fixture(dir);
+        let active = dir.join("sessions");
+        fs::create_dir_all(&active).unwrap();
+        let parent = active.join(archived.file_name().unwrap());
+        fs::rename(archived, &parent).unwrap();
+        for (path, is_child) in [(&parent, false), (&child, true)] {
+            let values = fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let mut records = Vec::new();
+            let mut request = 0;
+            for value in values {
+                if value
+                    .pointer("/payload/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("token_count")
+                {
+                    request += 1;
+                    let own_request = is_child && request == 3;
+                    let owner = if own_request { CHILD_A_ID } else { CHILD_B_ID };
+                    let response_id = if own_request {
+                        "resp_child".to_string()
+                    } else {
+                        format!("resp_inherited_{request}")
+                    };
+                    let usage = value
+                        .pointer("/payload/info/last_token_usage")
+                        .unwrap()
+                        .clone();
+                    records.push(serde_json::json!({
+                        "timestamp": value["timestamp"],
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": response_id,
+                            "thread_id": owner,
+                            "session_id": owner,
+                            "usage": usage
+                        }
+                    }));
+                }
+                records.push(value);
+            }
+            write_jsonl(path, &records);
+        }
+        (parent, child)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_archived_legacy_idle_fork_recovery_and_append() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let (parent, child) = archived_legacy_fork_fixture(dir.path());
+        let files = [parent.as_path(), child.as_path()];
+
+        assert_eq!(sync_test_file(&db, &parent, &files)?.imported, 3);
+        let result = sync_test_file(&db, &child, &files)?;
+        assert_eq!(
+            (result.imported, result.skipped, result.deferred),
+            (1, 2, false)
+        );
+
+        append_jsonl_line(
+            &child,
+            token_count_with_last_at([275, 140, 28], [25, 15, 3], "2026-07-10T03:00:22Z"),
+        );
+        assert_eq!(sync_test_file(&db, &child, &files)?.imported, 1);
+
+        append_jsonl_line(
+            &child,
+            token_usage_record_json("resp_child_compact", 40, 20, 4, "2026-07-10T03:00:23Z"),
+        );
+        append_jsonl_line(
+            &child,
+            token_count_with_last_at([315, 160, 32], [0, 0, 0], "2026-07-10T03:00:23Z"),
+        );
+        assert_eq!(sync_test_file(&db, &child, &files)?.imported, 1);
+        assert_eq!(sync_test_file(&db, &child, &files)?.imported, 0);
+
+        let conn = lock_conn!(db.conn);
+        let usage: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), SUM(input_tokens), SUM(cache_read_tokens), SUM(output_tokens)
+             FROM proxy_request_logs WHERE session_id = ?1",
+            [CHILD_A_ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(usage, (3, 115, 60, 12));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_owned_legacy_fork_recovers_from_active_idle_parent() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let db = Database::memory()?;
+        let (parent, child) = owned_legacy_fork_fixture(dir.path());
+        let files = [parent.as_path(), child.as_path()];
+
+        let result = sync_test_file(&db, &child, &files)?;
+        assert_eq!(
+            (result.imported, result.skipped, result.deferred),
+            (1, 2, false)
+        );
+        let mut usage = token_usage_record_json("resp_append", 25, 15, 3, "2026-07-10T03:00:22Z");
+        usage["payload"]["thread_id"] = serde_json::json!(CHILD_A_ID);
+        usage["payload"]["session_id"] = serde_json::json!(CHILD_A_ID);
+        append_jsonl_line(&child, usage);
+        append_jsonl_line(
+            &child,
+            token_count_with_last_at([275, 140, 28], [25, 15, 3], "2026-07-10T03:00:22Z"),
+        );
+        assert_eq!(sync_test_file(&db, &child, &files)?.imported, 1);
+        assert_eq!(imported_usage(&db)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_owned_legacy_fork_rejects_unverified_request_identity() -> Result<(), AppError> {
+        for case in [
+            "missing_record",
+            "foreign_live_owner",
+            "forged_replay_response",
+            "replay_usage_mismatch",
+            "conflicting_session",
+        ] {
+            clear_codex_replay_caches();
+            let dir = tempdir().unwrap();
+            let db = Database::memory()?;
+            let (parent, child) = owned_legacy_fork_fixture(dir.path());
+            let mut records = fs::read_to_string(&child)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let positions = records
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (v["type"] == "token_usage_record").then_some(i))
+                .collect::<Vec<_>>();
+            let first = positions[0];
+            let last = positions[2];
+            match case {
+                "missing_record" => {
+                    records.remove(last);
+                }
+                "foreign_live_owner" => {
+                    records[last]["payload"]["thread_id"] = serde_json::json!(CHILD_B_ID);
+                    records[last]["payload"]["session_id"] = serde_json::json!(CHILD_B_ID);
+                }
+                "forged_replay_response" => {
+                    records[first]["payload"]["response_id"] = serde_json::json!("resp_unknown");
+                }
+                "replay_usage_mismatch" => {
+                    records[first]["payload"]["usage"]["input_tokens"] = serde_json::json!(999);
+                }
+                "conflicting_session" => {
+                    records[last]["payload"]["session_id"] = serde_json::json!(CHILD_B_ID);
+                }
+                _ => unreachable!(),
+            }
+            write_jsonl(&child, &records);
+            let result = sync_test_file(&db, &child, &[&parent, &child])?;
+            assert!(result.deferred, "{case}");
+            assert!(imported_usage(&db)?.is_empty(), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_archived_legacy_idle_fork_rejects_unverified_parent_and_ambiguous_replay(
+    ) -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let (parent, child) = archived_legacy_fork_fixture(dir.path());
+        // Adding a live copy alongside archive must keep timestamp guard active
+        let live_dir = dir.path().join("sessions");
+        fs::create_dir_all(&live_dir).unwrap();
+        let live_copy = rollout_path(&live_dir, PARENT_ID);
+        fs::copy(&parent, &live_copy).unwrap();
+        let result = sync_test_file(&db, &child, &[&parent, &live_copy, &child])?;
+        assert!(result.deferred);
+        assert!(imported_usage(&db)?.is_empty());
+
+        // Parent file stamp captures metadata and matches unchanged file
+        let stamp_a = ParentFileStamp::from_path(&parent).expect("parent stamp");
+        let stamp_b = ParentFileStamp::from_path(&parent).expect("parent stamp again");
+        assert_eq!(stamp_a, stamp_b);
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::security_limits::{
@@ -97,6 +98,88 @@ pub(crate) fn parse_sqlite_source(source: &str) -> Option<(PathBuf, String)> {
     Some((db_path, session_id))
 }
 
+fn sqlite_table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Read the V1→V2 migration cutoff timestamp (`migration.v1-v2`) from the `kv` table.
+/// Returns the marker timestamp iff `phase == "completed"`, otherwise `0` so interrupted
+/// migrations do not hide unmigrated V1 sessions.
+/// Adapted from farion1231/cc-switch 3a7495bf (MIT).
+fn get_v2_migration_cutoff_ts(conn: &Connection) -> i64 {
+    if !sqlite_table_exists(conn, "kv") {
+        return 0;
+    }
+    let row = conn
+        .query_row(
+            "SELECT value, max(coalesce(time_created, 0), coalesce(time_updated, 0)) \
+             FROM kv WHERE key = 'migration.v1-v2'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match row {
+        Some((value, ts)) => {
+            let is_completed = serde_json::from_str::<Value>(&value)
+                .ok()
+                .and_then(|v| {
+                    v.get("phase")
+                        .and_then(Value::as_str)
+                        .map(|p| p == "completed")
+                })
+                .unwrap_or(false);
+            if is_completed {
+                ts
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+fn parse_sqlite_session_row(
+    row: &rusqlite::Row<'_>,
+    db_display: &str,
+) -> rusqlite::Result<SessionMeta> {
+    let session_id: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let directory: String = row.get(2)?;
+    let created: i64 = row.get(3)?;
+    let updated: i64 = row.get(4)?;
+    let display_title = if title.is_empty() {
+        path_basename(&directory)
+    } else {
+        Some(title)
+    };
+    Ok(SessionMeta {
+        provider_id: PROVIDER_ID.to_string(),
+        session_id: session_id.clone(),
+        title: display_title.clone(),
+        summary: display_title,
+        project_dir: if directory.is_empty() {
+            None
+        } else {
+            Some(directory)
+        },
+        created_at: Some(created),
+        last_active_at: Some(updated),
+        source_path: Some(format!("sqlite:{db_display}:{session_id}")),
+        resume_command: super::utils::resume_command("opencode -s", &session_id),
+        archived: false,
+    })
+}
+
 fn scan_sessions_sqlite() -> Vec<SessionMeta> {
     let db_path = get_opencode_db_path();
     if !db_path.exists() {
@@ -111,52 +194,83 @@ fn scan_sessions_sqlite() -> Vec<SessionMeta> {
         Err(_) => return Vec::new(),
     };
 
+    let db_display = db_path.display().to_string();
+    if sqlite_table_exists(&conn, "session_v2") {
+        return scan_sessions_sqlite_v2(&conn, &db_display);
+    }
+
     let mut stmt = match conn.prepare(
-        "SELECT id, title, directory, time_created, time_updated FROM session ORDER BY time_updated DESC",
+        "SELECT id, COALESCE(title, ''), directory, time_created, time_updated \
+         FROM session ORDER BY time_updated DESC",
     ) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
 
-    let db_display = db_path.display().to_string();
-
-    let iter = match stmt.query_map([], |row| {
-        let session_id: String = row.get(0)?;
-        let title: String = row.get(1)?;
-        let directory: String = row.get(2)?;
-        let created: i64 = row.get(3)?;
-        let updated: i64 = row.get(4)?;
-        Ok((session_id, title, directory, created, updated))
-    }) {
+    let iter = match stmt.query_map([], |row| parse_sqlite_session_row(row, &db_display)) {
         Ok(rows) => rows,
         Err(_) => return Vec::new(),
     };
 
-    let mut sessions = Vec::new();
-    for row in iter.flatten() {
-        let (session_id, title, directory, created, updated) = row;
-        let display_title = if title.is_empty() {
-            path_basename(&directory)
-        } else {
-            Some(title)
-        };
-        sessions.push(SessionMeta {
-            provider_id: PROVIDER_ID.to_string(),
-            session_id: session_id.clone(),
-            title: display_title.clone(),
-            summary: display_title,
-            project_dir: if directory.is_empty() {
-                None
-            } else {
-                Some(directory)
-            },
-            created_at: Some(created),
-            last_active_at: Some(updated),
-            source_path: Some(format!("sqlite:{db_display}:{session_id}")),
-            resume_command: super::utils::resume_command("opencode -s", &session_id),
-            archived: false,
-        });
+    iter.flatten().collect()
+}
+
+/// Scan V2 (`session_v2`) sessions and merge newer/unmigrated V1 (`session`) rows
+/// in mixed V1/V2 databases.
+/// Adapted from farion1231/cc-switch 3a7495bf (MIT).
+fn scan_sessions_sqlite_v2(conn: &Connection, db_display: &str) -> Vec<SessionMeta> {
+    let mut sessions = match conn.prepare(
+        "SELECT id, COALESCE(title, ''), directory, time_created, time_updated \
+         FROM session_v2 ORDER BY time_updated DESC",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map([], |row| parse_sqlite_session_row(row, db_display))
+            .map(|rows| rows.flatten().collect::<Vec<_>>())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    if sqlite_table_exists(conn, "session") {
+        let cutoff_ts = get_v2_migration_cutoff_ts(conn);
+        if let Ok(mut v1_stmt) = conn.prepare(
+            "SELECT id, COALESCE(title, ''), directory, time_created, time_updated \
+             FROM session WHERE time_updated > ?1 ORDER BY time_updated DESC",
+        ) {
+            if let Ok(rows) =
+                v1_stmt.query_map([cutoff_ts], |row| parse_sqlite_session_row(row, db_display))
+            {
+                let mut session_index_by_id: HashMap<String, usize> = sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.session_id.clone(), i))
+                    .collect();
+
+                for v1_meta in rows.flatten() {
+                    if let Some(&idx) = session_index_by_id.get(&v1_meta.session_id) {
+                        if v1_meta.last_active_at > sessions[idx].last_active_at {
+                            let v2_title = sessions[idx].title.take();
+                            let v2_summary = sessions[idx].summary.take();
+                            let mut meta = v1_meta;
+                            if (meta.title.is_none()
+                                || meta.title
+                                    == path_basename(meta.project_dir.as_deref().unwrap_or("")))
+                                && v2_title.is_some()
+                            {
+                                meta.title = v2_title;
+                                meta.summary = v2_summary;
+                            }
+                            sessions[idx] = meta;
+                        }
+                    } else {
+                        session_index_by_id.insert(v1_meta.session_id.clone(), sessions.len());
+                        sessions.push(v1_meta);
+                    }
+                }
+                sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_at));
+            }
+        }
     }
+
     sessions
 }
 
@@ -249,7 +363,9 @@ pub fn ensure_sqlite_source_is_opencode_db(source: &str) -> Result<(), String> {
 }
 
 /// Load messages from the OpenCode SQLite database for a given source reference.
-/// Joins the `message` and `part` tables in memory to reconstruct full messages.
+/// Supports V1 (`message`/`part`), V2 (`session_message`), OpenCode 2.4 (`session_part`),
+/// and mixed V1/V2 databases (choosing whichever table holds newer message timestamps).
+/// Adapted from farion1231/cc-switch 4c9e5c3b, 3a7495bf (MIT).
 pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String> {
     let (db_path, session_id) = parse_sqlite_source(source)
         .ok_or_else(|| format!("Invalid SQLite source reference: {source}"))?;
@@ -260,6 +376,95 @@ pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String>
     )
     .map_err(|e| format!("Failed to open OpenCode database: {e}"))?;
 
+    if sqlite_table_exists(&conn, "session_v2") && sqlite_table_exists(&conn, "session_message") {
+        let in_session_v2: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
+                [&session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+
+        if in_session_v2 {
+            let prefer_v1 = if sqlite_table_exists(&conn, "message") {
+                let v1_msg_ts: Option<i64> = if sqlite_table_exists(&conn, "part") {
+                    conn.query_row(
+                        "SELECT MAX(ts) FROM ( \
+                             SELECT MAX(time_created) AS ts FROM message WHERE session_id = ?1 \
+                             UNION ALL \
+                             SELECT MAX(time_created) AS ts FROM part WHERE session_id = ?1 \
+                         )",
+                        [&session_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    conn.query_row(
+                        "SELECT MAX(time_created) FROM message WHERE session_id = ?1",
+                        [&session_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten()
+                };
+
+                let v2_msg_ts: Option<i64> = if sqlite_table_exists(&conn, "session_part") {
+                    conn.query_row(
+                        "SELECT MAX(ts) FROM ( \
+                             SELECT MAX(time_updated) AS ts FROM session_message WHERE session_id = ?1 \
+                             UNION ALL \
+                             SELECT MAX(time_created) AS ts FROM session_message WHERE session_id = ?1 \
+                             UNION ALL \
+                             SELECT MAX(time_updated) AS ts FROM session_part WHERE session_id = ?1 \
+                         )",
+                        [&session_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    conn.query_row(
+                        "SELECT MAX(ts) FROM ( \
+                             SELECT MAX(time_updated) AS ts FROM session_message WHERE session_id = ?1 \
+                             UNION ALL \
+                             SELECT MAX(time_created) AS ts FROM session_message WHERE session_id = ?1 \
+                         )",
+                        [&session_id],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten()
+                };
+
+                match (v1_msg_ts, v2_msg_ts) {
+                    (Some(v1), Some(v2)) => v1 > v2,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            return if prefer_v1 {
+                load_messages_sqlite_v1(&conn, &session_id)
+            } else {
+                load_messages_sqlite_v2(&conn, &session_id)
+            };
+        } else if sqlite_table_exists(&conn, "message") {
+            return load_messages_sqlite_v1(&conn, &session_id);
+        } else {
+            return load_messages_sqlite_v2(&conn, &session_id);
+        }
+    }
+
+    load_messages_sqlite_v1(&conn, &session_id)
+}
+
+fn load_messages_sqlite_v1(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<SessionMessage>, String> {
     let mut msg_stmt = conn
         .prepare(
             "SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created ASC",
@@ -267,7 +472,7 @@ pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String>
         .map_err(|e| format!("Failed to prepare message query: {e}"))?;
 
     let msg_rows = msg_stmt
-        .query_map([session_id.as_str()], |row| {
+        .query_map([session_id], |row| {
             let id: String = row.get(0)?;
             let ts: i64 = row.get(1)?;
             let data: String = row.get(2)?;
@@ -275,25 +480,26 @@ pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String>
         })
         .map_err(|e| format!("Failed to query messages: {e}"))?;
 
-    let mut part_stmt = conn
-        .prepare(
-            "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC",
-        )
-        .map_err(|e| format!("Failed to prepare part query: {e}"))?;
+    let mut parts_map: HashMap<String, Vec<String>> = HashMap::new();
+    if sqlite_table_exists(conn, "part") {
+        let mut part_stmt = conn
+            .prepare(
+                "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC",
+            )
+            .map_err(|e| format!("Failed to prepare part query: {e}"))?;
 
-    let part_rows = part_stmt
-        .query_map([session_id.as_str()], |row| {
-            let message_id: String = row.get(0)?;
-            let data: String = row.get(1)?;
-            Ok((message_id, data))
-        })
-        .map_err(|e| format!("Failed to query parts: {e}"))?;
+        let part_rows = part_stmt
+            .query_map([session_id], |row| {
+                let message_id: String = row.get(0)?;
+                let data: String = row.get(1)?;
+                Ok((message_id, data))
+            })
+            .map_err(|e| format!("Failed to query parts: {e}"))?;
 
-    let mut parts_map: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for part in part_rows.flatten() {
-        let (message_id, data) = part;
-        parts_map.entry(message_id).or_default().push(data);
+        for part in part_rows.flatten() {
+            let (message_id, data) = part;
+            parts_map.entry(message_id).or_default().push(data);
+        }
     }
 
     let mut messages = Vec::new();
@@ -329,6 +535,116 @@ pub fn load_messages_sqlite(source: &str) -> Result<Vec<SessionMessage>, String>
 
         messages.push(SessionMessage {
             role,
+            content,
+            ts: Some(ts),
+            truncated: false,
+            ..Default::default()
+        });
+    }
+
+    Ok(messages)
+}
+
+/// OpenCode 2.4+（迁移 `20261029002625_session_part`）把 assistant 的每个 part 拆成
+/// `session_part` 一行，主键 `(message_id, ordinal)`。旧库没有这张表时返回空表。
+/// Adapted from farion1231/cc-switch 4c9e5c3b (MIT).
+fn load_session_parts(conn: &Connection, session_id: &str) -> HashMap<String, Vec<Value>> {
+    let mut map: HashMap<String, Vec<Value>> = HashMap::new();
+    if !sqlite_table_exists(conn, "session_part") {
+        return map;
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT message_id, ordinal, type, data FROM session_part \
+         WHERE session_id = ?1 ORDER BY message_id ASC, ordinal ASC",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([session_id], |row| {
+        let message_id: String = row.get(0)?;
+        let _ordinal: i64 = row.get(1)?;
+        let part_type: String = row.get(2)?;
+        let data: String = row.get(3)?;
+        Ok((message_id, part_type, data))
+    }) else {
+        return map;
+    };
+    for (message_id, part_type, data) in rows.flatten() {
+        let Ok(mut part) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if let Value::Object(obj) = &mut part {
+            obj.insert("type".to_string(), Value::String(part_type));
+        }
+        map.entry(message_id).or_default().push(part);
+    }
+    map
+}
+
+/// Load OpenCode V2 (`session_message` + OpenCode 2.4 `session_part`) messages.
+/// Adapted from farion1231/cc-switch 4c9e5c3b (MIT).
+fn load_messages_sqlite_v2(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<SessionMessage>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, type, time_created, data FROM session_message \
+             WHERE session_id = ?1 ORDER BY seq ASC, time_created ASC",
+        )
+        .map_err(|e| format!("Failed to prepare V2 message query: {e}"))?;
+
+    let rows = stmt
+        .query_map([session_id], |row| {
+            let id: String = row.get(0)?;
+            let msg_type: String = row.get(1)?;
+            let ts: i64 = row.get(2)?;
+            let data: String = row.get(3)?;
+            Ok((id, msg_type, ts, data))
+        })
+        .map_err(|e| format!("Failed to query V2 messages: {e}"))?;
+
+    let mut split_parts = load_session_parts(conn, session_id);
+    let mut messages = Vec::new();
+    for (row_id, msg_type, ts, data) in rows.flatten() {
+        let Ok(msg_value) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+
+        let mut parts: Vec<Value> = match (
+            msg_type.as_str(),
+            msg_value.get("text").and_then(Value::as_str),
+            msg_value.get("content"),
+        ) {
+            (_, _, Some(Value::Array(items))) => items.clone(),
+            (_, Some(text), _) => vec![serde_json::json!({ "type": "text", "text": text })],
+            _ => Vec::new(),
+        };
+
+        // 2.4+ 的 assistant 行只剩空 `content: []`，parts 在 `session_part`；
+        // 先放拆出的 parts，再接旧版本写回的内联 content。
+        if msg_type == "assistant" {
+            if let Some(mut split) = split_parts.remove(&row_id) {
+                if matches!(msg_value.get("content"), Some(Value::Array(_))) {
+                    split.append(&mut parts);
+                }
+                parts = split;
+            }
+        }
+
+        let mut texts = Vec::new();
+        for part in &parts {
+            if let Some(text) = extract_part_text(part) {
+                texts.push(text);
+            }
+        }
+
+        let content = texts.join("\n");
+        if content.trim().is_empty() {
+            continue;
+        }
+
+        messages.push(SessionMessage {
+            role: msg_type,
             content,
             ts: Some(ts),
             truncated: false,
@@ -485,14 +801,41 @@ fn delete_session_copies(db_path: &Path, storage: &Path, session_id: &str) -> Re
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-    tx.execute("DELETE FROM part WHERE session_id = ?1", [session_id])
-        .map_err(|e| format!("Failed to delete OpenCode parts: {e}"))?;
-    tx.execute("DELETE FROM message WHERE session_id = ?1", [session_id])
-        .map_err(|e| format!("Failed to delete OpenCode messages: {e}"))?;
-
-    let deleted = tx
-        .execute("DELETE FROM session WHERE id = ?1", [session_id])
-        .map_err(|e| format!("Failed to delete OpenCode session: {e}"))?;
+    let mut deleted = 0usize;
+    if sqlite_table_exists(&tx, "part") {
+        tx.execute("DELETE FROM part WHERE session_id = ?1", [session_id])
+            .map_err(|e| format!("Failed to delete OpenCode parts: {e}"))?;
+    }
+    if sqlite_table_exists(&tx, "message") {
+        tx.execute("DELETE FROM message WHERE session_id = ?1", [session_id])
+            .map_err(|e| format!("Failed to delete OpenCode messages: {e}"))?;
+    }
+    if sqlite_table_exists(&tx, "session") {
+        deleted += tx
+            .execute("DELETE FROM session WHERE id = ?1", [session_id])
+            .map_err(|e| format!("Failed to delete OpenCode session: {e}"))?;
+    }
+    // Adapted from farion1231/cc-switch 4c9e5c3b (MIT): delete OpenCode V2/2.4 rows including session_part.
+    for child in [
+        "session_part",
+        "session_pending",
+        "session_inbox",
+        "instruction_entry",
+        "session_message",
+    ] {
+        if sqlite_table_exists(&tx, child) {
+            tx.execute(
+                &format!("DELETE FROM {child} WHERE session_id = ?1"),
+                [session_id],
+            )
+            .map_err(|e| format!("Failed to delete OpenCode {child}: {e}"))?;
+        }
+    }
+    if sqlite_table_exists(&tx, "session_v2") {
+        deleted += tx
+            .execute("DELETE FROM session_v2 WHERE id = ?1", [session_id])
+            .map_err(|e| format!("Failed to delete OpenCode V2 session: {e}"))?;
+    }
 
     let files_deleted = super::utils::delete_paths(storage, &paths)?;
 
@@ -1256,5 +1599,154 @@ mod tests {
                 1
             );
         }
+    }
+
+    fn create_sqlite_schema_v2(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                directory TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        )
+        .expect("create v2 schema");
+    }
+
+    fn create_sqlite_schema_session_part(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY(message_id, ordinal)
+            );",
+        )
+        .expect("create session_part schema");
+    }
+
+    #[test]
+    fn load_messages_sqlite_v2_reads_assistant_parts_from_session_part_and_deletes_them() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("opencode.db");
+        let storage = temp.path().join("storage");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema_v2(&conn);
+        create_sqlite_schema_session_part(&conn);
+
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('ses_p', 'Split parts', '/tmp/project-p', 1000, 5000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('msg_1', 'ses_p', 'user', 1, '{\"text\":\"Hello parts\"}', 1001, 1001)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('msg_2', 'ses_p', 'assistant', 2, '{\"content\":[]}', 1002, 1002)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('msg_2', 'ses_p', 1, 'text', NULL, 2001, 2001, '{\"text\":\"Answer from parts\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('msg_2', 'ses_p', 0, 'tool', NULL, 2000, 2000, '{\"tool\":\"bash\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('msg_3', 'ses_p', 'assistant', 3, '{\"content\":[{\"type\":\"text\",\"text\":\"inline tail\"}]}', 1003, 1003)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part VALUES ('msg_3', 'ses_p', 0, 'text', NULL, 2002, 2002, '{\"type\":\"text\",\"text\":\"split head\"}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let source = format!("sqlite:{}:ses_p", db_path.display());
+        let messages = load_messages_sqlite(&source).expect("load split-part messages");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "Hello parts");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].content, "[Tool: bash]\nAnswer from parts");
+        assert_eq!(messages[2].content, "split head\ninline tail");
+
+        assert!(delete_session_copies(&db_path, &storage, "ses_p").expect("delete v2 session"));
+        let conn = Connection::open(&db_path).expect("reopen");
+        let remaining_parts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_part WHERE session_id = 'ses_p'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_parts, 0);
+    }
+
+    #[test]
+    fn mixed_v1_v2_prefers_newer_message_timestamps_over_metadata_only_updates() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        create_sqlite_schema(&conn);
+        create_sqlite_schema_v2(&conn);
+
+        // V1 session has newer session.time_updated (3000) but older message (1000)
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_mix', 'V1 title', '/tmp/p', 1000, 3000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('msg_v1', 'ses_mix', 1000, '{\"role\":\"user\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_v1', 'ses_mix', 'msg_v1', 1000, '{\"type\":\"text\",\"text\":\"Old V1\"}')",
+            [],
+        )
+        .unwrap();
+
+        // V2 session has newer message (2000)
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('ses_mix', 'V2 title', '/tmp/p', 1000, 2000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('msg_v2', 'ses_mix', 'user', 1, '{\"text\":\"Newer V2\"}', 2000, 2000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let source = format!("sqlite:{}:ses_mix", db_path.display());
+        let messages = load_messages_sqlite(&source).expect("load mixed");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Newer V2");
     }
 }

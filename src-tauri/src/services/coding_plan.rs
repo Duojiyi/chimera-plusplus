@@ -50,9 +50,15 @@ fn path_has_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+/// Kimi 新套餐的月总额度与月编程额度，分别展示，不能合并或当作周额度。
+/// Adapted from farion1231/cc-switch 4590893b (MIT).
+const TIER_KIMI_MONTHLY_TOTAL: &str = "kimi_monthly_total";
+const TIER_KIMI_MONTHLY_CODE: &str = "kimi_monthly_code";
+
 fn detect_provider(base_url: &str) -> Option<CodingPlanProvider> {
     let (host, path) = parse_https_coding_plan_url(base_url)?;
-    if host == "api.kimi.com" && path_has_prefix(&path, "/coding") {
+    // Adapted from farion1231/cc-switch 4590893b (MIT): support Kimi Global (api.kimi.ai/coding).
+    if (host == "api.kimi.com" || host == "api.kimi.ai") && path_has_prefix(&path, "/coding") {
         Some(CodingPlanProvider::Kimi)
     } else if host_is_or_subdomain(&host, "bigmodel.cn") {
         Some(CodingPlanProvider::ZhipuCn)
@@ -127,8 +133,18 @@ fn make_error(msg: String) -> SubscriptionQuota {
 
 // ── Kimi For Coding ─────────────────────────────────────────
 
-async fn query_kimi(api_key: &str) -> Result<SubscriptionQuota, String> {
-    query_kimi_at("https://api.kimi.com/coding/v1", api_key).await
+/// Resolve the Kimi quota API root from the user's configured `base_url`.
+/// Adapted from farion1231/cc-switch 4590893b (MIT).
+fn kimi_quota_base(base_url: &str) -> &'static str {
+    if parse_https_coding_plan_url(base_url).is_some_and(|(host, _)| host == "api.kimi.ai") {
+        "https://api.kimi.ai/coding/v1"
+    } else {
+        "https://api.kimi.com/coding/v1"
+    }
+}
+
+async fn query_kimi(base_url: &str, api_key: &str) -> Result<SubscriptionQuota, String> {
+    query_kimi_at(kimi_quota_base(base_url), api_key).await
 }
 
 pub(crate) async fn query_kimi_at(
@@ -226,6 +242,40 @@ pub(crate) async fn query_kimi_at(
             used_value_usd: None,
             max_value_usd: None,
         });
+    }
+
+    // Adapted from farion1231/cc-switch 4590893b (MIT):
+    // 新套餐只有 usages 比例字段，月总额度与月编程额度是两个独立的桶。
+    // 旧计数字段存在时保留其结果，只补缺失的档位。
+    if let Some(usages) = body.get("usages") {
+        for (field, name) in [
+            ("limit_5h", TIER_FIVE_HOUR),
+            ("limit_7d", TIER_WEEKLY_LIMIT),
+            ("limit_month_total", TIER_KIMI_MONTHLY_TOTAL),
+            ("limit_month_code", TIER_KIMI_MONTHLY_CODE),
+        ] {
+            if tiers.iter().any(|tier| tier.name == name) {
+                continue;
+            }
+            let Some(entry) = usages.get(field) else {
+                continue;
+            };
+            let Some(utilization) = entry
+                .get("used_ratio")
+                .and_then(parse_f64)
+                .map(|ratio| ratio * 100.0)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+            else {
+                continue;
+            };
+            tiers.push(QuotaTier {
+                name: name.to_string(),
+                utilization,
+                resets_at: entry.get("reset_time").and_then(extract_reset_time),
+                used_value_usd: None,
+                max_value_usd: None,
+            });
+        }
     }
 
     Ok(SubscriptionQuota {
@@ -1373,7 +1423,7 @@ pub async fn get_coding_plan_quota(
     }
 
     match provider {
-        CodingPlanProvider::Kimi => query_kimi(api_key).await,
+        CodingPlanProvider::Kimi => query_kimi(base_url, api_key).await,
         CodingPlanProvider::ZhipuCn => query_zhipu(true, api_key).await,
         CodingPlanProvider::ZhipuEn => query_zhipu(false, api_key).await,
         CodingPlanProvider::MiniMaxCn => query_minimax(api_key, true).await,
@@ -2023,6 +2073,76 @@ mod tests {
         assert!(detect_provider("https://open.bigmodel.cn:8443/api/paas/v4").is_none());
         assert!(detect_provider("https://zenmux.ai/api/quota").is_some());
         assert!(detect_provider("https://api.zenmux.ai/v1/quota").is_some());
+    }
+
+    #[test]
+    fn kimi_detects_cn_and_global_hosts_and_normalizes_quota_base() {
+        for base_url in [
+            "https://api.kimi.com/coding/",
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding",
+            "https://api.kimi.ai/coding/",
+            "https://api.kimi.ai/coding/v1",
+            "HTTPS://API.KIMI.AI/CODING/v1",
+        ] {
+            assert!(
+                matches!(
+                    detect_provider(base_url),
+                    Some(super::CodingPlanProvider::Kimi)
+                ),
+                "{base_url} must detect as Kimi"
+            );
+        }
+        assert!(detect_provider("https://api.kimi.ai.evil.example/coding").is_none());
+        assert!(detect_provider("https://api.kimi.com.evil.example/coding").is_none());
+
+        for base_url in [
+            "https://api.kimi.ai/coding",
+            "https://api.kimi.ai/coding/",
+            "HTTPS://API.KIMI.AI.:443/CODING/v1",
+        ] {
+            assert_eq!(
+                super::kimi_quota_base(base_url),
+                "https://api.kimi.ai/coding/v1"
+            );
+        }
+        for base_url in [
+            "https://api.kimi.com/coding",
+            "https://api.kimi.com/coding/",
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.com/coding/v1?region=api.kimi.ai",
+        ] {
+            assert_eq!(
+                super::kimi_quota_base(base_url),
+                "https://api.kimi.com/coding/v1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_global_monthly_and_ratio_tiers_parse_accurately() {
+        ensure_no_proxy_for_loopback();
+        let body = json!({
+            "limits": [{"detail": {"limit": "100", "remaining": "77",
+                "resetTime": "2030-01-01T05:00:00Z"}}],
+            "usages": {
+                "limit_5h": {"used_ratio": 0.23, "reset_time": "2030-01-01T05:00:00Z"},
+                "limit_month_total": {"used_ratio": 0.4, "reset_time": "2030-02-01T00:00:00Z"},
+                "limit_month_code": {"used_ratio": 0.35, "reset_time": "2030-02-01T00:00:00Z"}
+            }
+        });
+        let (base, handle) = spawn_once_server(Some(http_response("200 OK", &body.to_string())));
+        let quota = super::query_kimi_at(&base, "test-key").await.unwrap();
+        handle.join().unwrap();
+
+        assert!(quota.success);
+        assert_eq!(quota.tiers.len(), 3);
+        assert_eq!(quota.tiers[0].name, TIER_FIVE_HOUR);
+        assert!((quota.tiers[0].utilization - 23.0).abs() < 1e-9);
+        assert_eq!(quota.tiers[1].name, super::TIER_KIMI_MONTHLY_TOTAL);
+        assert!((quota.tiers[1].utilization - 40.0).abs() < 1e-9);
+        assert_eq!(quota.tiers[2].name, super::TIER_KIMI_MONTHLY_CODE);
+        assert!((quota.tiers[2].utilization - 35.0).abs() < 1e-9);
     }
 
     /// 测试进程内可能有其他用例临时 set_var HTTP_PROXY（http_client 的

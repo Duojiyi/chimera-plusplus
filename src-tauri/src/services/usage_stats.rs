@@ -1073,9 +1073,11 @@ impl Database {
 
             let effective_filter = effective_usage_log_filter(&conn, "l")?;
             let fresh_input = fresh_input_sql("l");
+            // Fold an inclusive end on an hour boundary into the last bucket before summing.
+            // Adapted from farion1231/cc-switch 007e9f03 (MIT)
             let sql = format!(
                 "SELECT
-                    CAST((l.created_at - ?1) / ?3 AS INTEGER) as bucket_idx,
+                    MIN(CAST((l.created_at - ?1) / ?3 AS INTEGER), ?4) as bucket_idx,
                     COUNT(*) as request_count,
                     COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0) as total_cost,
                     COALESCE(SUM({fresh_input} + l.output_tokens), 0) as total_tokens,
@@ -1113,6 +1115,7 @@ impl Database {
                 Box::new(start_ts),
                 Box::new(end_ts),
                 Box::new(bucket_seconds),
+                Box::new(bucket_count - 1),
             ];
             all_params.extend(extra_params);
             let param_refs: Vec<&dyn rusqlite::ToSql> =
@@ -1927,7 +1930,7 @@ impl Database {
         // 这些行查价时能归一化命中新定价，却在筛选层被挡掉，导致导入定价后
         // 历史成本要等下次全量回填才更新。误纳无害——查不到价的行会被跳过。
         if let Some(model_id) = only_model_id {
-            let target = model_pricing_candidates(model_id);
+            let target = model_pricing_candidates_detailed(model_id);
             logs.retain(|log| log_pricing_scope_matches(log, &target));
         }
 
@@ -2177,7 +2180,11 @@ pub(crate) fn find_model_pricing_row(
 /// 精准回填的行筛选：log 的任一模型字段归一化后与目标模型的 candidates 相交，
 /// 或可按查价层的前缀规则命中目标，即视为相关。镜像 find_model_pricing_row 的
 /// 匹配语义，宁可误纳（后续查价会兜底）不可漏筛。
-fn log_pricing_scope_matches(log: &RequestLogDetail, target_candidates: &[String]) -> bool {
+// Adapted from farion1231/cc-switch 2565321b (MIT)
+fn log_pricing_scope_matches(
+    log: &RequestLogDetail,
+    target_candidates: &[PricingCandidate],
+) -> bool {
     [
         Some(log.model.as_str()),
         log.request_model.as_deref(),
@@ -2186,15 +2193,19 @@ fn log_pricing_scope_matches(log: &RequestLogDetail, target_candidates: &[String
     .into_iter()
     .flatten()
     .any(|field| {
-        model_pricing_candidates(field).iter().any(|candidate| {
-            target_candidates.iter().any(|target| {
-                target == candidate
-                    || (should_try_pricing_prefix_match(candidate)
-                        && target
-                            .strip_prefix(candidate.as_str())
-                            .is_some_and(|rest| rest.starts_with('-')))
+        model_pricing_candidates_detailed(field)
+            .iter()
+            .any(|candidate| {
+                target_candidates.iter().any(|target| {
+                    target.model_id == candidate.model_id
+                        || (candidate.allow_prefix_match
+                            && should_try_pricing_prefix_match(&candidate.model_id)
+                            && target
+                                .model_id
+                                .strip_prefix(candidate.model_id.as_str())
+                                .is_some_and(|rest| rest.starts_with('-')))
+                })
             })
-        })
     })
 }
 
@@ -2256,6 +2267,7 @@ fn query_model_pricing_prefix(
     .map_err(|e| AppError::Database(format!("查询模型前缀定价失败: {e}")))
 }
 
+#[allow(dead_code)]
 fn model_pricing_candidates(model_id: &str) -> Vec<String> {
     model_pricing_candidates_detailed(model_id)
         .into_iter()
@@ -2540,6 +2552,7 @@ fn strip_reasoning_effort_suffix(model_id: &str) -> Option<String> {
     None
 }
 
+// Adapted from farion1231/cc-switch 2565321b (MIT)
 fn strip_gemini_flash_tiered_suffix(model_id: &str) -> Option<String> {
     let version = model_id
         .strip_prefix("gemini-")?
@@ -2551,6 +2564,7 @@ fn strip_gemini_flash_tiered_suffix(model_id: &str) -> Option<String> {
     .then(|| format!("gemini-{version}-flash"))
 }
 
+// Adapted from farion1231/cc-switch 56c8945f (MIT)
 fn strip_claude_thinking_suffix(model_id: &str) -> Option<String> {
     if !model_id.starts_with("claude-")
         || strip_claude_desktop_non_anthropic_prefix(model_id).is_some()
@@ -5115,6 +5129,184 @@ mod tests {
         let result = find_model_pricing_row(&conn, "unknown-model-123")?;
         assert!(result.is_none(), "不应该匹配不存在的模型");
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_claude_thinking_pricing_matches_base_model() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        let opus = find_model_pricing_row(&conn, "claude-opus-4-6")?;
+        let sonnet = find_model_pricing_row(&conn, "claude-sonnet-4-6")?;
+        assert!(opus.is_some() && sonnet.is_some());
+        for model in [
+            "claude-opus-4.6-thinking",
+            "claude-opus-4-6-thinking",
+            "models/claude-opus-4.6-thinking",
+            "anthropic.claude-opus-4-6-thinking",
+        ] {
+            assert_eq!(find_model_pricing_row(&conn, model)?, opus, "{model}");
+        }
+        for model in ["claude-sonnet-4.6-thinking", "claude-sonnet-4-6-thinking"] {
+            assert_eq!(find_model_pricing_row(&conn, model)?, sonnet, "{model}");
+        }
+
+        // Other `-thinking` models are separately priced; never strip them to a base ID.
+        let kimi_thinking = query_model_pricing_exact(&conn, "kimi-k2-thinking")?;
+        assert!(kimi_thinking.is_some());
+        assert_ne!(kimi_thinking, query_model_pricing_exact(&conn, "kimi-k2")?);
+        for model in ["kimi-k2-thinking", "claude-kimi-k2-thinking"] {
+            assert_eq!(
+                find_model_pricing_row(&conn, model)?,
+                kimi_thinking,
+                "{model}"
+            );
+        }
+        assert_eq!(
+            strip_claude_thinking_suffix("claude-kimi-k2-thinking"),
+            None
+        );
+        assert_eq!(strip_claude_thinking_suffix("claude-thinking"), None);
+
+        // An exact custom thinking price still wins over the base estimate.
+        conn.execute(
+            "INSERT INTO model_pricing VALUES ('claude-opus-4-6-thinking',
+             'Custom Opus 4.6 Thinking', '9', '45', '0.9', '11.25')",
+            [],
+        )?;
+        assert_eq!(
+            find_model_pricing_row(&conn, "claude-opus-4.6-thinking")?,
+            Some(("9".into(), "45".into(), "0.9".into(), "11.25".into()))
+        );
+
+        // Unknown Claude versions stay unpriced instead of borrowing another family's price.
+        assert!(find_model_pricing_row(&conn, "claude-opus-9-9-thinking")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_claude_thinking_backfills_without_transcripts() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, model, cost) in [
+                ("thinking-history", "claude-opus-4.6-thinking", "0"),
+                ("already-priced", "claude-opus-4.6-thinking", "9"),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "agy",
+                    "_agy_session",
+                    model,
+                    "agy_session",
+                    1000,
+                    1_000_000,
+                    100_000,
+                    1_000_000,
+                    0,
+                    200,
+                    cost,
+                )?;
+            }
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model='Claude Opus 4.6 (Thinking)',
+                 input_token_semantics=?1",
+                [INPUT_TOKEN_SEMANTICS_FRESH],
+            )?;
+        }
+        assert_eq!(
+            db.backfill_missing_usage_costs_for_model("claude-opus-4-6")?,
+            1
+        );
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+        let conn = lock_conn!(db.conn);
+        let (model, req_model, total_cost): (String, String, String) = conn.query_row(
+            "SELECT model, request_model, total_cost_usd FROM proxy_request_logs
+             WHERE request_id='thinking-history'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(model, "claude-opus-4.6-thinking");
+        assert_eq!(req_model, "Claude Opus 4.6 (Thinking)");
+        assert!(total_cost.parse::<f64>().unwrap() > 0.0, "{total_cost}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_gemini_flash_tiered_pricing_and_scoped_backfill() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            let base_38 = find_model_pricing_row(&conn, "gemini-3.8-flash")?;
+            let base_37 = find_model_pricing_row(&conn, "gemini-3.7-flash")?;
+            assert!(base_38.is_some());
+            assert!(base_37.is_some());
+
+            for model in [
+                "gemini-3.8-flash-tiered",
+                "models/gemini-3.8-flash-tiered",
+                "google/GEMINI-3.8-FLASH-TIERED",
+                "google.gemini-3.8-flash-tiered:free",
+                "gemini-3.8-flash@tiered",
+                "gemini-3.8-flash-tiered-high",
+                "gemini-3.8-flash-tiered-2026-09-02",
+                "claude-gemini-3.8-flash-tiered",
+            ] {
+                assert_eq!(find_model_pricing_row(&conn, model)?, base_38, "{model}");
+            }
+            for model in ["gemini-3.7-flash-tiered", "models/gemini-3.7-flash-tiered"] {
+                assert_eq!(find_model_pricing_row(&conn, model)?, base_37, "{model}");
+            }
+
+            // Must not prefix-match sibling `-flash-lite` or `-preview` when base row is absent.
+            for model in [
+                "gemini-3.1-flash-tiered",
+                "models/gemini-3.1-flash-tiered",
+                "gemini-3-flash-tiered",
+                "gemini-3.1-pro-tiered",
+                "gemini-3.8-flash-n",
+            ] {
+                assert!(find_model_pricing_row(&conn, model)?.is_none(), "{model}");
+            }
+
+            for (id, model, cost) in [
+                ("browser-38", "gemini-3.8-flash-tiered", "0"),
+                ("unpriced-31", "gemini-3.1-flash-tiered", "0"),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "agy",
+                    "_agy_session",
+                    model,
+                    "agy_session",
+                    1000,
+                    1_000_000,
+                    100_000,
+                    1_000_000,
+                    0,
+                    200,
+                    cost,
+                )?;
+            }
+            conn.execute(
+                "UPDATE proxy_request_logs SET input_token_semantics=?1",
+                [INPUT_TOKEN_SEMANTICS_FRESH],
+            )?;
+        }
+
+        // Scoped Flash Lite update must NOT match `gemini-3.1-flash-tiered`
+        assert_eq!(
+            db.backfill_missing_usage_costs_for_model("gemini-3.1-flash-lite")?,
+            0
+        );
+        // Scoped base Flash update backfills `gemini-3.8-flash-tiered`
+        assert_eq!(
+            db.backfill_missing_usage_costs_for_model("gemini-3.8-flash")?,
+            1
+        );
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
         Ok(())
     }
 }

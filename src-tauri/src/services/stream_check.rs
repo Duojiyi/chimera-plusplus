@@ -175,10 +175,7 @@ impl StreamCheckService {
         match app_type {
             // 累加模式应用的 settings_config 结构与 Claude/Codex/Gemini 不同，
             // 不走 adapter，直接按各自约定提取 base_url。
-            AppType::OpenCode => {
-                let npm = Self::extract_opencode_npm(provider);
-                Self::resolve_opencode_base_url(provider, npm.as_deref())
-            }
+            AppType::OpenCode => Self::resolve_opencode_base_url(provider),
 
             AppType::Pi => crate::pi_config::provider_base_url(&provider.settings_config),
 
@@ -288,51 +285,65 @@ impl StreamCheckService {
             .and_then(|meta| meta.custom_user_agent_header().ok().flatten())
     }
 
-    /// OpenCode: `{ npm, options: { baseURL, apiKey }, ... }`
+    /// OpenCode V1: `{ npm, options: { baseURL, apiKey }, ... }`；
+    /// V2（原生）: `{ package, settings: { baseURL, apiKey }, ... }`。
     ///
-    /// 用户未显式填 `options.baseURL` 时，按 `npm`（AI SDK 包）回退到包自带默认端点。
-    /// `@ai-sdk/openai-compatible` 无默认端点，必须显式填。
-    fn resolve_opencode_base_url(
-        provider: &Provider,
-        npm: Option<&str>,
-    ) -> Result<String, AppError> {
-        if let Some(explicit) = Self::extract_opencode_base_url(provider) {
-            return Ok(explicit);
+    /// 按内容推断 V2/V1 顺序优先读对应格式字段并回退到另一种格式；用户未显式填地址时，
+    /// 按 SDK 包回退到包自带默认端点（openai-compatible 无默认端点，必须显式填）。
+    /// Adapted from farion1231/cc-switch ed494fbc (MIT).
+    fn resolve_opencode_base_url(provider: &Provider) -> Result<String, AppError> {
+        let settings = &provider.settings_config;
+        let is_v2 = settings.get("package").is_some()
+            || settings.get("settings").is_some()
+            || settings.pointer("/settings/baseURL").is_some();
+        let (url_pointers, package_pointers) = if is_v2 {
+            (
+                ["/settings/baseURL", "/options/baseURL"],
+                ["/package", "/npm"],
+            )
+        } else {
+            (
+                ["/options/baseURL", "/settings/baseURL"],
+                ["/npm", "/package"],
+            )
+        };
+        let first_str = |pointers: [&str; 2]| {
+            pointers.into_iter().find_map(|pointer| {
+                settings
+                    .pointer(pointer)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        };
+
+        if let Some(explicit) = first_str(url_pointers) {
+            return Ok(explicit.to_string());
         }
 
-        let fallback = match npm {
-            Some("@ai-sdk/openai") => Some("https://api.openai.com/v1"),
-            Some("@ai-sdk/anthropic") => Some("https://api.anthropic.com"),
-            Some("@ai-sdk/google") => Some("https://generativelanguage.googleapis.com"),
+        let fallback = match first_str(package_pointers) {
+            Some(
+                "@ai-sdk/openai"
+                | "@opencode/ai/providers/openai"
+                | "@opencode/ai/providers/openai/chat"
+                | "@opencode/ai/providers/openai/responses",
+            ) => Some("https://api.openai.com/v1"),
+            Some("@ai-sdk/anthropic" | "@opencode/ai/providers/anthropic") => {
+                Some("https://api.anthropic.com")
+            }
+            Some("@ai-sdk/google" | "@opencode/ai/providers/google") => {
+                Some("https://generativelanguage.googleapis.com")
+            }
             _ => None,
         };
 
         fallback.map(|s| s.to_string()).ok_or_else(|| {
             AppError::localized(
                 "opencode_base_url_missing",
-                "OpenCode 供应商缺少 options.baseURL，且当前 SDK 包没有默认端点",
-                "OpenCode provider is missing `options.baseURL` and the SDK package has no default endpoint",
+                "OpenCode 供应商缺少 baseURL（V1 为 options.baseURL，V2 为 settings.baseURL），且当前 SDK 包没有默认端点",
+                "OpenCode provider is missing a base URL (`options.baseURL` in V1, `settings.baseURL` in V2) and the SDK package has no default endpoint",
             )
         })
-    }
-
-    fn extract_opencode_base_url(provider: &Provider) -> Option<String> {
-        provider
-            .settings_config
-            .get("options")
-            .and_then(|v| v.get("baseURL"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    fn extract_opencode_npm(provider: &Provider) -> Option<String> {
-        provider
-            .settings_config
-            .get("npm")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
     }
 }
 
@@ -425,8 +436,7 @@ mod tests {
             "options": { "baseURL": "https://proxy.local/v1", "apiKey": "k" },
             "models": {},
         }));
-        let resolved =
-            StreamCheckService::resolve_opencode_base_url(&p, Some("@ai-sdk/openai")).unwrap();
+        let resolved = StreamCheckService::resolve_opencode_base_url(&p).unwrap();
         assert_eq!(resolved, "https://proxy.local/v1");
     }
 
@@ -437,8 +447,7 @@ mod tests {
             "options": { "apiKey": "k" },
             "models": {},
         }));
-        let resolved =
-            StreamCheckService::resolve_opencode_base_url(&p, Some("@ai-sdk/anthropic")).unwrap();
+        let resolved = StreamCheckService::resolve_opencode_base_url(&p).unwrap();
         assert_eq!(resolved, "https://api.anthropic.com");
     }
 
@@ -449,9 +458,54 @@ mod tests {
             "options": { "apiKey": "k" },
             "models": {},
         }));
-        let result =
-            StreamCheckService::resolve_opencode_base_url(&p, Some("@ai-sdk/openai-compatible"));
+        let result = StreamCheckService::resolve_opencode_base_url(&p);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_resolve_opencode_base_url_supports_v2_settings_and_packages() {
+        let v2 = make_provider(serde_json::json!({
+            "name": "SGLang",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": { "baseURL": "http://10.0.0.1/v1", "apiKey": "EMPTY" },
+            "models": { "m": { "modelID": "m" } },
+        }));
+        assert_eq!(
+            StreamCheckService::resolve_opencode_base_url(&v2).unwrap(),
+            "http://10.0.0.1/v1"
+        );
+
+        let v2_anthropic = make_provider(serde_json::json!({
+            "package": "@opencode/ai/providers/anthropic",
+            "settings": { "apiKey": "k" },
+        }));
+        assert_eq!(
+            StreamCheckService::resolve_opencode_base_url(&v2_anthropic).unwrap(),
+            "https://api.anthropic.com"
+        );
+
+        let v2_openai = make_provider(serde_json::json!({
+            "package": "@opencode/ai/providers/openai/responses",
+        }));
+        assert_eq!(
+            StreamCheckService::resolve_opencode_base_url(&v2_openai).unwrap(),
+            "https://api.openai.com/v1"
+        );
+
+        let v2_fallback = make_provider(serde_json::json!({
+            "package": "@opencode/ai/providers/openai-compatible",
+            "options": { "baseURL": "https://legacy.example/v1" },
+        }));
+        assert_eq!(
+            StreamCheckService::resolve_opencode_base_url(&v2_fallback).unwrap(),
+            "https://legacy.example/v1"
+        );
+
+        let v2_missing = make_provider(serde_json::json!({
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": { "apiKey": "k" },
+        }));
+        assert!(StreamCheckService::resolve_opencode_base_url(&v2_missing).is_err());
     }
 
     #[test]

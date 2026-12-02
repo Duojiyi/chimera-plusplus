@@ -41,6 +41,45 @@ struct ModelEntry {
     #[serde(alias = "slug")]
     id: String,
     owned_by: Option<String>,
+    /// new-api 系中转站给每个模型标的接口类型，主类型排第一位，如
+    /// `["image-generation", "gemini", "openai"]`。收成 `Value`：形状对不上时
+    /// 只当没有这个字段，不连累整个响应解析失败。
+    /// Adapted from farion1231/cc-switch 9f6bd577 (MIT).
+    #[serde(default)]
+    supported_endpoint_types: Option<serde_json::Value>,
+}
+
+/// new-api 的非对话接口类型：图片、视频、向量、重排、语音合成/转写。
+/// Adapted from farion1231/cc-switch 9f6bd577 (MIT).
+const NON_CHAT_ENDPOINT_TYPES: &[&str] = &[
+    "image-generation",
+    "openai-video",
+    "embeddings",
+    "jina-rerank",
+    "audio-speech",
+    "audio-transcription",
+    "tts",
+    "asr",
+];
+
+/// 主接口类型（第一位）是图片 / 视频 / 向量 / 重排 / 语音的模型选进编程客户端只会
+/// 每条消息都失败，获取模型列表时直接滤掉。没有这个字段、形状不对、
+/// 或主类型不认识的一律保留，不改变其他供应商的行为。
+/// Adapted from farion1231/cc-switch 9f6bd577 (MIT).
+fn is_non_chat_model(entry: &ModelEntry) -> bool {
+    let Some(serde_json::Value::Array(types)) = &entry.supported_endpoint_types else {
+        return false;
+    };
+    types
+        .first()
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| NON_CHAT_ENDPOINT_TYPES.contains(&t))
+}
+
+/// 兜底 User-Agent：reqwest 默认不发 UA，前置 Cloudflare/WAF 的端点对无 UA 请求一律 403。
+/// Adapted from farion1231/cc-switch 85eddc46 (MIT).
+fn default_model_fetch_user_agent() -> HeaderValue {
+    HeaderValue::from_static(concat!("Chimera-PlusPlus/", env!("CARGO_PKG_VERSION")))
 }
 
 /// `models[]` 条目对应的模型 id：`slug` 优先，回退 OpenAI 风格的 `id`，
@@ -134,9 +173,16 @@ impl UpstreamRequestHeaders {
     fn apply(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         // A custom `user-agent` header replaces the line's User-Agent setting,
         // as it does in the proxy (reqwest appends, so never send both).
+        // When neither custom headers nor provider UA specify User-Agent, send a
+        // Chimera-PlusPlus default UA so WAF/Cloudflare relays do not reject with 403.
+        // Adapted from farion1231/cc-switch 85eddc46 (MIT).
         let ua_overridden = self.extra.iter().any(|(name, _)| *name == USER_AGENT);
-        if let Some(ua) = self.user_agent.as_ref().filter(|_| !ua_overridden) {
-            request = request.header(USER_AGENT, ua.clone());
+        if !ua_overridden {
+            let ua = self
+                .user_agent
+                .clone()
+                .unwrap_or_else(default_model_fetch_user_agent);
+            request = request.header(USER_AGENT, ua);
         }
         for (name, value) in &self.extra {
             request = request.header(name.clone(), value.clone());
@@ -272,6 +318,7 @@ async fn fetch_models_unredacted(
             let mut models: Vec<FetchedModel> = match resp.data {
                 Some(data) => data
                     .into_iter()
+                    .filter(|m| !is_non_chat_model(m))
                     .map(|m| FetchedModel {
                         id: m.id,
                         owned_by: m.owned_by,
@@ -3651,5 +3698,65 @@ mod tests {
 
         append_response_chunk(&mut body, &[2_u8; 4], 64, "test response").unwrap();
         assert_eq!(body.len(), 64);
+    }
+
+    #[test]
+    fn non_chat_models_filtered_by_endpoint_types() {
+        let json = r#"{"data":[
+            {"id":"deepseek-flash","supported_endpoint_types":["openai"]},
+            {"id":"gemini-nano-banana-2.1","supported_endpoint_types":["image-generation","gemini","openai"]},
+            {"id":"dreamina-seedance-2-5-260628","supported_endpoint_types":["openai-video"]},
+            {"id":"text-embedding-3-small","supported_endpoint_types":["embeddings"]},
+            {"id":"jina-reranker-v2","supported_endpoint_types":["jina-rerank"]},
+            {"id":"tts-1","supported_endpoint_types":["audio-speech"]},
+            {"id":"whisper-1","supported_endpoint_types":["audio-transcription"]},
+            {"id":"claude-sonnet","supported_endpoint_types":["anthropic","openai"]},
+            {"id":"plain-model"},
+            {"id":"empty-types","supported_endpoint_types":[]},
+            {"id":"odd-shape","supported_endpoint_types":"image-generation"}
+        ]}"#;
+        let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+        let kept: Vec<String> = resp
+            .data
+            .unwrap()
+            .into_iter()
+            .filter(|m| !is_non_chat_model(m))
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "deepseek-flash",
+                "claude-sonnet",
+                "plain-model",
+                "empty-types",
+                "odd-shape"
+            ]
+        );
+    }
+
+    #[test]
+    fn default_model_fetch_ua_uses_chimera_branding_and_respects_overrides() {
+        let client = reqwest::Client::new();
+        let default_req = UpstreamRequestHeaders::default()
+            .apply(client.get("https://example.invalid/v1/models"))
+            .build()
+            .unwrap();
+        let ua = default_req
+            .headers()
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            ua.starts_with("Chimera-PlusPlus/"),
+            "expected Chimera-PlusPlus UA, got: {ua}"
+        );
+
+        let custom_ua = HeaderValue::from_static("my-agent/1.0");
+        let custom_req = UpstreamRequestHeaders::with_user_agent(Some(custom_ua))
+            .apply(client.get("https://example.invalid/v1/models"))
+            .build()
+            .unwrap();
+        assert_eq!(custom_req.headers()[USER_AGENT], "my-agent/1.0");
     }
 }

@@ -17,12 +17,49 @@ use crate::opencode_config::get_opencode_db_path;
 use crate::proxy::usage::calculator::CostCalculator;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    get_sync_state, metadata_modified_nanos, update_sync_state, SessionSyncResult,
+    load_sync_cursors, metadata_modified_nanos, update_sync_state, SessionSyncResult,
 };
 use crate::services::usage_stats::{find_model_pricing, should_skip_session_insert, DedupKey};
 use rust_decimal::Decimal;
+use std::collections::HashSet;
 use std::fs;
 use std::time::SystemTime;
+
+/// OpenCode 数据库的存储布局。
+///
+/// V1 使用 `session` / `message` 表；V2（OpenCode 2.x）把会话数据迁移到
+/// `session_v2` / `session_message`。迁移后继续运行 1.x 时，V1 也可能更新。
+/// Adapted from farion1231/cc-switch ad22d45a (MIT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenCodeSchema {
+    V1,
+    V2,
+    Mixed,
+}
+
+/// 两套完整的会话/消息表共存时同时读取，不能把残留 V2 表当作活跃版本。
+fn detect_schema(conn: &rusqlite::Connection) -> Result<OpenCodeSchema, AppError> {
+    if sqlite_table_exists(conn, "session_v2")? && sqlite_table_exists(conn, "session_message")? {
+        if sqlite_table_exists(conn, "session")? && sqlite_table_exists(conn, "message")? {
+            Ok(OpenCodeSchema::Mixed)
+        } else {
+            Ok(OpenCodeSchema::V2)
+        }
+    } else {
+        Ok(OpenCodeSchema::V1)
+    }
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool, AppError> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(|e| AppError::Database(format!("探测 OpenCode 表 {table} 失败: {e}")))?;
+    Ok(exists != 0)
+}
 
 /// 从 opencode message.data JSON 中提取的 token 和费用数据
 struct OpenCodeMessageData {
@@ -46,8 +83,13 @@ struct OpenCodeMessageQueryResult {
 
 /// 同步 OpenCode 使用数据
 pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    let db_path = get_opencode_db_path();
+    sync_opencode_usage_from_path(db, &get_opencode_db_path())
+}
 
+fn sync_opencode_usage_from_path(
+    db: &Database,
+    db_path: &std::path::Path,
+) -> Result<SessionSyncResult, AppError> {
     if !db_path.exists() {
         return Ok(SessionSyncResult {
             imported: 0,
@@ -65,7 +107,7 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     // opencode 的数据库运行在 WAL 模式：新提交先落在 -wal 文件里，
     // 主库文件只有在 checkpoint 时才更新。因此必须同时考虑 -wal 的
     // mtime，否则会在 checkpoint 之前漏掉刚写入的会话。
-    let metadata = fs::metadata(&db_path)
+    let metadata = fs::metadata(db_path)
         .map_err(|e| AppError::Config(format!("无法读取 opencode.db 元数据: {e}")))?;
     let mut file_modified = metadata_modified_nanos(&metadata);
 
@@ -74,7 +116,35 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
         file_modified = file_modified.max(metadata_modified_nanos(&wal_meta));
     }
 
-    let (last_modified, _last_offset) = get_sync_state(db, &db_path_str)?;
+    // 打开 opencode 的 SQLite 数据库（只读）
+    let opencode_conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
+    let schema = detect_schema(&opencode_conn)?;
+    let cursors = load_sync_cursors(db)?;
+
+    // Adapted from farion1231/cc-switch ad22d45a (MIT):
+    // 混合布局只统计起点之后更新的消息（毫秒，与 time_updated 同单位）：
+    // 不回填旧版本漏算的历史，也避免明细已汇总删除的旧消息被重新导入而重复计数。
+    // 必须在 mtime 提前返回之前固定，确保首次识别时就记下起点。
+    let mixed_cutoff_ms = if schema == OpenCodeSchema::Mixed {
+        let cutoff_key = format!("{db_path_str}:mixed-v1-v2-since");
+        match cursors.get(&cutoff_key) {
+            Some(cursor) => cursor.last_modified,
+            None => {
+                let cutoff_ms = match cursors.get(&db_path_str) {
+                    Some(cursor) if cursor.last_modified > 0 => cursor.last_modified / 1_000_000,
+                    _ => 0,
+                };
+                update_sync_state(db, &cutoff_key, cutoff_ms, 0)?;
+                cutoff_ms
+            }
+        }
+    } else {
+        0
+    };
+
+    let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
 
     // 文件未变化则跳过
     if file_modified <= last_modified {
@@ -88,11 +158,6 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
         });
     }
 
-    // 打开 opencode 的 SQLite 数据库（只读）
-    let opencode_conn =
-        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
-
     let mut result = SessionSyncResult {
         imported: 0,
         skipped: 0,
@@ -105,21 +170,24 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     let mut has_incomplete_sessions = false;
 
     // 查询所有会话
-    let sessions = query_sessions(&opencode_conn)?;
+    let sessions = query_sessions(&opencode_conn, schema)?;
 
     for (session_id, time_updated) in &sessions {
         // 检查会话是否需要重新同步
         let sync_key = format!("{db_path_str}:{session_id}");
-        let (sess_last_modified, _) = get_sync_state(db, &sync_key)?;
+        let sess_last_modified = cursors
+            .get(&sync_key)
+            .map_or(0, |c| c.last_modified)
+            .max(mixed_cutoff_ms);
         if *time_updated <= sess_last_modified {
-            continue; // 会话未更新，跳过
+            continue; // 会话未更新（或混合布局下起点之后未更新），跳过
         }
 
         let mut session_had_error = false;
 
         // 查询该会话的所有 assistant 消息
         let mut session_has_incomplete_usage = false;
-        match query_assistant_messages(&opencode_conn, session_id) {
+        match query_assistant_messages(&opencode_conn, schema, session_id, mixed_cutoff_ms) {
             Ok(query_result) => {
                 session_has_incomplete_usage = query_result.has_incomplete_usage;
                 for (message_id, msg_data) in &query_result.messages {
@@ -183,16 +251,35 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
 }
 
 /// 查询所有会话的 (id, sync_watermark)
-fn query_sessions(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>, AppError> {
+/// Adapted from farion1231/cc-switch ad22d45a (MIT).
+fn query_sessions(
+    conn: &rusqlite::Connection,
+    schema: OpenCodeSchema,
+) -> Result<Vec<(String, i64)>, AppError> {
+    let tables: &[(&str, &str)] = match schema {
+        OpenCodeSchema::V1 => &[("session", "message")],
+        OpenCodeSchema::V2 => &[("session_v2", "session_message")],
+        OpenCodeSchema::Mixed => &[("session_v2", "session_message"), ("session", "message")],
+    };
+    let queries = tables
+        .iter()
+        .map(|(sessions_table, messages_table)| {
+            format!(
+                "SELECT s.id,
+                 MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS sync_watermark
+          FROM {sessions_table} s
+          LEFT JOIN {messages_table} m ON m.session_id = s.id
+          GROUP BY s.id"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let sql = format!(
+        "SELECT id, MAX(sync_watermark) AS sync_watermark FROM ({queries})
+         GROUP BY id ORDER BY sync_watermark, id"
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT s.id,
-                    MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS sync_watermark
-             FROM session s
-             LEFT JOIN message m ON m.session_id = s.id
-             GROUP BY s.id
-             ORDER BY sync_watermark",
-        )
+        .prepare(&sql)
         .map_err(|e| AppError::Database(format!("准备会话查询失败: {e}")))?;
 
     let rows = stmt
@@ -209,34 +296,74 @@ fn query_sessions(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>, App
     Ok(sessions)
 }
 
-/// 查询某会话的已完成 assistant 消息，并标记是否还有未完成 usage 消息。
+/// 查询某会话的已完成计费消息（V1: assistant，V2: assistant + compaction），
+/// 并标记是否还有未完成 usage 消息。
+/// Adapted from farion1231/cc-switch ad22d45a (MIT).
 fn query_assistant_messages(
     conn: &rusqlite::Connection,
+    schema: OpenCodeSchema,
     session_id: &str,
+    mixed_cutoff_ms: i64,
 ) -> Result<OpenCodeMessageQueryResult, AppError> {
+    let sql = match schema {
+        OpenCodeSchema::V1 => {
+            "SELECT id, data, NULL AS type FROM message \
+             WHERE session_id = ?1 ORDER BY time_created"
+        }
+        OpenCodeSchema::V2 => {
+            "SELECT id, data, type FROM session_message \
+             WHERE session_id = ?1 AND type IN ('assistant', 'compaction') \
+             ORDER BY time_created"
+        }
+        OpenCodeSchema::Mixed => {
+            "SELECT id, data, type FROM (
+                 SELECT id, data, type, time_updated, 0 AS layout_priority
+                 FROM session_message
+                 WHERE session_id = ?1 AND type IN ('assistant', 'compaction')
+                   AND time_updated > ?2
+                 UNION ALL
+                 SELECT id, data, NULL AS type, time_updated, 1 AS layout_priority
+                 FROM message WHERE session_id = ?1 AND time_updated > ?2
+             ) ORDER BY time_updated DESC, layout_priority, id"
+        }
+    };
+    let params: &[&dyn rusqlite::ToSql] = match schema {
+        OpenCodeSchema::Mixed => &[&session_id, &mixed_cutoff_ms],
+        OpenCodeSchema::V1 | OpenCodeSchema::V2 => &[&session_id],
+    };
     let mut stmt = conn
-        .prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created")
+        .prepare(sql)
         .map_err(|e| AppError::Database(format!("准备消息查询失败: {e}")))?;
 
     let rows = stmt
-        .query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|e| AppError::Database(format!("查询消息失败: {e}")))?;
 
     let mut messages = Vec::new();
     let mut has_incomplete_usage = false;
+    let mut seen = HashSet::new();
     for row in rows {
-        let (message_id, data_json) =
+        let (message_id, data_json, message_type) =
             row.map_err(|e| AppError::Database(format!("读取消息行失败: {e}")))?;
+        if !seen.insert(message_id.clone()) {
+            continue;
+        }
 
-        // 只处理 assistant 消息
         let value: serde_json::Value = match serde_json::from_str(&data_json) {
             Ok(v) => v,
             Err(_) => continue,
         };
 
-        if value.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+        // V2 的 assistant 消息没有 role 字段（由 `type` 列标识），
+        // V1 消息仍按 data.role 过滤。
+        if message_type.is_none() && value.get("role").and_then(|r| r.as_str()) != Some("assistant")
+        {
             continue;
         }
 
@@ -245,8 +372,18 @@ fn query_assistant_messages(
             continue;
         }
 
-        // 跳过未完成的消息：进行中只有半截 token，且因 INSERT OR IGNORE 无法回填
-        if value.get("time").and_then(|t| t.get("completed")).is_none() {
+        // 跳过未完成的消息：进行中只有半截 token，且因 INSERT OR IGNORE 无法回填。
+        // V2 compaction 行用 status='completed'/'failed'（或 time.completed）表示终态。
+        let is_completed = if message_type.as_deref() == Some("compaction") {
+            value
+                .get("status")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| matches!(s, "completed" | "failed"))
+                || value.get("time").and_then(|t| t.get("completed")).is_some()
+        } else {
+            value.get("time").and_then(|t| t.get("completed")).is_some()
+        };
+        if !is_completed {
             has_incomplete_usage = true;
             continue;
         }
@@ -297,6 +434,7 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
 
     let model_id = value
         .get("modelID")
+        .or_else(|| value.pointer("/model/id"))
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
@@ -606,7 +744,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = query_assistant_messages(&conn, "s1").unwrap();
+        let result = query_assistant_messages(&conn, OpenCodeSchema::V1, "s1", 0).unwrap();
         // 只返回已完成（带 time.completed）的消息，半截的被跳过
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].0, "done");
@@ -630,7 +768,132 @@ mod tests {
         )
         .unwrap();
 
-        let sessions = query_sessions(&conn).unwrap();
+        let sessions = query_sessions(&conn, OpenCodeSchema::V1).unwrap();
         assert_eq!(sessions, vec![("s1".to_string(), 200)]);
+    }
+
+    fn mixed_database() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE message (
+                 id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                 time_updated INTEGER, data TEXT
+             );
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE session_message (
+                 id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                 time_created INTEGER, time_updated INTEGER, data TEXT
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn usage_message(input: u32, completed: bool) -> String {
+        let mut value = serde_json::json!({
+            "role": "assistant", "modelID": "test-model", "cost": 0.01,
+            "tokens": { "input": input, "output": 10 },
+            "time": { "created": 1000 }
+        });
+        if completed {
+            value["time"]["completed"] = serde_json::json!(2000);
+        }
+        value.to_string()
+    }
+
+    #[test]
+    fn test_detect_schema_handles_v1_v2_and_mixed() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE session (id TEXT); CREATE TABLE message (id TEXT);")
+            .unwrap();
+        assert_eq!(detect_schema(&conn).unwrap(), OpenCodeSchema::V1);
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT); CREATE TABLE session_message (id TEXT);",
+        )
+        .unwrap();
+        assert_eq!(detect_schema(&conn).unwrap(), OpenCodeSchema::Mixed);
+        conn.execute_batch("DROP TABLE session; DROP TABLE message;")
+            .unwrap();
+        assert_eq!(detect_schema(&conn).unwrap(), OpenCodeSchema::V2);
+    }
+
+    #[test]
+    fn test_mixed_messages_prefer_latest_and_handle_v2_compaction() {
+        let conn = mixed_database();
+        conn.execute(
+            "INSERT INTO message VALUES ('shared', 's1', 100, 400, ?1), ('v1-only', 's1', 100, 500, ?1)",
+            [usage_message(20, true)],
+        )
+        .unwrap();
+        let compaction = serde_json::json!({
+            "status": "completed", "tokens": {"input": 50, "output": 5},
+            "model": {"id": "test-model"}, "time": {"created": 100}
+        });
+        conn.execute(
+            "INSERT INTO session_message VALUES
+                 ('shared', 's1', 'assistant', 100, 200, ?1),
+                 ('c1', 's1', 'compaction', 100, 300, ?2)",
+            rusqlite::params![usage_message(30, false), compaction.to_string()],
+        )
+        .unwrap();
+
+        let result =
+            query_assistant_messages(&conn, detect_schema(&conn).unwrap(), "s1", 0).unwrap();
+        let by_id: std::collections::BTreeMap<_, _> = result
+            .messages
+            .iter()
+            .map(|(id, data)| (id.as_str(), data.input_tokens))
+            .collect();
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(by_id["shared"], 20);
+        assert_eq!(by_id["v1-only"], 20);
+        assert_eq!(by_id["c1"], 50);
+        assert!(!result.has_incomplete_usage);
+    }
+
+    #[test]
+    fn test_mixed_sync_respects_pinned_cutoff_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        {
+            let source = rusqlite::Connection::open(&path).unwrap();
+            source
+                .execute_batch(
+                    "CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+                     CREATE TABLE message (
+                         id TEXT PRIMARY KEY, session_id TEXT,
+                         time_created INTEGER, time_updated INTEGER, data TEXT
+                     );
+                     CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+                     CREATE TABLE session_message (
+                         id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                         time_created INTEGER, time_updated INTEGER, data TEXT
+                     );
+                     INSERT INTO session VALUES ('v1-old', 1699999000000);
+                     INSERT INTO session_v2 VALUES ('v2', 1700000001000);",
+                )
+                .unwrap();
+            source
+                .execute(
+                    "INSERT INTO message VALUES ('missed', 'v1-old', 100, 1699999000000, ?1)",
+                    [usage_message(20, true)],
+                )
+                .unwrap();
+            source
+                .execute(
+                    "INSERT INTO session_message VALUES ('between', 'v2', 'assistant', 100, 1700000001000, ?1)",
+                    [usage_message(20, true)],
+                )
+                .unwrap();
+        }
+
+        let db = Database::memory().unwrap();
+        let base = path.to_string_lossy();
+        update_sync_state(&db, &base, 1_700_000_000_000_000_000, 0).unwrap();
+
+        let result = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert_eq!(result.imported, 1);
+        assert!(result.errors.is_empty());
     }
 }

@@ -2,7 +2,12 @@
 //!
 //! Handles reading and writing live configuration files for Claude, Codex, and Gemini.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+#[cfg(not(test))]
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -182,10 +187,179 @@ pub(crate) fn sanitize_claude_settings_for_live(settings: &Value) -> Value {
     v
 }
 
+/// Claude Code protocol selector env keys that can be unset via `""` tombstones.
+/// Adapted from farion1231/cc-switch 9bc68243 (MIT).
+const CLAUDE_PROTOCOL_SELECTORS: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// Running Claude Code incrementally merges `settings.json`'s `env` into
+/// `process.env` (`Object.assign(process.env, env)`). Keys removed from the file
+/// stay alive in open sessions until explicitly blanked with `""` tombstones,
+/// then swept after `CLAUDE_TOMBSTONE_TTL`.
+/// Adapted from farion1231/cc-switch 9bc68243 (MIT).
+const CLAUDE_HOT_UNSET_ENV: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+
+/// Subset of Claude provider-exclusive env keys (including `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`)
+/// that open Claude Code sessions drop immediately when overwritten with `""` tombstones.
+/// Adapted from farion1231/cc-switch 9bc68243, cf341a8a (MIT).
+const CLAUDE_HOT_UNSET_EXCLUSIVE_ENV: &[&str] = &[
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
+    "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_DISABLE_ARTIFACT",
+    "CLAUDE_CODE_AUTO_MODE_SERVER",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+];
+
+#[cfg(not(test))]
+const CLAUDE_TOMBSTONE_TTL: Duration = Duration::from_secs(10);
+
+static CLAUDE_LIVE_WRITES: AtomicU64 = AtomicU64::new(0);
+static CLAUDE_NEXT_SWEEP: AtomicU64 = AtomicU64::new(0);
+static CLAUDE_SCHEDULED_SWEEPS: Mutex<Vec<(u64, ClaudeTombstoneSweep)>> = Mutex::new(Vec::new());
+
+struct ClaudeTombstoneSweep {
+    generation: u64,
+    path: PathBuf,
+    keys: Vec<String>,
+}
+
+fn is_claude_hot_unset_env(key: &str) -> bool {
+    CLAUDE_HOT_UNSET_ENV.contains(&key)
+        || CLAUDE_PROTOCOL_SELECTORS.contains(&key)
+        || CLAUDE_HOT_UNSET_EXCLUSIVE_ENV.contains(&key)
+}
+
+fn has_non_empty_env_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn claude_scheduled_sweeps() -> std::sync::MutexGuard<'static, Vec<(u64, ClaudeTombstoneSweep)>> {
+    CLAUDE_SCHEDULED_SWEEPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn sweep_claude_tombstones(sweep: &ClaudeTombstoneSweep) -> Result<(), AppError> {
+    if CLAUDE_LIVE_WRITES.load(Ordering::SeqCst) != sweep.generation {
+        return Ok(());
+    }
+    if !sweep.path.exists() {
+        return Ok(());
+    }
+    let mut live = read_json_file::<Value>(&sweep.path)?;
+    let Some(env) = live.get_mut("env").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for key in &sweep.keys {
+        if env.get(key.as_str()).and_then(Value::as_str) == Some("") {
+            env.remove(key.as_str());
+            changed = true;
+        }
+    }
+    if changed && CLAUDE_LIVE_WRITES.load(Ordering::SeqCst) == sweep.generation {
+        write_json_file(&sweep.path, &live)?;
+    }
+    Ok(())
+}
+
+fn schedule_claude_tombstone_sweep(path: PathBuf, generation: u64, keys: Vec<String>) {
+    let id = CLAUDE_NEXT_SWEEP.fetch_add(1, Ordering::SeqCst);
+    claude_scheduled_sweeps().push((
+        id,
+        ClaudeTombstoneSweep {
+            generation,
+            path,
+            keys,
+        },
+    ));
+    // In unit tests, skip background threads that could wake up into another test's temp dir.
+    #[cfg(not(test))]
+    {
+        let due = Instant::now() + CLAUDE_TOMBSTONE_TTL;
+        let spawned = std::thread::Builder::new()
+            .name("claude-tombstone-sweep".into())
+            .spawn(move || {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                let sweep = {
+                    let mut queue = claude_scheduled_sweeps();
+                    let Some(index) = queue.iter().position(|(queued, _)| *queued == id) else {
+                        return;
+                    };
+                    queue.remove(index).1
+                };
+                if let Err(error) = sweep_claude_tombstones(&sweep) {
+                    log::warn!("[Claude] 清理切换留下的空值墓碑失败: {error}");
+                }
+            });
+        if let Err(error) = spawned {
+            claude_scheduled_sweeps().retain(|(queued, _)| *queued != id);
+            log::warn!("[Claude] 无法安排空值墓碑清理线程: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+fn settle_claude_tombstones() -> Result<(), AppError> {
+    let sweeps: Vec<ClaudeTombstoneSweep> = std::mem::take(&mut *claude_scheduled_sweeps())
+        .into_iter()
+        .map(|(_, sweep)| sweep)
+        .collect();
+    for sweep in sweeps {
+        sweep_claude_tombstones(&sweep)?;
+    }
+    Ok(())
+}
+
 // Switching a route must not erase unrelated settings added by Claude itself
 // (plugins, permissions, hooks, etc.). Routing/auth fields must come solely from
 // the target provider, especially when returning to the official empty-env row.
-fn preserve_claude_local_settings(mut target: Value, existing: Value) -> Result<Value, AppError> {
+// Removed hot-unsettable provider env keys receive temporary `""` tombstones so
+// already-open Claude Code sessions immediately drop the previous provider.
+// Adapted from farion1231/cc-switch 9bc68243, cf341a8a (MIT).
+fn preserve_claude_local_settings_with_tombstones(
+    mut target: Value,
+    existing: Value,
+) -> Result<(Value, Vec<String>), AppError> {
     let target_object = target.as_object_mut().ok_or_else(|| {
         AppError::Config("Claude provider settings must be a JSON object".to_string())
     })?;
@@ -204,7 +378,43 @@ fn preserve_claude_local_settings(mut target: Value, existing: Value) -> Result<
             .entry(key.clone())
             .or_insert_with(|| value.clone());
     }
-    Ok(sanitize_claude_settings_for_live(&target))
+
+    let mut tombstones = Vec::new();
+    if let Some(existing_env) = existing_object.get("env").and_then(Value::as_object) {
+        let target_has_key = |key: &str| {
+            target_object
+                .get("env")
+                .and_then(Value::as_object)
+                .is_some_and(|env| env.contains_key(key))
+        };
+        for (key, value) in existing_env {
+            if is_claude_hot_unset_env(key)
+                && has_non_empty_env_value(value)
+                && !target_has_key(key)
+            {
+                tombstones.push(key.clone());
+            }
+        }
+        if !tombstones.is_empty() {
+            let env_entry = target_object
+                .entry("env".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(target_env) = env_entry.as_object_mut() {
+                for key in &tombstones {
+                    target_env.insert(key.clone(), Value::String(String::new()));
+                }
+            } else {
+                tombstones.clear();
+            }
+        }
+    }
+
+    Ok((sanitize_claude_settings_for_live(&target), tombstones))
+}
+
+#[cfg(test)]
+fn preserve_claude_local_settings(target: Value, existing: Value) -> Result<Value, AppError> {
+    preserve_claude_local_settings_with_tombstones(target, existing).map(|(settings, _)| settings)
 }
 
 pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppError> {
@@ -214,8 +424,41 @@ pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppEr
     } else {
         json!({})
     };
-    let settings = preserve_claude_local_settings(target.clone(), existing)?;
-    write_json_file(&path, &settings)
+    let (settings, mut tombstones) =
+        preserve_claude_local_settings_with_tombstones(target.clone(), existing)?;
+
+    // Carry forward any unswept tombstones for this path that the new target did not overwrite,
+    // so rapid consecutive switches never leave orphaned `""` entries behind.
+    let target_env_keys: HashSet<String> = target
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env| env.keys().cloned().collect())
+        .unwrap_or_default();
+    let carried: Vec<String> = {
+        let queue = claude_scheduled_sweeps();
+        let mut keys = Vec::new();
+        for (_, sweep) in queue.iter() {
+            if sweep.path == path {
+                for key in &sweep.keys {
+                    if !target_env_keys.contains(key)
+                        && !tombstones.contains(key)
+                        && !keys.contains(key)
+                    {
+                        keys.push(key.clone());
+                    }
+                }
+            }
+        }
+        keys
+    };
+    tombstones.extend(carried);
+
+    write_json_file(&path, &settings)?;
+    let generation = CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst) + 1;
+    if !tombstones.is_empty() {
+        schedule_claude_tombstone_sweep(path, generation, tombstones);
+    }
+    Ok(())
 }
 
 pub(crate) fn provider_exists_in_live_config(
@@ -977,6 +1220,29 @@ fn strip_injected_kimi_for_coding_context_defaults(settings: &mut Value, provide
     }
 }
 
+fn strip_unswept_claude_tombstones(settings: &mut Value, provider: &Provider) {
+    let provider_env = provider
+        .settings_config
+        .get("env")
+        .and_then(Value::as_object);
+    let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let doomed: Vec<String> = env
+        .iter()
+        .filter(|(key, value)| {
+            is_claude_hot_unset_env(key)
+                && value.as_str() == Some("")
+                && provider_env.and_then(|stored| stored.get(key.as_str()))
+                    != Some(&Value::String(String::new()))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in doomed {
+        env.remove(&key);
+    }
+}
+
 fn restore_live_settings_for_provider_backfill(
     app_type: &AppType,
     provider: &Provider,
@@ -986,6 +1252,7 @@ fn restore_live_settings_for_provider_backfill(
         let mut settings = live_settings;
         strip_injected_codex_oauth_context_defaults(&mut settings, provider);
         strip_injected_kimi_for_coding_context_defaults(&mut settings, provider);
+        strip_unswept_claude_tombstones(&mut settings, provider);
         return settings;
     }
     if matches!(app_type, AppType::GrokBuild) {
@@ -2352,18 +2619,112 @@ mod tests {
             "enabledPlugins": { "test-plugin": true },
             "permissions": { "allow": ["Read"] },
             "hooks": { "Stop": [] },
-            "env": { "ANTHROPIC_BASE_URL": "https://old.invalid", "ANTHROPIC_AUTH_TOKEN": "old" },
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://old.invalid",
+                "ANTHROPIC_AUTH_TOKEN": "old",
+                "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+                "AWS_REGION": "us-east-1",
+                "OPENROUTER_API_KEY": "sk-or-old"
+            },
             "model": "old-model", "apiKeyHelper": "old-helper", "apiKey": "old-secret",
             "api_format": "openai_chat"
         });
-        let result = preserve_claude_local_settings(json!({"env": {}}), existing.clone()).unwrap();
+        let (result, tombstones) =
+            preserve_claude_local_settings_with_tombstones(json!({"env": {}}), existing.clone())
+                .unwrap();
         for field in ["enabledPlugins", "permissions", "hooks"] {
             assert_eq!(result[field], existing[field]);
         }
-        assert_eq!(result["env"], json!({}));
+        assert_eq!(
+            result["env"],
+            json!({
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": ""
+            }),
+            "removed hot-unsettable routing/auth/exclusive keys receive empty-string tombstones; AWS/OPENROUTER are dropped"
+        );
+        assert!(tombstones.contains(&"ANTHROPIC_BASE_URL".to_string()));
+        assert!(tombstones.contains(&"ANTHROPIC_AUTH_TOKEN".to_string()));
+        assert!(tombstones.contains(&"CLAUDE_CODE_SUBAGENT_MODEL_FORCE".to_string()));
+        assert!(!tombstones.contains(&"AWS_REGION".to_string()));
+        assert!(!tombstones.contains(&"OPENROUTER_API_KEY".to_string()));
+        assert!(CLAUDE_HOT_UNSET_EXCLUSIVE_ENV.contains(&"CLAUDE_CODE_SUBAGENT_MODEL_FORCE"));
         for field in ["model", "apiKeyHelper", "apiKey", "api_format"] {
             assert!(result.get(field).is_none(), "{field}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claude_tombstone_write_sweep_and_backfill_roundtrip() {
+        let original = std::env::var_os("CC_SWITCH_TEST_HOME");
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("CC_SWITCH_TEST_HOME", temp.path());
+        let _ = crate::settings::reload_settings();
+        claude_scheduled_sweeps().clear();
+
+        let path = get_claude_settings_path();
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-old",
+                    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1",
+                    "CLAUDE_CODE_USE_BEDROCK": "1",
+                    "AWS_REGION": "us-east-1"
+                },
+                "permissions": { "allow": ["Read"] }
+            }),
+        )
+        .expect("seed live");
+
+        // Switch to official empty env: writes empty-string tombstones for hot-unset keys.
+        write_claude_provider_settings(&json!({ "env": {} })).expect("write official");
+        let live: Value = read_json_file(&path).expect("read live");
+        assert_eq!(
+            live["env"],
+            json!({
+                "ANTHROPIC_BASE_URL": "",
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "",
+                "CLAUDE_CODE_USE_BEDROCK": ""
+            })
+        );
+        assert_eq!(live["permissions"], json!({ "allow": ["Read"] }));
+
+        // Backfill before sweep must strip unswept tombstones so DB rows stay clean.
+        let official_provider = Provider::with_id(
+            "official".into(),
+            "Official".into(),
+            json!({ "env": {} }),
+            None,
+        );
+        let backfilled = restore_live_settings_for_provider_backfill(
+            &AppType::Claude,
+            &official_provider,
+            live.clone(),
+        );
+        assert_eq!(backfilled["env"], json!({}));
+
+        // User re-populates one key before sweep; sweep must preserve it and remove only empty tombstones.
+        let mut edited = live;
+        edited["env"]["ANTHROPIC_BASE_URL"] = json!("https://user.example");
+        write_json_file(&path, &edited).expect("write user edit");
+        settle_claude_tombstones().expect("sweep");
+
+        let after_sweep: Value = read_json_file(&path).expect("read after sweep");
+        assert_eq!(
+            after_sweep["env"],
+            json!({ "ANTHROPIC_BASE_URL": "https://user.example" })
+        );
+
+        match original {
+            Some(v) => std::env::set_var("CC_SWITCH_TEST_HOME", v),
+            None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+        }
+        let _ = crate::settings::reload_settings();
     }
 
     #[test]

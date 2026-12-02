@@ -871,9 +871,23 @@ impl ProviderService {
                         id,
                         variant.category,
                     )?;
-                    state.db.delete_provider(app_type.as_str(), id)?;
+                    // Adapted from farion1231/cc-switch 3002f088 (MIT):
+                    // Remove live OMO config before deleting the DB row; if DB deletion fails,
+                    // rewrite the live config from the still-current row on a best-effort basis.
                     if was_current {
                         crate::services::OmoService::delete_config_file(variant)?;
+                    }
+                    if let Err(err) = state.db.delete_provider(app_type.as_str(), id) {
+                        if was_current {
+                            if let Err(restore_err) =
+                                crate::services::OmoService::write_config_to_file(state, variant)
+                            {
+                                log::warn!(
+                                    "删除 OMO 供应商记录失败后写回配置也失败: {restore_err}"
+                                );
+                            }
+                        }
+                        return Err(err);
                     }
                     return Ok(());
                 }
@@ -939,14 +953,34 @@ impl ProviderService {
                     _ => None,
                 };
                 if let Some(variant) = omo_variant {
-                    state
+                    // Adapted from farion1231/cc-switch 9d2914ee (MIT):
+                    // Remove live OMO config before clearing the DB current pointer; if DB clear
+                    // fails, rewrite the live config from the still-current row on a best-effort basis.
+                    if state
                         .db
-                        .clear_omo_provider_current(app_type.as_str(), id, variant.category)?;
-                    let still_has_current = state
+                        .is_omo_provider_current(app_type.as_str(), id, variant.category)?
+                    {
+                        crate::services::OmoService::delete_config_file(variant)?;
+                        if let Err(err) = state.db.clear_omo_provider_current(
+                            app_type.as_str(),
+                            id,
+                            variant.category,
+                        ) {
+                            if let Err(restore_err) =
+                                crate::services::OmoService::write_config_to_file(state, variant)
+                            {
+                                log::warn!(
+                                    "{} 改库失败后写回配置也失败: {restore_err}",
+                                    variant.label
+                                );
+                            }
+                            return Err(err);
+                        }
+                    } else if state
                         .db
                         .get_current_omo_provider("opencode", variant.category)?
-                        .is_some();
-                    if still_has_current {
+                        .is_some()
+                    {
                         crate::services::OmoService::write_config_to_file(state, variant)?;
                     } else {
                         crate::services::OmoService::delete_config_file(variant)?;
@@ -1810,6 +1844,9 @@ impl ProviderService {
             "ANTHROPIC_DEFAULT_FABLE_MODEL",
             "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
             "CLAUDE_CODE_SUBAGENT_MODEL",
+            // Adapted from farion1231/cc-switch cf341a8a (MIT):
+            // Subagent force-model override is provider-exclusive and must not leak into shared snippets.
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
             // Context limits follow the actual upstream model. Sharing these
             // across providers can cap GPT/Kimi to the wrong window and make
             // Claude Code compact too early or miss the upstream limit.
