@@ -195,4 +195,49 @@ describe("ClaudeFormFields", () => {
       "shared-model[1M]",
     );
   });
+
+  it("菜单显示名和模板变量输入在中文 IME 组合期间缓冲未确认文本", () => {
+    const onModelChange = vi.fn();
+    const onTemplateValueChange = vi.fn();
+    renderCopilotForm({
+      defaultSonnetModel: "claude-sonnet",
+      defaultSonnetModelName: "",
+      onModelChange,
+      templatePresetName: "Demo",
+      templateValueEntries: [
+        [
+          "REGION",
+          {
+            label: "区域",
+            placeholder: "cn-east",
+            defaultValue: "",
+            editorValue: "",
+          },
+        ],
+      ],
+      templateValues: {},
+      onTemplateValueChange,
+    });
+
+    const templateInput = screen.getByLabelText("区域") as HTMLInputElement;
+    fireEvent.compositionStart(templateInput);
+    fireEvent.change(templateInput, { target: { value: "huadong" } });
+    expect(onTemplateValueChange).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(templateInput, { target: { value: "华东" } });
+    expect(onTemplateValueChange).toHaveBeenCalledWith("REGION", "华东");
+
+    const displayNameInput = screen.getByPlaceholderText(
+      "claude-sonnet",
+    ) as HTMLInputElement;
+    fireEvent.compositionStart(displayNameInput);
+    fireEvent.change(displayNameInput, { target: { value: "zhuli" } });
+    expect(onModelChange).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(displayNameInput, {
+      target: { value: "主力模型" },
+    });
+    expect(onModelChange).toHaveBeenCalledWith(
+      "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+      "主力模型",
+    );
+  });
 });

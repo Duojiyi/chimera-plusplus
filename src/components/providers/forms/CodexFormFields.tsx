@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FormLabel } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
+import { ImeSafeInput, ImeSafeNativeInput } from "./ImeSafeInput";
 import { Switch } from "@/components/ui/switch";
 import {
   Select,
@@ -929,10 +930,10 @@ export function CodexFormFields({
                 })}
               />
               <div className="model-input">
-                <input
+                <ImeSafeNativeInput
                   id="codexDefaultModel"
                   value={codexModel}
-                  onChange={(event) => onModelChange(event.target.value)}
+                  onValueChange={onModelChange}
                   placeholder={t("codexConfig.defaultModelPlaceholder", {
                     defaultValue: "例如: gpt-5.6",
                   })}
@@ -1035,8 +1036,8 @@ export function CodexFormFields({
                   defaultValue: "最大输出 tokens",
                 })}
                 htmlFor="codex-anthropic-max-output-tokens"
-                help="Codex 不会把 model_max_output_tokens 写进请求体，默认上限 8192 容易在长回答或深度思考时被截断（stop_reason=max_tokens）。这里的值会作为 Anthropic 的 max_tokens 覆盖请求值。"
-                hint="留空使用默认 8192；不要超过该模型或网关的真实输出上限，否则可能返回 400。"
+                help="Codex 不会把 model_max_output_tokens 写进请求体，默认按 32000 发出，思考也算在内。这里的值会作为 Anthropic 的 max_tokens 覆盖请求值。"
+                hint="留空使用默认 32000；不要超过该模型或网关的真实输出上限，否则可能返回 400。"
                 hintId="codex-anthropic-max-output-tokens-hint"
               >
                 <input
@@ -1052,7 +1053,7 @@ export function CodexFormFields({
                     )
                   }
                   placeholder={t("codexConfig.maxOutputTokensPlaceholder", {
-                    defaultValue: "留空则使用默认 8192",
+                    defaultValue: "留空则使用默认 32000",
                   })}
                 />
               </EditorField>
@@ -1184,11 +1185,11 @@ export function CodexFormFields({
                   {catalogRows.map((row, index) => (
                     <Fragment key={row.rowId}>
                       <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_1fr_120px_110px_1fr_36px_36px]">
-                        <Input
+                        <ImeSafeInput
                           value={row.displayName ?? ""}
-                          onChange={(event) =>
+                          onValueChange={(next) =>
                             handleUpdateCatalogRow(index, {
-                              displayName: event.target.value,
+                              displayName: next,
                             })
                           }
                           placeholder={t(
@@ -1202,11 +1203,11 @@ export function CodexFormFields({
                           })}
                         />
                         <div className="flex gap-1">
-                          <Input
+                          <ImeSafeInput
                             value={row.model}
-                            onChange={(event) =>
+                            onValueChange={(next) =>
                               handleUpdateCatalogRow(index, {
-                                model: event.target.value,
+                                model: next,
                               })
                             }
                             placeholder={t(
@@ -1388,13 +1389,13 @@ export function CodexFormFields({
                               })}
                             </p>
                             <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                              <Input
+                              <ImeSafeInput
                                 value={
                                   modelRoutes[row.model.trim()]?.baseUrl ?? ""
                                 }
-                                onChange={(event) =>
+                                onValueChange={(next) =>
                                   patchRouteForModel(row.model, {
-                                    baseUrl: event.target.value || undefined,
+                                    baseUrl: next || undefined,
                                   })
                                 }
                                 placeholder={t(

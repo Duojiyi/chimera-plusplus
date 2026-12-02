@@ -28,6 +28,7 @@ import { settingsApi } from "@/lib/api/settings";
 import type { AppId } from "@/lib/api/types";
 import { vscodeApi } from "@/lib/api/vscode";
 import type { ModelFetchErrorCode } from "@/lib/api/model-fetch";
+import { ImeSafeNativeInput } from "@/components/providers/forms/ImeSafeInput";
 
 /** "API 请求地址 *" → "API 请求地址说明": the help card's title and name. */
 function helpTitle(label: string): string {
@@ -128,13 +129,13 @@ export function Field({
       hint={hint}
       hintId={hintId}
     >
-      <input
+      <ImeSafeNativeInput
         id={id}
         name={name}
         aria-describedby={hintId}
         autoComplete="off"
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        onValueChange={onChange}
         placeholder={placeholder}
       />
     </EditorField>

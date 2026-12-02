@@ -25,6 +25,24 @@ describe("session utils", () => {
     expect(getSessionDirectoryGroupKey("codex", "\\\\host\\Share")).toBe(
       getSessionDirectoryGroupKey("codex", "//HOST/share/"),
     );
+    // Windows extended-length (\\?\) and device (\\.\) path prefixes normalize
+    // to the same group as ordinary drive and UNC paths (ECO-14).
+    expect(getSessionDirectoryGroupKey("codex", "\\\\?\\D:\\demo")).toBe(key);
+    expect(getSessionDirectoryGroupKey("codex", "\\\\.\\D:\\demo\\")).toBe(key);
+    expect(getSessionDirectoryGroupKey("codex", "//?/d:/demo/")).toBe(key);
+    const uncKey = getSessionDirectoryGroupKey(
+      "codex",
+      "\\\\host\\Share\\proj",
+    );
+    expect(
+      getSessionDirectoryGroupKey("codex", "\\\\?\\UNC\\HOST\\share\\proj\\"),
+    ).toBe(uncKey);
+    expect(
+      getSessionDirectoryGroupKey("codex", "\\\\.\\UNC\\host\\Share\\proj"),
+    ).toBe(uncKey);
+    expect(
+      getSessionDirectoryGroupKey("codex", "//?/unc/Host/Share/proj/"),
+    ).toBe(uncKey);
     // POSIX stays case-sensitive; only the trailing slash is ignored.
     expect(getSessionDirectoryGroupKey("codex", "/home/a/Proj/")).toBe(
       getSessionDirectoryGroupKey("codex", "/home/a/Proj"),

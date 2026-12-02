@@ -1324,8 +1324,8 @@
     "impersonateClaudeCodeLabel": "Emulate Claude Code client",
     "impersonateClaudeCodeHint": "Enable when the gateway (or its upstream) restricts usage to Claude Code: spoofs the User-Agent, anthropic-beta and x-app headers, and injects the Claude Code identity as the first system prompt line.",
     "maxOutputTokensLabel": "Max output tokens",
-    "maxOutputTokensPlaceholder": "Leave empty to use the default 8192",
-    "maxOutputTokensHint": "Codex does not forward model_max_output_tokens in the request body, so the default 8192 ceiling can truncate long or thinking-heavy responses (stop_reason=max_tokens). This value overrides the request's max_tokens on the Anthropic path. Do not exceed the real output ceiling of the model/gateway or it may 400. Leave empty to use the default 8192.",
+    "maxOutputTokensPlaceholder": "Leave empty to use the default 32000",
+    "maxOutputTokensHint": "Codex does not forward model_max_output_tokens in the request body, so 32000 is sent by default, and thinking counts toward it. This value overrides the request's max_tokens on the Anthropic path. Do not exceed the real output ceiling of the model/gateway or it may 400. Leave empty to use the default 32000.",
     "promptCacheRoutingLabel": "Prompt cache routing",
     "promptCacheRoutingAuto": "Auto (recommended)",
     "promptCacheRoutingEnabled": "Enabled",
@@ -2323,7 +2323,9 @@
       "command": "Command",
       "args": "Args",
       "env": "Env",
-      "url": "URL"
+      "url": "URL",
+      "cwd": "Working Directory",
+      "headers": "Headers"
     },
     "prompt": {
       "title": "Import System Prompt",
@@ -2352,7 +2354,8 @@
     "risk": {
       "envHijack": "Sets environment variables that change how programs load or which certificates they trust. It imports disabled; check the source before enabling it.",
       "privateEndpoint": "The address points to this computer or the local network, usually a service you run yourself (such as Ollama). If you do not run such a service, do not import it.",
-      "shellCommand": "Runs a command or code given in the arguments (such as sh -c, node -e or python -c); what actually runs is in the arguments. Review each line before enabling it."
+      "shellCommand": "Runs a command or code given in the arguments (such as sh -c, node -e or python -c); what actually runs is in the arguments. Review each line before enabling it.",
+      "mcpDangerousField": "This MCP configuration contains high-risk fields or environment variable references that may exfiltrate host environment variables (such as bearer_token_env_var, env_http_headers, env_vars), run helper commands (http_headers_helper), or override the working directory (cwd). Only import from a fully trusted source."
     },
     "importSuccessActivated": "Switched to \"{{name}}\".",
     "mcpImportNone": "MCP servers not imported",

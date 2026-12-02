@@ -117,15 +117,28 @@ export const getSessionKey = (session: SessionMeta) =>
   `${session.providerId}:${session.sessionId}:${session.sourcePath ?? ""}`;
 
 /**
+ * Strip Windows verbatim/device prefixes (`\\?\`, `\\.\`, and `\\?\UNC\server\share`
+ * → `//server/share`) so extended-length paths group with ordinary Windows paths.
+ */
+const stripWindowsPathPrefix = (rawPath: string) => {
+  const uncMatch = rawPath.match(/^[\\/]{2}[?.][\\/]unc[\\/](.+)$/i);
+  if (uncMatch) return `//${uncMatch[1]}`;
+  const deviceMatch = rawPath.match(/^[\\/]{2}[?.][\\/](.+)$/);
+  if (deviceMatch) return deviceMatch[1];
+  return rawPath;
+};
+
+/**
  * Windows paths compare case-insensitively and with either separator, so
- * `D:\demo` and `d:/demo/` are one directory. POSIX paths stay case-sensitive.
+ * `D:\demo`, `\\?\D:\demo`, and `d:/demo/` are one directory. POSIX paths stay case-sensitive.
  * Adapted from farion1231/cc-switch 2e03d8ce
  */
 const getProjectDirKey = (projectDir: string) => {
+  const stripped = stripWindowsPathPrefix(projectDir);
   const isWindowsPath =
-    /^[a-zA-Z]:[\\/]/.test(projectDir) || /^[\\/]{2}[^\\/]/.test(projectDir);
-  if (!isWindowsPath) return projectDir.replace(/\/+$/, "") || projectDir;
-  const normalized = projectDir.replace(/\//g, "\\").toLowerCase();
+    /^[a-zA-Z]:(?:[\\/]|$)/.test(stripped) || /^[\\/]{2}[^\\/]/.test(stripped);
+  if (!isWindowsPath) return stripped.replace(/\/+$/, "") || stripped;
+  const normalized = stripped.replace(/\//g, "\\").toLowerCase();
   return normalized.replace(/\\+$/, "") || normalized;
 };
 

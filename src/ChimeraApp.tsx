@@ -76,6 +76,7 @@ import {
 import { getChimeraHubTemplate } from "@/config/codexTemplates";
 import { toolDisplayNames } from "@/components/settings/toolBadges";
 import { CodexContextWindowField } from "@/components/providers/CodexContextWindowField";
+import { ImeSafeNativeInput } from "@/components/providers/forms/ImeSafeInput";
 import type { PresetDraftSeed } from "@/utils/codexPresetDraft";
 import {
   extractCodexBaseUrl,
@@ -5337,21 +5338,17 @@ export function ProviderEditor({
             >
               <div className="editor-model-line">
                 <div className="model-input">
-                  <input
+                  <ImeSafeNativeInput
                     id="provider-model-input"
                     name="provider-model"
                     autoComplete="off"
                     spellCheck={false}
                     value={isClaude ? defaultModelInput : editor.model}
-                    onChange={(event) =>
+                    onValueChange={(nextValue) =>
                       setEditor(
                         isClaude
-                          ? withClaudeModel(
-                              editor,
-                              "default",
-                              event.target.value,
-                            )
-                          : { ...editor, model: event.target.value },
+                          ? withClaudeModel(editor, "default", nextValue)
+                          : { ...editor, model: nextValue },
                       )
                     }
                     placeholder={
@@ -5428,34 +5425,32 @@ export function ProviderEditor({
                 return (
                   <div className="mapping-row is-tiers" key={tier}>
                     <span className="mapping-role">{label}</span>
-                    <input
+                    <ImeSafeNativeInput
                       aria-label={`${label} 菜单显示名`}
                       autoComplete="off"
                       spellCheck={false}
                       value={slot.name}
                       disabled={!hasModel}
-                      onChange={(event) =>
+                      onValueChange={(next) =>
                         setEditor({
                           ...editor,
                           claudeTiers: {
                             ...editor.claudeTiers,
-                            [tier]: { ...slot, name: event.target.value },
+                            [tier]: { ...slot, name: next },
                           },
                         })
                       }
                       placeholder={hasModel ? "显示名" : "先填写模型"}
                     />
                     <div className="model-input">
-                      <input
+                      <ImeSafeNativeInput
                         name={`provider-claude-${tier}-model`}
                         aria-label={`${label} 实际请求模型`}
                         autoComplete="off"
                         spellCheck={false}
                         value={claudeModelValue(editor, tier)}
-                        onChange={(event) =>
-                          setEditor(
-                            withClaudeModel(editor, tier, event.target.value),
-                          )
+                        onValueChange={(next) =>
+                          setEditor(withClaudeModel(editor, tier, next))
                         }
                         placeholder={
                           followsDefault
@@ -5488,16 +5483,14 @@ export function ProviderEditor({
                 <span className="mapping-role">子代理</span>
                 <span className="mapping-note">子任务使用，不进模型菜单</span>
                 <div className="model-input">
-                  <input
+                  <ImeSafeNativeInput
                     name="provider-claude-subagent-model"
                     aria-label="子代理实际请求模型"
                     autoComplete="off"
                     spellCheck={false}
                     value={claudeModelValue(editor, "subagent")}
-                    onChange={(event) =>
-                      setEditor(
-                        withClaudeModel(editor, "subagent", event.target.value),
-                      )
+                    onValueChange={(next) =>
+                      setEditor(withClaudeModel(editor, "subagent", next))
                     }
                     placeholder="未设置"
                   />
@@ -5621,14 +5614,14 @@ export function ProviderEditor({
                   <div className="mapping-row" key={index}>
                     <label className="mapping-field">
                       <span>菜单显示名（可选）</span>
-                      <input
+                      <ImeSafeNativeInput
                         aria-label={`模型 ${index + 1} 显示名`}
                         value={item.displayName ?? ""}
-                        onChange={(event) => {
+                        onValueChange={(next) => {
                           const catalogModels = [...editor.catalogModels];
                           catalogModels[index] = {
                             ...item,
-                            displayName: event.target.value,
+                            displayName: next,
                           };
                           setEditor({ ...editor, catalogModels });
                         }}
@@ -5637,7 +5630,7 @@ export function ProviderEditor({
                     </label>
                     <label className="mapping-field">
                       <span>实际请求模型</span>
-                      <input
+                      <ImeSafeNativeInput
                         id={`mapping-model-${index}`}
                         aria-label={`模型 ${index + 1} 实际请求模型`}
                         aria-invalid={validationAttempted && !item.model.trim()}
@@ -5647,11 +5640,11 @@ export function ProviderEditor({
                             : undefined
                         }
                         value={item.model}
-                        onChange={(event) => {
+                        onValueChange={(next) => {
                           const catalogModels = [...editor.catalogModels];
                           catalogModels[index] = {
                             ...item,
-                            model: event.target.value,
+                            model: next,
                           };
                           setEditor({ ...editor, catalogModels });
                         }}
@@ -6104,7 +6097,7 @@ export function ProviderEditor({
                     <EditorField
                       label="最大输出 tokens（可选）"
                       htmlFor="provider-max-output-tokens-input"
-                      help="单次回复最多输出的 tokens，留空时为 8192。"
+                      help="单次回复最多输出的 tokens，留空时默认 32000（思考也算在内）。网关上限更低时请填写它支持的值。"
                     >
                       <input
                         id="provider-max-output-tokens-input"
@@ -6119,7 +6112,7 @@ export function ProviderEditor({
                             event.target.value.replace(/[^\d]/g, ""),
                           )
                         }
-                        placeholder="默认 8192"
+                        placeholder="默认 32000"
                       />
                     </EditorField>
                     <div className="toggle-list">

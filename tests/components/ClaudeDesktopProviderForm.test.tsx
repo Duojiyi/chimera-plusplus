@@ -310,4 +310,135 @@ describe("ClaudeDesktopProviderForm", () => {
       },
     });
   });
+
+  it("模型映射模式下显示完整 URL 开关，开启后标记未保存并写入 meta.isFullUrl", async () => {
+    const onSubmit = vi.fn();
+    const onDirtyChange = vi.fn();
+    renderForm(
+      {
+        name: "Full URL Proxy",
+        settingsConfig: {
+          env: {
+            ANTHROPIC_BASE_URL: "https://relay.example.com/custom/v1/messages",
+            ANTHROPIC_AUTH_TOKEN: "sk-test",
+          },
+        },
+        meta: {
+          claudeDesktopMode: "proxy",
+          claudeDesktopModelRoutes: {
+            "claude-sonnet-5": { model: "deepseek-v4-pro" },
+          },
+        },
+      },
+      onSubmit,
+      onDirtyChange,
+    );
+
+    const fullUrlSwitch = screen.getByRole("switch", {
+      name: "完整 URL",
+    });
+    expect(fullUrlSwitch).not.toBeChecked();
+
+    fireEvent.click(fullUrlSwitch);
+    expect(fullUrlSwitch).toBeChecked();
+    expect(onDirtyChange).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0][0].meta.isFullUrl).toBe(true);
+  });
+
+  it("直连模式和托管 OAuth 隐藏完整 URL 开关，切回直连保存时清除 meta.isFullUrl", async () => {
+    const onSubmit = vi.fn();
+    renderForm(
+      {
+        name: "Proxy With FullUrl",
+        settingsConfig: {
+          env: {
+            ANTHROPIC_BASE_URL: "https://relay.example.com/v1/messages",
+            ANTHROPIC_AUTH_TOKEN: "sk-test",
+          },
+        },
+        meta: {
+          claudeDesktopMode: "proxy",
+          isFullUrl: true,
+          claudeDesktopModelRoutes: {
+            "claude-sonnet-5": { model: "deepseek-v4-pro" },
+          },
+        },
+      },
+      onSubmit,
+    );
+
+    const fullUrlSwitch = screen.getByRole("switch", {
+      name: "完整 URL",
+    });
+    expect(fullUrlSwitch).toBeChecked();
+
+    // Switch to direct mode -> fullUrl switch disappears and meta.isFullUrl is cleared
+    fireEvent.click(screen.getByRole("switch", { name: "需要模型映射" }));
+    expect(
+      screen.queryByRole("switch", { name: "完整 URL" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0][0].meta.isFullUrl).toBeUndefined();
+  });
+
+  it("托管 OAuth 模式下不显示完整 URL 开关", () => {
+    renderForm({
+      name: "Copilot OAuth",
+      category: "third_party",
+      settingsConfig: { env: {} },
+      meta: {
+        providerType: "github_copilot",
+        claudeDesktopMode: "proxy",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5": { model: "claude-sonnet-4.5" },
+        },
+      },
+    });
+
+    expect(
+      screen.queryByRole("switch", { name: "完整 URL" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("菜单显示名输入框在中文 IME 组合期间不会提前提交拼音", () => {
+    const onDirtyChange = vi.fn();
+    renderForm(
+      {
+        name: "IME Proxy Provider",
+        settingsConfig: {
+          env: {
+            ANTHROPIC_BASE_URL: "https://api.example.com",
+            ANTHROPIC_AUTH_TOKEN: "sk-test",
+          },
+        },
+        meta: {
+          claudeDesktopMode: "proxy",
+          claudeDesktopModelRoutes: {
+            "claude-sonnet-5": { model: "deepseek-v4-pro" },
+          },
+        },
+      },
+      vi.fn(),
+      onDirtyChange,
+    );
+
+    const input = screen.getByLabelText(
+      "Sonnet 菜单显示名",
+    ) as HTMLInputElement;
+    onDirtyChange.mockClear();
+
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "zhongwen" } });
+    expect(input).toHaveValue("zhongwen");
+    expect(onDirtyChange).not.toHaveBeenCalled();
+
+    fireEvent.compositionEnd(input, { target: { value: "中文模型" } });
+    expect(input).toHaveValue("中文模型");
+    expect(onDirtyChange).toHaveBeenCalled();
+  });
 });

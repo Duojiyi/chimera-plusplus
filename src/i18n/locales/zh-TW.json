@@ -1329,8 +1329,8 @@
     "impersonateClaudeCodeLabel": "模擬 Claude Code 用戶端",
     "impersonateClaudeCodeHint": "閘道或其上游限制只能透過 Claude Code 使用時開啟：偽裝 User-Agent、anthropic-beta、x-app 請求標頭，並在系統提示首行注入 Claude Code 身分。",
     "maxOutputTokensLabel": "最大輸出 tokens",
-    "maxOutputTokensPlaceholder": "留空則使用預設 8192",
-    "maxOutputTokensHint": "Codex 不會把 model_max_output_tokens 寫進請求體，預設上限 8192 容易在長回答或深度思考時被截斷（stop_reason=max_tokens）。此處設定會作為 Anthropic 的 max_tokens 覆蓋請求值。請勿超過該模型／閘道的真實輸出上限，否則可能 400。留空使用預設 8192。",
+    "maxOutputTokensPlaceholder": "留空則使用預設 32000",
+    "maxOutputTokensHint": "Codex 不會把 model_max_output_tokens 寫進請求體，預設以 32000 發出，思考也算在內。此處設定會作為 Anthropic 的 max_tokens 覆蓋請求值。請勿超過該模型／閘道的真實輸出上限，否則可能 400。留空使用預設 32000。",
     "promptCacheRoutingLabel": "提示詞快取路由",
     "promptCacheRoutingAuto": "自動（建議）",
     "promptCacheRoutingEnabled": "開啟",
@@ -2316,7 +2316,9 @@
       "command": "命令",
       "args": "參數",
       "env": "環境變數",
-      "url": "位址"
+      "url": "位址",
+      "cwd": "工作目錄",
+      "headers": "請求標頭"
     },
     "prompt": {
       "title": "匯入系統提示詞",
@@ -2345,7 +2347,8 @@
     "risk": {
       "envHijack": "設定了會改變程式載入方式或憑證信任的環境變數。匯入後保持停用，啟用前請確認來源可信。",
       "privateEndpoint": "位址指向本機或區域網路，通常是你自己執行的本機服務（例如 Ollama）。如果你沒有執行這樣的服務，請不要匯入。",
-      "shellCommand": "直接執行參數裡的一段命令或程式碼（如 sh -c、node -e、python -c），實際執行的內容在參數裡。啟用前請逐行核對。"
+      "shellCommand": "直接執行參數裡的一段命令或程式碼（如 sh -c、node -e、python -c），實際執行的內容在參數裡。啟用前請逐行核對。",
+      "mcpDangerousField": "該 MCP 設定包含高危擴充欄位或環境變數引用，可能會讀取宿主機環境變數並外傳（如 bearer_token_env_var、env_http_headers、env_vars）、執行輔助命令（http_headers_helper）或劫持工作目錄（cwd）。請務必確認來源完全可信。"
     },
     "fullContent": "檢視完整設定",
     "envDenied": "下列變數會改變網路代理、憑證或程式的載入方式，基於安全考量不會匯入。",

@@ -1,3 +1,4 @@
+// Adapted from farion1231/cc-switch 3817c2b2 (MIT)
 import { useState, useCallback, useRef, useEffect } from "react";
 import {
   extractCodexBaseUrl,
@@ -13,6 +14,11 @@ interface UseBaseUrlStateProps {
   codexConfig?: string;
   onSettingsConfigChange: (config: string) => void;
   onCodexConfigChange?: (config: string) => void;
+  /**
+   * Read the live settingsConfig on event time so concurrent JSON editor edits
+   * are not overwritten by a stale render-time snapshot.
+   */
+  getSettingsConfig?: () => string;
 }
 
 /**
@@ -26,11 +32,17 @@ export function useBaseUrlState({
   codexConfig,
   onSettingsConfigChange,
   onCodexConfigChange,
+  getSettingsConfig,
 }: UseBaseUrlStateProps) {
   const [baseUrl, setBaseUrl] = useState("");
   const [codexBaseUrl, setCodexBaseUrl] = useState("");
   const [geminiBaseUrl, setGeminiBaseUrl] = useState("");
   const isUpdatingRef = useRef(false);
+
+  const readSettingsConfig = useCallback(
+    () => getSettingsConfig?.() ?? settingsConfig,
+    [getSettingsConfig, settingsConfig],
+  );
 
   // 从配置同步到 state（Claude / Claude Desktop）
   useEffect(() => {
@@ -91,7 +103,7 @@ export function useBaseUrlState({
       isUpdatingRef.current = true;
 
       try {
-        const config = JSON.parse(settingsConfig || "{}");
+        const config = JSON.parse(readSettingsConfig() || "{}");
         if (!config.env) {
           config.env = {};
         }
@@ -105,7 +117,7 @@ export function useBaseUrlState({
         }, 0);
       }
     },
-    [settingsConfig, onSettingsConfigChange],
+    [readSettingsConfig, onSettingsConfigChange],
   );
 
   // 处理 Codex Base URL 变化
@@ -141,7 +153,7 @@ export function useBaseUrlState({
       isUpdatingRef.current = true;
 
       try {
-        const config = JSON.parse(settingsConfig || "{}");
+        const config = JSON.parse(readSettingsConfig() || "{}");
         if (!config.env) {
           config.env = {};
         }
@@ -155,7 +167,7 @@ export function useBaseUrlState({
         }, 0);
       }
     },
-    [settingsConfig, onSettingsConfigChange],
+    [readSettingsConfig, onSettingsConfigChange],
   );
 
   return {

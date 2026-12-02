@@ -113,6 +113,8 @@ beforeAll(async () => {
   await import("@/components/DeepLinkImportDialog");
   // Keep the race test about retained operations, not cold module-transform timing.
   await import("@/views/OmpView");
+  await import("@/views/ToolView");
+  await import("@/views/SkillsMcpView");
 }, 30000);
 
 /** Tools live in the tool switcher (design system §4.1), not the sidebar. */
@@ -837,9 +839,13 @@ describe("native tool editor ownership", () => {
         ),
       ).toHaveValue(appId);
       expect(
-        await screen.findByRole("heading", {
-          name: "尚未由 Chimera++ 管理 Skills",
-        }),
+        await screen.findByRole(
+          "heading",
+          {
+            name: "尚未由 Chimera++ 管理 Skills",
+          },
+          { timeout: 5000 },
+        ),
       ).toBeVisible();
     },
   );

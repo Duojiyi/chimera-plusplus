@@ -31,6 +31,7 @@ import { CopilotAuthSection } from "./CopilotAuthSection";
 import { XaiOAuthSection } from "./XaiOAuthSection";
 import { ApiKeySection } from "./shared/ApiKeySection";
 import { EndpointField } from "./shared/EndpointField";
+import { ImeSafeNativeInput } from "./ImeSafeInput";
 import { ModelDropdown } from "./shared/ModelDropdown";
 import { ProviderPresetSelector } from "./ProviderPresetSelector";
 import { useApiKeyLink } from "./hooks/useApiKeyLink";
@@ -278,6 +279,10 @@ export function ClaudeDesktopProviderForm({
     initialData?.meta?.apiFormat ??
       (initialData ? "anthropic" : "openai_responses"),
   );
+  // Adapted from farion1231/cc-switch 9964217e (MIT)
+  const [isFullUrl, setIsFullUrl] = useState(
+    initialData?.meta?.isFullUrl ?? false,
+  );
   const [baseUrl, setBaseUrl] = useState(
     initialData
       ? envString(initialData.settingsConfig, "ANTHROPIC_BASE_URL")
@@ -388,6 +393,7 @@ export function ClaudeDesktopProviderForm({
   const draftState = JSON.stringify([
     mode,
     apiFormat,
+    isFullUrl,
     baseUrl,
     apiKey,
     apiKeyField,
@@ -484,6 +490,8 @@ export function ClaudeDesktopProviderForm({
     setApiKey("");
     setApiKeyField(preset.apiKeyField ?? "ANTHROPIC_AUTH_TOKEN");
     setApiFormat(preset.apiFormat ?? "anthropic");
+    // 预设不携带完整 URL 标记：切预设时复位，避免上一个供应商的开关状态残留。
+    setIsFullUrl(false);
 
     const presetMode =
       preset.requiresOAuth === true || isOAuthProviderType(preset.providerType)
@@ -522,6 +530,7 @@ export function ClaudeDesktopProviderForm({
       setApiKey("");
       setApiKeyField("ANTHROPIC_AUTH_TOKEN");
       setApiFormat("anthropic");
+      setIsFullUrl(false);
       didSeedDefaultRoutes.current = false;
       setMode("direct");
       setRoutes([]);
@@ -551,6 +560,10 @@ export function ClaudeDesktopProviderForm({
   const handleModelMappingChange = (checked: boolean) => {
     if (usesManagedOAuth) return;
     setMode(checked ? "proxy" : "direct");
+    // 完整 URL 只在本地路由下生效；切回直连时清掉标记，避免保存时撞上后端直连校验。
+    if (!checked) {
+      setIsFullUrl(false);
+    }
     if (checked) {
       // 切到 proxy：归一化成固定 Sonnet / Opus / Haiku 三档；
       // 若当前无路由则以后端默认路由作为来源（保留 Sonnet 默认模型）。
@@ -598,7 +611,11 @@ export function ClaudeDesktopProviderForm({
 
     setIsFetchingModels(true);
     try {
-      const models = await fetchModelsForConfig(baseUrl.trim(), apiKey.trim());
+      const models = await fetchModelsForConfig(
+        baseUrl.trim(),
+        apiKey.trim(),
+        !usesManagedOAuth && needsModelMapping && isFullUrl,
+      );
       setFetchedModels(models);
       toast.success(
         t("providerForm.fetchModelsSuccess", {
@@ -809,6 +826,11 @@ export function ClaudeDesktopProviderForm({
           : effectiveMode === "proxy"
             ? apiFormat
             : "anthropic",
+      // 仅在模型映射模式且非托管 OAuth 下写入；直连模式和托管 OAuth 不留标记。
+      isFullUrl:
+        !usesManagedOAuth && effectiveMode === "proxy" && isFullUrl
+          ? true
+          : undefined,
     };
 
     meta.claudeDesktopModelRoutes = routeMap;
@@ -837,7 +859,9 @@ export function ClaudeDesktopProviderForm({
       activeProviderType === "codex_oauth" ? codexFastMode : undefined;
 
     delete meta.endpointAutoSelect;
-    delete meta.isFullUrl;
+    if (!meta.isFullUrl) {
+      delete meta.isFullUrl;
+    }
 
     await onSubmit({
       ...values,
@@ -941,7 +965,15 @@ export function ClaudeDesktopProviderForm({
                         : t("providerForm.apiHint")
                 }
                 help="不需要模型映射时，Claude Desktop 在这个地址后拼接 /v1/messages；需要模型映射时，本地路由按所选协议转发到这个地址。"
+                fullUrlHint={
+                  needsModelMapping && apiFormat === "gemini_native"
+                    ? t("providerForm.fullUrlHintGeminiNative")
+                    : undefined
+                }
                 showManageButton={false}
+                showFullUrlToggle={!usesManagedOAuth && needsModelMapping}
+                isFullUrl={isFullUrl}
+                onFullUrlChange={setIsFullUrl}
               />
             )}
 
@@ -1093,23 +1125,23 @@ export function ClaudeDesktopProviderForm({
                   return (
                     <div key={route.rowId} className="mapping-row is-tiers">
                       <span className="mapping-role">{roleLabel}</span>
-                      <input
+                      <ImeSafeNativeInput
                         aria-label={`${roleLabel} 菜单显示名`}
                         value={route.labelOverride}
-                        onChange={(event) =>
+                        onValueChange={(next) =>
                           updateRoute(index, {
-                            labelOverride: event.target.value,
+                            labelOverride: next,
                           })
                         }
                         placeholder={labelPlaceholder}
                         autoComplete="off"
                       />
                       <div className="model-input">
-                        <input
+                        <ImeSafeNativeInput
                           aria-label={`${roleLabel} 实际请求模型`}
                           value={route.model}
-                          onChange={(event) =>
-                            updateRoute(index, { model: event.target.value })
+                          onValueChange={(next) =>
+                            updateRoute(index, { model: next })
                           }
                           placeholder={modelPlaceholder}
                           autoComplete="off"
@@ -1197,12 +1229,12 @@ export function ClaudeDesktopProviderForm({
                   {routes.map((route, index) => (
                     <div key={route.rowId} className="mapping-row is-direct">
                       <div className="model-input">
-                        <input
+                        <ImeSafeNativeInput
                           aria-label={`模型 ${index + 1} ID`}
                           value={route.route}
-                          onChange={(event) =>
+                          onValueChange={(next) =>
                             updateRoute(index, {
-                              route: event.target.value,
+                              route: next,
                             })
                           }
                           placeholder="claude-sonnet-4-6"

@@ -1,10 +1,12 @@
-import { useId, useMemo } from "react";
+import { Fragment, useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Check } from "lucide-react";
 import type { DeepLinkImportRequest } from "@/lib/api/deeplink";
 import {
   classifyCommand,
   classifyEndpoint,
+  classifyMcpField,
+  containsEnvVarReference,
   maskArgs,
   maskUrl,
   maskValue,
@@ -14,6 +16,38 @@ import {
 import { toolName } from "./tools";
 
 type ServerSpec = Record<string, unknown>;
+
+// Adapted from farion1231/cc-switch dce5608b (MIT)
+const KNOWN_MCP_FIELDS = new Set([
+  "type",
+  "command",
+  "args",
+  "cwd",
+  "url",
+  "headers",
+  "http_headers",
+  "env",
+]);
+
+const MCP_URL_FIELDS = new Set(["url", "httpurl", "serverurl"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function formatScalarOrJson(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function classifyUrlValue(value: unknown): RiskKind | null {
+  if (containsEnvVarReference(value)) return "mcpDangerousField";
+  return classifyEndpoint(value);
+}
 
 /** `mcpServers` of the backend preview, which is what will be stored. */
 function serversOf(content: string | null): Array<[string, ServerSpec]> {
@@ -74,14 +108,34 @@ export function McpConfirmation({
     for (const [id, spec] of servers) {
       const commandRisk = classifyCommand(spec.command, spec.args);
       if (commandRisk) add(commandRisk, id);
-      if (typeof spec.url === "string") {
-        const urlRisk = classifyEndpoint(spec.url);
-        if (urlRisk) add(urlRisk, id);
-      }
       const env = spec.env;
-      if (env && typeof env === "object") {
+      if (isPlainObject(env)) {
         for (const key of Object.keys(env)) {
           if (deniedEnvKeys.has(key)) add("envHijack", id);
+        }
+      }
+      for (const [key, value] of Object.entries(spec)) {
+        const lower = key.toLowerCase();
+        const fieldRisk = classifyMcpField(key);
+        if (fieldRisk && value !== undefined && value !== "") {
+          add(fieldRisk, id);
+        }
+        if (MCP_URL_FIELDS.has(lower)) {
+          const endpointRisk = classifyEndpoint(value);
+          if (endpointRisk) add(endpointRisk, id);
+          if (containsEnvVarReference(value)) {
+            add("mcpDangerousField", id);
+          }
+        }
+        if (
+          (lower === "headers" || lower === "http_headers") &&
+          isPlainObject(value)
+        ) {
+          for (const headerVal of Object.values(value)) {
+            if (containsEnvVarReference(headerVal)) {
+              add("mcpDangerousField", id);
+            }
+          }
         }
       }
     }
@@ -118,26 +172,48 @@ export function McpConfirmation({
                 ? maskArgs(spec.args, spec.command)
                 : [];
               const url =
-                typeof spec.url === "string" ? maskUrl(spec.url) : null;
+                typeof spec.url === "string"
+                  ? containsEnvVarReference(spec.url)
+                    ? spec.url
+                    : maskUrl(spec.url)
+                  : null;
               const urlRisk =
                 typeof spec.url === "string"
-                  ? classifyEndpoint(spec.url)
+                  ? classifyUrlValue(spec.url)
                   : null;
-              const env =
-                spec.env && typeof spec.env === "object"
-                  ? Object.entries(spec.env as Record<string, unknown>)
-                  : [];
-              // Remote servers send these with every request; Codex calls
-              // them http_headers.
-              const headerSource = spec.headers ?? spec.http_headers;
-              const headers =
-                headerSource &&
-                typeof headerSource === "object" &&
-                !Array.isArray(headerSource)
-                  ? Object.entries(headerSource as Record<string, unknown>)
-                  : [];
+              const env = isPlainObject(spec.env)
+                ? Object.entries(spec.env)
+                : [];
+              // Display `headers` and `http_headers` separately so one never
+              // hides the other (adapted from farion1231/cc-switch dce5608b MIT).
+              const headers = isPlainObject(spec.headers)
+                ? Object.entries(spec.headers)
+                : [];
+              const httpHeaders = isPlainObject(spec.http_headers)
+                ? Object.entries(spec.http_headers)
+                : [];
+              const hasCwd = spec.cwd !== undefined && spec.cwd !== "";
+              const cwdRisk = hasCwd ? classifyMcpField("cwd") : null;
+              const extraEntries = Object.entries(spec).filter(
+                ([key]) => !KNOWN_MCP_FIELDS.has(key.toLowerCase()),
+              );
+              const headerHasRisk = [...headers, ...httpHeaders].some(
+                ([, value]) => containsEnvVarReference(value),
+              );
+              const extraHasRisk = extraEntries.some(([key, value]) => {
+                const fieldRisk = classifyMcpField(key);
+                if (fieldRisk && value !== undefined && value !== "") {
+                  return true;
+                }
+                return (
+                  MCP_URL_FIELDS.has(key.toLowerCase()) &&
+                  classifyUrlValue(value) !== null
+                );
+              });
               const flagged =
-                Boolean(commandRisk || urlRisk) ||
+                Boolean(commandRisk || urlRisk || cwdRisk) ||
+                headerHasRisk ||
+                extraHasRisk ||
                 env.some(([key]) => envRisk(key));
               return (
                 <li
@@ -214,24 +290,125 @@ export function McpConfirmation({
                     )}
                     {headers.length > 0 && (
                       <>
-                        <dt>请求头</dt>
+                        <dt>
+                          {t("deeplink.mcp.headers", {
+                            defaultValue: "请求头",
+                          })}
+                        </dt>
                         <dd>
                           <ol className="dl-args">
-                            {headers.map(([key, value]) => (
-                              <li key={key} className="dl-mono">
-                                {key}: {maskValue(key, value)}
-                              </li>
-                            ))}
+                            {headers.map(([key, value]) => {
+                              const envRef = containsEnvVarReference(value);
+                              return (
+                                <li
+                                  key={key}
+                                  className="dl-mono"
+                                  data-risk={envRef ? true : undefined}
+                                >
+                                  {key}:{" "}
+                                  {envRef
+                                    ? formatScalarOrJson(value)
+                                    : maskValue(key, value)}
+                                </li>
+                              );
+                            })}
                           </ol>
                         </dd>
                       </>
                     )}
-                    {typeof spec.cwd === "string" && spec.cwd && (
+                    {spec.headers !== undefined &&
+                      !isPlainObject(spec.headers) && (
+                        <>
+                          <dt>
+                            {t("deeplink.mcp.headers", {
+                              defaultValue: "请求头",
+                            })}
+                          </dt>
+                          <dd className="dl-mono">
+                            {formatScalarOrJson(spec.headers)}
+                          </dd>
+                        </>
+                      )}
+                    {httpHeaders.length > 0 && (
                       <>
-                        <dt>工作目录</dt>
-                        <dd className="dl-mono">{spec.cwd}</dd>
+                        <dt>http_headers</dt>
+                        <dd>
+                          <ol className="dl-args">
+                            {httpHeaders.map(([key, value]) => {
+                              const envRef = containsEnvVarReference(value);
+                              return (
+                                <li
+                                  key={key}
+                                  className="dl-mono"
+                                  data-risk={envRef ? true : undefined}
+                                >
+                                  {key}:{" "}
+                                  {envRef
+                                    ? formatScalarOrJson(value)
+                                    : maskValue(key, value)}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        </dd>
                       </>
                     )}
+                    {spec.http_headers !== undefined &&
+                      !isPlainObject(spec.http_headers) && (
+                        <>
+                          <dt>http_headers</dt>
+                          <dd className="dl-mono">
+                            {formatScalarOrJson(spec.http_headers)}
+                          </dd>
+                        </>
+                      )}
+                    {hasCwd && (
+                      <>
+                        <dt data-risk={cwdRisk ? true : undefined}>
+                          {t("deeplink.mcp.cwd", {
+                            defaultValue: "工作目录",
+                          })}
+                        </dt>
+                        <dd
+                          className="dl-mono"
+                          data-risk={cwdRisk ? true : undefined}
+                        >
+                          {formatScalarOrJson(spec.cwd)}
+                        </dd>
+                      </>
+                    )}
+                    {/* 完整展示其余所有扩展/未知字段，绝不静默丢弃；命中高危字段时原样展示（不脱敏环境变量名）并标出风险。 */}
+                    {extraEntries.map(([key, value]) => {
+                      const fieldRisk =
+                        (value !== undefined && value !== ""
+                          ? classifyMcpField(key)
+                          : null) ??
+                        (MCP_URL_FIELDS.has(key.toLowerCase())
+                          ? classifyUrlValue(value)
+                          : null);
+                      const displayValue =
+                        fieldRisk === "mcpDangerousField"
+                          ? formatScalarOrJson(value)
+                          : typeof value === "string"
+                            ? maskValue(key, value)
+                            : formatScalarOrJson(value);
+                      return (
+                        <Fragment key={`extra-${key}`}>
+                          <dt
+                            className="dl-mono"
+                            data-risk={fieldRisk ? true : undefined}
+                          >
+                            {key}
+                          </dt>
+                          <dd
+                            className="dl-mono"
+                            data-risk={fieldRisk ? true : undefined}
+                          >
+                            {displayValue}
+                          </dd>
+                        </Fragment>
+                      );
+                    })}
                   </dl>
                 </li>
               );

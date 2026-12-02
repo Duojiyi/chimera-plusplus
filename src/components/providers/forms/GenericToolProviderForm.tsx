@@ -4,6 +4,7 @@ import type { Provider } from "@/types";
 import type { AdditionalToolAppId } from "@/utils/toolProviderConfig";
 import { additionalToolNames } from "@/utils/toolProviderConfig";
 import type { ProviderFormValues } from "./ProviderForm";
+import { ImeSafeNativeInput } from "./ImeSafeInput";
 
 export type GenericToolAppId = Exclude<
   AdditionalToolAppId,
@@ -458,14 +459,13 @@ export function GenericToolProviderForm({
             >
               线路名称
             </label>
-            <input
+            <ImeSafeNativeInput
               id="generic-provider-name"
               type="text"
               required
               value={name}
               placeholder={`例如：${toolName} 主线路`}
-              onChange={(e) => {
-                const nextName = e.target.value;
+              onValueChange={(nextName) => {
                 setName(nextName);
                 if (appId === "codebuddy") {
                   syncJsonFromFields(currentFields, { name: nextName });
@@ -485,13 +485,12 @@ export function GenericToolProviderForm({
                   ? "线路 / 模型标识（留空默认取下方模型 ID）"
                   : "线路标识（可选，默认自动生成）"}
               </label>
-              <input
+              <ImeSafeNativeInput
                 id="generic-provider-key"
                 type="text"
                 value={providerKey}
                 placeholder="小写字母、数字或连字符，例如 custom-api"
-                onChange={(e) => {
-                  const nextKey = e.target.value;
+                onValueChange={(nextKey) => {
                   setProviderKey(nextKey);
                   if (appId === "kimi") {
                     syncJsonFromFields(currentFields, { key: nextKey });
@@ -541,13 +540,12 @@ export function GenericToolProviderForm({
             >
               请求地址（Base URL）
             </label>
-            <input
+            <ImeSafeNativeInput
               id="generic-provider-url"
               type="text"
               value={baseUrl}
               placeholder="https://api.example.com/v1"
-              onChange={(e) => {
-                const nextUrl = e.target.value;
+              onValueChange={(nextUrl) => {
                 setBaseUrl(nextUrl);
                 syncJsonFromFields({ ...currentFields, baseUrl: nextUrl });
                 onDirtyChange?.();
@@ -595,13 +593,12 @@ export function GenericToolProviderForm({
             >
               模型 ID
             </label>
-            <input
+            <ImeSafeNativeInput
               id="generic-provider-model"
               type="text"
               value={model}
               placeholder="输入该工具使用的模型 ID"
-              onChange={(e) => {
-                const nextModel = e.target.value;
+              onValueChange={(nextModel) => {
                 setModel(nextModel);
                 syncJsonFromFields({ ...currentFields, model: nextModel });
                 onDirtyChange?.();
@@ -645,13 +642,13 @@ export function GenericToolProviderForm({
             >
               备注（可选）
             </label>
-            <input
+            <ImeSafeNativeInput
               id="generic-provider-notes"
               type="text"
               value={notes}
               placeholder="记录用途或限额说明"
-              onChange={(e) => {
-                setNotes(e.target.value);
+              onValueChange={(nextNotes) => {
+                setNotes(nextNotes);
                 onDirtyChange?.();
               }}
             />

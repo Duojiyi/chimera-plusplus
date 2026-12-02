@@ -714,4 +714,21 @@ describe("default App deep-link handoff", () => {
     expect(calls("get_pending_deeplink")).toHaveLength(0);
     expect(queue).toHaveLength(1);
   });
+
+  it("displays usageBaseUrl and flags private IPv6-embedded usageBaseUrl on provider confirmation", async () => {
+    queue[0].request = {
+      ...request("Usage Risk Provider"),
+      endpoint: "https://api.example.com/v1",
+      usageBaseUrl: "http://[64:ff9b::169.254.169.254]/usage",
+    };
+    mount();
+    await screen.findByText("Usage Risk Provider");
+    await importReady();
+    expect(
+      screen.getByText("http://[64:ff9b::a9fe:a9fe]/usage"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("deeplink.risk.privateEndpoint"),
+    ).toBeInTheDocument();
+  });
 });

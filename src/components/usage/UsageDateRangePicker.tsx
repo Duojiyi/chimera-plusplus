@@ -21,18 +21,26 @@ import type { UsageRangePreset, UsageRangeSelection } from "@/types/usage";
 
 type DraftField = "start" | "end";
 
+// Adapted from farion1231/cc-switch 8b2f3432, 0ed12410, 69e4995d (MIT)
 const PRESETS: UsageRangePreset[] = ["today", "1d", "7d", "14d", "30d"];
+const DEFAULT_MIN_USAGE_DATE = "2020-01-01";
 
 interface UsageDateRangePickerProps {
   selection: UsageRangeSelection;
   onApply: (selection: UsageRangeSelection) => void;
   triggerLabel: string;
+  /** Optional earliest selectable local date (`YYYY-MM-DD`). Defaults to `2020-01-01` to prevent huge chart ranges. */
+  minDate?: string | null;
 }
 
 /* ── helpers ── */
 
 function startOfDay(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function endOfDay(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59);
 }
 
 function isSameDay(a: Date, b: Date): boolean {
@@ -61,12 +69,40 @@ function fmtTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-function parseDateInput(ts: number, value: string): number {
-  const [y, m, d] = value.split("-").map(Number);
-  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d))
-    return ts;
-  const base = fromTs(ts);
-  return toTs(new Date(y, m - 1, d, base.getHours(), base.getMinutes()));
+/** Start resolves to 00:00:00 and end resolves to 23:59:59 in local time so picking a date selects the full day. */
+function getDayBoundaryTs(day: Date, field: DraftField): number {
+  return toTs(field === "start" ? startOfDay(day) : endOfDay(day));
+}
+
+/**
+ * Parse a date input (`YYYY-MM-DD`) into a local day-boundary timestamp, or `null` when incomplete/invalid.
+ * Reject years < 1000 so digit-by-digit typing (`0002-11-18`) is not interpreted as 1902 by `new Date`.
+ */
+function parseDateInput(value: string, field: DraftField): number | null {
+  const match = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (y < 1000) return null;
+  const date = new Date(y, m - 1, d);
+  if (date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+  return getDayBoundaryTs(date, field);
+}
+
+function parseLocalDayStart(value: string | null | undefined): number | null {
+  const match = value ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const date = new Date(y, m - 1, d);
+  if (date.getMonth() !== m - 1 || date.getDate() !== d) return null;
+  return toTs(date);
+}
+
+function endOfTodayTs(): number {
+  return toTs(endOfDay(new Date()));
 }
 
 function parseTimeInput(ts: number, value: string): number {
@@ -108,6 +144,7 @@ export function UsageDateRangePicker({
   selection,
   onApply,
   triggerLabel,
+  minDate,
 }: UsageDateRangePickerProps) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -121,6 +158,10 @@ export function UsageDateRangePicker({
   const [draftLiveEnd, setDraftLiveEnd] = useState(
     selection.preset === "custom" ? (selection.liveEndTime ?? false) : false,
   );
+  // Before any date edit in the popover, picking a start date selects that full single day (00:00:00..23:59:59).
+  const [hasEditedCustomDraft, setHasEditedCustomDraft] = useState(
+    selection.preset === "custom",
+  );
   const [displayMonth, setDisplayMonth] = useState(
     () =>
       new Date(
@@ -130,6 +171,16 @@ export function UsageDateRangePicker({
       ),
   );
   const [error, setError] = useState<string | null>(null);
+  // Raw date input text while typing unfinished years (e.g. `0002-11-18`); cleared on valid parse, calendar pick, or blur.
+  const [dateText, setDateText] = useState<Record<DraftField, string | null>>({
+    start: null,
+    end: null,
+  });
+
+  const minTs =
+    parseLocalDayStart(minDate) ?? parseLocalDayStart(DEFAULT_MIN_USAGE_DATE)!;
+  const maxTs = endOfTodayTs();
+  const clampTs = (ts: number) => Math.min(Math.max(ts, minTs), maxTs);
 
   const language = i18n.resolvedLanguage || i18n.language || "en";
   const locale = getLocaleFromLanguage(language);
@@ -143,6 +194,7 @@ export function UsageDateRangePicker({
     setDraftLiveEnd(
       selection.preset === "custom" ? (selection.liveEndTime ?? false) : false,
     );
+    setHasEditedCustomDraft(selection.preset === "custom");
     setDisplayMonth(
       new Date(
         fromTs(r.startDate).getFullYear(),
@@ -152,6 +204,7 @@ export function UsageDateRangePicker({
     );
     setActiveField("start");
     setError(null);
+    setDateText({ start: null, end: null });
   }, [open, selection]);
 
   // Keep draftEnd ticking when live mode is active and popover is open
@@ -185,36 +238,40 @@ export function UsageDateRangePicker({
   /* Pick a date from the calendar */
   const handleDatePick = (day: Date) => {
     setError(null);
+    setDateText({ start: null, end: null });
 
     // When live end time is active, calendar only controls start date
     if (draftLiveEnd) {
-      const nextTs = setDateKeepTime(draftStart, day);
+      const nextTs = clampTs(setDateKeepTime(draftStart, day));
       setDraftStart(nextTs);
       return;
     }
 
-    const nextTs = setDateKeepTime(
-      activeField === "start" ? draftStart : draftEnd,
-      day,
-    );
+    const nextTs = clampTs(getDayBoundaryTs(day, activeField));
 
     if (activeField === "start") {
       setDraftStart(nextTs);
-      // Auto-swap if start > end
-      if (nextTs > draftEnd) {
-        setDraftEnd(nextTs);
+      // First pick, existing single-day range, or start past end: snap end to 23:59:59 of that local day
+      if (
+        !hasEditedCustomDraft ||
+        isSameDay(startDay, endDay) ||
+        nextTs > draftEnd
+      ) {
+        setDraftEnd(clampTs(getDayBoundaryTs(day, "end")));
       }
       // Auto-advance to end field
       setActiveField("end");
     } else {
-      // If picked end < start, treat as new start and auto-advance
+      // If picked end < start, treat as new single-day range and auto-advance
       if (nextTs < draftStart) {
-        setDraftStart(nextTs);
+        setDraftStart(clampTs(getDayBoundaryTs(day, "start")));
+        setDraftEnd(nextTs);
         setActiveField("end");
       } else {
         setDraftEnd(nextTs);
       }
     }
+    setHasEditedCustomDraft(true);
 
     // Navigate calendar if the day is outside the displayed month
     if (
@@ -227,14 +284,21 @@ export function UsageDateRangePicker({
 
   const handleApply = () => {
     setError(null);
-    if (draftStart > draftEnd) {
+    // Clamp typed dates on confirm so digit-by-digit year input is never interrupted mid-edit.
+    const start = clampTs(draftStart);
+    const end = draftLiveEnd
+      ? draftEnd
+      : draftEnd < minTs
+        ? clampTs(getDayBoundaryTs(fromTs(minTs), "end"))
+        : clampTs(draftEnd);
+    if (start > end) {
       setError(t("usage.invalidTimeRangeOrder", "开始时间不能晚于结束时间"));
       return;
     }
     onApply({
       preset: "custom",
-      customStartDate: draftStart,
-      customEndDate: draftEnd,
+      customStartDate: start,
+      customEndDate: end,
       liveEndTime: draftLiveEnd,
     });
     setOpen(false);
@@ -279,18 +343,43 @@ export function UsageDateRangePicker({
               "h-7 flex-1 border-0 bg-transparent p-0 text-sm shadow-none focus-visible:ring-0",
               isEndLive && "pointer-events-none",
             )}
-            value={fmtDate(ts)}
+            value={dateText[field] ?? fmtDate(ts)}
+            min={fmtDate(minTs)}
+            max={fmtDate(maxTs)}
             onChange={(e) => {
               if (isEndLive) return;
-              const next = parseDateInput(ts, e.target.value);
-              setTs(next);
+              const raw = e.target.value;
+              const next = parseDateInput(raw, field);
+              setDateText((prev) => ({
+                ...prev,
+                [field]: next == null ? raw : null,
+              }));
+              if (next == null) return;
               const d = fromTs(next);
+              if (field === "start") {
+                setDraftStart(next);
+                if (
+                  !draftLiveEnd &&
+                  (!hasEditedCustomDraft ||
+                    isSameDay(startDay, endDay) ||
+                    next > draftEnd)
+                ) {
+                  setDraftEnd(getDayBoundaryTs(d, "end"));
+                }
+              } else if (next < draftStart) {
+                setDraftStart(getDayBoundaryTs(d, "start"));
+                setDraftEnd(next);
+              } else {
+                setDraftEnd(next);
+              }
+              setHasEditedCustomDraft(true);
               setDisplayMonth(new Date(d.getFullYear(), d.getMonth(), 1));
               setError(null);
             }}
             onFocus={() => {
               if (!isEndLive) setActiveField(field);
             }}
+            onBlur={() => setDateText((prev) => ({ ...prev, [field]: null }))}
             readOnly={isEndLive}
           />
           <Input
@@ -304,6 +393,7 @@ export function UsageDateRangePicker({
             onChange={(e) => {
               if (isEndLive) return;
               setTs(parseTimeInput(ts, e.target.value));
+              setHasEditedCustomDraft(true);
               setError(null);
             }}
             onFocus={() => {
@@ -481,6 +571,9 @@ export function UsageDateRangePicker({
                   dayStart >= startOfDay(startDay) &&
                   dayStart <= startOfDay(endDay);
                 const isEndpoint = isStart || isEnd;
+                const isOutOfBounds =
+                  dayStart < startOfDay(fromTs(minTs)) ||
+                  dayStart > fromTs(maxTs);
 
                 return (
                   <button
@@ -489,10 +582,16 @@ export function UsageDateRangePicker({
                     aria-label={day.toLocaleDateString(locale)}
                     aria-current={isToday ? "date" : undefined}
                     aria-pressed={isEndpoint}
+                    disabled={isOutOfBounds}
                     className={cn(
                       "relative h-7 rounded text-xs transition-colors",
                       !isCurrentMonth && "text-muted-foreground/30",
-                      isCurrentMonth && !inRange && "hover:bg-muted",
+                      isOutOfBounds &&
+                        "cursor-not-allowed text-muted-foreground/30 opacity-50",
+                      isCurrentMonth &&
+                        !inRange &&
+                        !isOutOfBounds &&
+                        "hover:bg-muted",
                       inRange && !isEndpoint && "bg-primary/10 text-primary",
                       isEndpoint &&
                         "bg-primary text-primary-foreground font-medium",

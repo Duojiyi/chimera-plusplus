@@ -1,15 +1,19 @@
+// Adapted from farion1231/cc-switch 3817c2b2 (MIT)
 import React, { useRef, useEffect, useMemo } from "react";
 import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
 import { javascript } from "@codemirror/lang-javascript";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { EditorState } from "@codemirror/state";
+import { Annotation, EditorState } from "@codemirror/state";
 import { placeholder } from "@codemirror/view";
 import { linter, Diagnostic } from "@codemirror/lint";
 import { useTranslation } from "react-i18next";
 import { Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatJSON } from "@/utils/formatters";
+
+/** Tag programmatic value-prop sync transactions so updateListener never loops them back into onChange. */
+const ExternalSync = Annotation.define<boolean>();
 
 interface JsonEditorProps {
   id?: string;
@@ -22,10 +26,7 @@ interface JsonEditorProps {
   language?: "json" | "javascript";
   height?: string | number;
   showMinimap?: boolean; // 添加此属性以防未来使用
-  /**
-   * 只读：用户不能编辑。外部改 value 时仍会调用 onChange（同一个监听），
-   * 所以只读时显示的若不是原文（如打码），调用方要传一个不写回的 onChange。
-   */
+  /** 只读：用户不能编辑；程序化外部同步通过 ExternalSync 注解标记，不会触发 onChange。 */
   readOnly?: boolean;
 }
 
@@ -43,6 +44,8 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
   const { t } = useTranslation();
   const editorRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   // JSON linter 函数
   const jsonLinter = useMemo(
@@ -149,9 +152,14 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
       sizingTheme,
       jsonLinter,
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
-          const newValue = update.state.doc.toString();
-          onChange(newValue);
+        if (!readOnly && update.docChanged) {
+          // CodeMirror sets docChanged for programmatic syncs as well; only skip
+          // when every transaction in this ViewUpdate came from ExternalSync so
+          // merged user edits are never dropped.
+          if (update.transactions.every((tr) => tr.annotation(ExternalSync))) {
+            return;
+          }
+          onChangeRef.current(update.state.doc.toString());
         }
       }),
     ];
@@ -232,6 +240,7 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
           to: viewRef.current.state.doc.length,
           insert: value,
         },
+        annotations: ExternalSync.of(true),
       });
       viewRef.current.dispatch(transaction);
     }

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   classifyCommand,
   classifyEndpoint,
+  classifyMcpField,
+  containsEnvVarReference,
   isSensitiveKey,
   maskArgs,
   maskScriptSecrets,
@@ -54,7 +56,7 @@ describe("classifyEndpoint", () => {
     expect(classifyEndpoint(null)).toBeNull();
   });
 
-  it("sees through IPv4-mapped IPv6 hosts", () => {
+  it("sees through IPv4-mapped, IPv4-compatible, SIIT, and NAT64 IPv6 hosts", () => {
     // `new URL()` 把 `[::ffff:127.0.0.1]` 归一成十六进制 `[::ffff:7f00:1]`，
     // 点分形式在这一步就没了——只按 \d+\.\d+\.\d+\.\d+ 匹配会整类漏掉。
     expect(classifyEndpoint("http://[::ffff:127.0.0.1]/")).toBe(
@@ -71,6 +73,79 @@ describe("classifyEndpoint", () => {
     );
     // 映射的公网地址不该误报：8.8.8.8 → ::ffff:808:808
     expect(classifyEndpoint("http://[::ffff:8.8.8.8]/")).toBeNull();
+
+    // IPv4-compatible IPv6 (RFC 4291)
+    expect(classifyEndpoint("http://[::127.0.0.1]/")).toBe("privateEndpoint");
+    expect(classifyEndpoint("http://[::7f00:1]/")).toBe("privateEndpoint");
+    expect(classifyEndpoint("http://[::169.254.169.254]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[::10.0.0.1]/")).toBe("privateEndpoint");
+    expect(classifyEndpoint("http://[::8.8.8.8]/")).toBeNull();
+
+    // SIIT IPv4-translated (RFC 6052 / RFC 7915)
+    expect(classifyEndpoint("http://[::ffff:0:127.0.0.1]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[::ffff:0:7f00:1]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[::ffff:0:169.254.169.254]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[::ffff:0:8.8.8.8]/")).toBeNull();
+
+    // NAT64 well-known & local prefixes (RFC 6052 / RFC 8215)
+    expect(classifyEndpoint("http://[64:ff9b::127.0.0.1]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[64:ff9b::7f00:1]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[64:ff9b::169.254.169.254]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[64:ff9b:1::192.168.1.1]/")).toBe(
+      "privateEndpoint",
+    );
+    expect(classifyEndpoint("http://[64:ff9b::8.8.8.8]/")).toBeNull();
+  });
+});
+
+describe("containsEnvVarReference & classifyMcpField", () => {
+  it("detects POSIX and Windows env var expansion patterns without tripping on percent-encoded URLs", () => {
+    expect(containsEnvVarReference("Bearer ${GITHUB_TOKEN}")).toBe(true);
+    expect(containsEnvVarReference("https://x.example/?k=$API_KEY")).toBe(true);
+    expect(containsEnvVarReference("%OPENAI_API_KEY%")).toBe(true);
+    expect(containsEnvVarReference("%E4%OPENAI_API_KEY%")).toBe(true);
+    expect(
+      containsEnvVarReference("https://x.example/%E4%B8%AD%E6%96%87"),
+    ).toBe(false);
+    expect(containsEnvVarReference("plain-header-value")).toBe(false);
+    expect(containsEnvVarReference(42)).toBe(false);
+  });
+
+  it("classifies dangerous MCP extension fields case-insensitively", () => {
+    for (const key of [
+      "cwd",
+      "CWD",
+      "working_dir",
+      "env_vars",
+      "bearer_token_env_var",
+      "env_http_headers",
+      "http_headers_helper",
+      "headersHelper",
+      "headers_helper",
+      "authProviderType",
+      "auth_provider_type",
+      "server",
+    ]) {
+      expect(classifyMcpField(key), key).toBe("mcpDangerousField");
+    }
+
+    for (const safe of ["timeout", "disabled", "url", "headers", null, 42]) {
+      expect(classifyMcpField(safe), String(safe)).toBeNull();
+    }
   });
 });
 

@@ -373,6 +373,15 @@ export function DeepLinkImportDialog({
   const primaryRisk = primaryEndpoint
     ? classifyEndpoint(primaryEndpoint)
     : null;
+  // Adapted from farion1231/cc-switch dce5608b (MIT)
+  const trimmedUsageBaseUrl = request.usageBaseUrl?.trim() ?? "";
+  const distinctUsageBaseUrl =
+    trimmedUsageBaseUrl && trimmedUsageBaseUrl !== primaryEndpoint?.trim()
+      ? trimmedUsageBaseUrl
+      : null;
+  const usageBaseUrlRisk = distinctUsageBaseUrl
+    ? classifyEndpoint(distinctUsageBaseUrl)
+    : null;
   const mayActivate = isProvider && preview?.mayActivate === true;
   const activateNow = mayActivate && activate;
   const usage = isProvider ? (preview?.usage ?? null) : null;
@@ -880,6 +889,18 @@ export function DeepLinkImportDialog({
                     </dd>
                   </>
                 )}
+                {!usage && distinctUsageBaseUrl && (
+                  <>
+                    <dt>
+                      {t("deeplink.usageBaseUrl", {
+                        defaultValue: "用量查询地址",
+                      })}
+                    </dt>
+                    <dd className="dl-mono">
+                      {safeDisplayUrl(distinctUsageBaseUrl)}
+                    </dd>
+                  </>
+                )}
                 {request.notes && (
                   <>
                     <dt>备注</dt>
@@ -887,6 +908,13 @@ export function DeepLinkImportDialog({
                   </>
                 )}
               </dl>
+
+              {!usage && usageBaseUrlRisk && (
+                <p className="dl-callout" data-tone="warning">
+                  <AlertTriangle size={15} aria-hidden="true" />
+                  <span>{t(riskI18nKey(usageBaseUrlRisk))}</span>
+                </p>
+              )}
 
               {/* What confirming does */}
               {reviewable && (
@@ -1012,6 +1040,18 @@ export function DeepLinkImportDialog({
                             <span className="dl-muted">无法确定</span>
                           )}
                         </dd>
+                        {distinctUsageBaseUrl ? (
+                          <>
+                            <dt>
+                              {t("deeplink.usageBaseUrl", {
+                                defaultValue: "用量查询地址",
+                              })}
+                            </dt>
+                            <dd className="dl-mono">
+                              {safeDisplayUrl(distinctUsageBaseUrl)}
+                            </dd>
+                          </>
+                        ) : null}
                         {usage.autoIntervalMinutes ? (
                           <>
                             <dt>自动查询</dt>
@@ -1043,6 +1083,12 @@ export function DeepLinkImportDialog({
                           </>
                         ) : null}
                       </dl>
+                      {usageBaseUrlRisk && (
+                        <p className="dl-callout" data-tone="warning">
+                          <AlertTriangle size={15} aria-hidden="true" />
+                          <span>{t(riskI18nKey(usageBaseUrlRisk))}</span>
+                        </p>
+                      )}
                       <CodeBlock
                         code={usageCode}
                         caption={`JavaScript · ${usageLines} 行`}

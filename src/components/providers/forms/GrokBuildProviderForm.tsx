@@ -42,6 +42,7 @@ import { maskToml } from "@/utils/deeplinkRisk";
 import type { ProviderFormProps, ProviderFormValues } from "./ProviderForm";
 import { BasicFormFields, MoreInfoFields } from "./BasicFormFields";
 import { CodexFormFields } from "./CodexFormFields";
+import { ImeSafeNativeInput } from "./ImeSafeInput";
 import { ProviderPresetSelector } from "./ProviderPresetSelector";
 import {
   grokBuildOfficialPreset,
@@ -738,11 +739,10 @@ export function GrokBuildProviderForm({
                   })}
                   htmlFor="grokbuild-profile"
                 >
-                  <input
+                  <ImeSafeNativeInput
                     id="grokbuild-profile"
                     value={profile}
-                    onChange={(event) => {
-                      const value = event.target.value;
+                    onValueChange={(value) => {
                       setProfile(value);
                       syncStructuredConfig({ model: value });
                     }}

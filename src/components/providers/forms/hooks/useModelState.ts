@@ -1,3 +1,4 @@
+// Adapted from farion1231/cc-switch 3817c2b2 (MIT)
 import { useState, useCallback, useEffect, useRef } from "react";
 import { stripClaudeOneMMarker } from "@/utils/toolProviderConfig";
 
@@ -11,6 +12,11 @@ export {
 interface UseModelStateProps {
   settingsConfig: string;
   onConfigChange: (config: string) => void;
+  /**
+   * Read the live settingsConfig on event time so concurrent JSON editor edits
+   * are not overwritten by a stale render-time snapshot.
+   */
+  getSettingsConfig?: () => string;
 }
 
 export type ClaudeModelEnvField =
@@ -112,6 +118,7 @@ function parseModelsFromConfig(settingsConfig: string) {
 export function useModelState({
   settingsConfig,
   onConfigChange,
+  getSettingsConfig,
 }: UseModelStateProps) {
   const initial = useState(() => parseModelsFromConfig(settingsConfig))[0];
   const [claudeModel, setClaudeModel] = useState(initial.model);
@@ -188,9 +195,8 @@ export function useModelState({
       if (field === "CLAUDE_CODE_SUBAGENT_MODEL") setSubagentModel(value);
 
       try {
-        const currentConfig = latestConfigRef.current
-          ? JSON.parse(latestConfigRef.current)
-          : { env: {} };
+        const currentRaw = getSettingsConfig?.() ?? latestConfigRef.current;
+        const currentConfig = currentRaw ? JSON.parse(currentRaw) : { env: {} };
         if (!currentConfig.env) currentConfig.env = {};
         const env = currentConfig.env as Record<string, unknown>;
 
@@ -211,7 +217,7 @@ export function useModelState({
         console.error("Failed to update model config:", err);
       }
     },
-    [onConfigChange],
+    [getSettingsConfig, onConfigChange],
   );
 
   return {

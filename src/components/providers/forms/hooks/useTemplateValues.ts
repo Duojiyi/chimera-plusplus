@@ -1,3 +1,4 @@
+// Adapted from farion1231/cc-switch 3817c2b2 (MIT)
 import { useState, useEffect, useCallback, useMemo } from "react";
 import type {
   ProviderPreset,
@@ -20,6 +21,11 @@ interface UseTemplateValuesProps {
   presetEntries: PresetEntry[];
   settingsConfig: string;
   onConfigChange: (config: string) => void;
+  /**
+   * Read the live settingsConfig on event time so concurrent JSON editor edits
+   * are not overwritten by a stale render-time snapshot.
+   */
+  getSettingsConfig?: () => string;
 }
 
 /**
@@ -168,6 +174,7 @@ export function useTemplateValues({
   presetEntries,
   settingsConfig,
   onConfigChange,
+  getSettingsConfig,
 }: UseTemplateValuesProps) {
   const [templateValues, setTemplateValues] = useState<TemplateValueMap>({});
 
@@ -240,7 +247,7 @@ export function useTemplateValues({
         try {
           const configString = applyTemplateValuesToConfigString(
             selectedPreset.settingsConfig,
-            settingsConfig,
+            getSettingsConfig?.() ?? settingsConfig,
             nextValues,
           );
           onConfigChange(configString);
@@ -251,7 +258,7 @@ export function useTemplateValues({
         return nextValues;
       });
     },
-    [selectedPreset, settingsConfig, onConfigChange],
+    [selectedPreset, getSettingsConfig, settingsConfig, onConfigChange],
   );
 
   // 验证所有模板值是否已填写

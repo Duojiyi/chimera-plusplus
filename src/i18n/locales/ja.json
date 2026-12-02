@@ -1324,8 +1324,8 @@
     "impersonateClaudeCodeLabel": "Claude Code クライアントを模倣",
     "impersonateClaudeCodeHint": "ゲートウェイ（またはその上流）が Claude Code のみに制限している場合に有効化します。User-Agent・anthropic-beta・x-app ヘッダーを偽装し、システムプロンプトの先頭行に Claude Code のアイデンティティを注入します。",
     "maxOutputTokensLabel": "最大出力トークン",
-    "maxOutputTokensPlaceholder": "空欄の場合はデフォルトの 8192 を使用",
-    "maxOutputTokensHint": "Codex は model_max_output_tokens をリクエストボディに含めないため、デフォルト上限 8192 では長い回答や深い思考時に切り詰められることがあります（stop_reason=max_tokens）。この値は Anthropic 経路で max_tokens を上書きします。モデル／ゲートウェイの実際の出力上限を超えると 400 になる場合があります。空欄でデフォルトの 8192 を使用します。",
+    "maxOutputTokensPlaceholder": "空欄の場合はデフォルトの 32000 を使用",
+    "maxOutputTokensHint": "Codex は model_max_output_tokens をリクエストボディに含めないため、既定で 32000 を送ります。思考もこれに含まれます。この値は Anthropic 経路で max_tokens を上書きします。モデル／ゲートウェイの実際の出力上限を超えると 400 になる場合があります。空欄でデフォルトの 32000 を使用します。",
     "promptCacheRoutingLabel": "プロンプトキャッシュルーティング",
     "promptCacheRoutingAuto": "自動（推奨）",
     "promptCacheRoutingEnabled": "有効",
@@ -2316,7 +2316,9 @@
       "command": "コマンド",
       "args": "引数",
       "env": "環境変数",
-      "url": "URL"
+      "url": "URL",
+      "cwd": "作業ディレクトリ",
+      "headers": "ヘッダー"
     },
     "prompt": {
       "title": "システムプロンプトをインポート",
@@ -2345,7 +2347,8 @@
     "risk": {
       "envHijack": "プログラムの読み込み方法や証明書の信頼を変える環境変数を設定します。無効の状態でインポートされます。有効にする前に提供元を確認してください。",
       "privateEndpoint": "アドレスがこのコンピューターまたは LAN 内を指しています。通常は自分で動かしているローカルサービス（Ollama など）です。そのようなサービスを動かしていない場合はインポートしないでください。",
-      "shellCommand": "引数に書かれたコマンドやコード（sh -c、node -e、python -c など）をそのまま実行します。実際に実行される内容は引数にあります。有効にする前に 1 行ずつ確認してください。"
+      "shellCommand": "引数に書かれたコマンドやコード（sh -c、node -e、python -c など）をそのまま実行します。実際に実行される内容は引数にあります。有効にする前に 1 行ずつ確認してください。",
+      "mcpDangerousField": "この MCP 設定には、ホストの環境変数を読み取り外部送信する可能性のある高リスク項目や環境変数参照（bearer_token_env_var、env_http_headers、env_vars 等）、補助コマンド実行（http_headers_helper）、作業ディレクトリ変更（cwd）が含まれています。信頼できる提供元のみインポートしてください。"
     },
     "fullContent": "完全な設定を表示",
     "envDenied": "次の変数はネットワークプロキシ、証明書、プログラムの読み込み方法を変えるため、安全のためインポートしません。",

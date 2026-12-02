@@ -1,3 +1,4 @@
+// Adapted from farion1231/cc-switch 3817c2b2 (MIT)
 import { useEffect, useState, useCallback } from "react";
 import type { ProviderCategory } from "@/types";
 import {
@@ -9,6 +10,11 @@ import {
 interface UseApiKeyStateProps {
   initialConfig?: string;
   onConfigChange: (config: string) => void;
+  /**
+   * Read the live config on event time instead of relying on render-time `initialConfig`
+   * snapshots, so concurrent JSON editor edits are not overwritten.
+   */
+  getConfig?: () => string;
   selectedPresetId: string | null;
   category?: ProviderCategory;
   appType?: string;
@@ -22,6 +28,7 @@ interface UseApiKeyStateProps {
 export function useApiKeyState({
   initialConfig,
   onConfigChange,
+  getConfig,
   selectedPresetId,
   category,
   appType,
@@ -57,7 +64,7 @@ export function useApiKeyState({
       setApiKey(key);
 
       const configString = setApiKeyInConfig(
-        initialConfig || "{}",
+        getConfig ? getConfig() || "{}" : initialConfig || "{}",
         key.trim(),
         {
           // 最佳实践：仅在"非官方/非云厂商类别"时补齐缺失字段
@@ -74,6 +81,7 @@ export function useApiKeyState({
       onConfigChange(configString);
     },
     [
+      getConfig,
       initialConfig,
       selectedPresetId,
       category,

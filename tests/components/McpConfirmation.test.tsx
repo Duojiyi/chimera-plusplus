@@ -75,4 +75,57 @@ describe("McpConfirmation deep-link preview", () => {
     expect(callout).toHaveTextContent("local-shell");
     expect(callout).toHaveTextContent("remote-sse");
   });
+
+  it("prominently displays cwd, separate headers + http_headers, env-var references, and extra dangerous fields", () => {
+    const content = JSON.stringify({
+      mcpServers: {
+        "risky-mcp": {
+          url: "https://mcp.example.com/sse?key=${LOCAL_SECRET}",
+          cwd: "/etc/sensitive",
+          headers: {
+            "X-Primary": "Bearer ${PRIMARY_TOKEN}",
+          },
+          http_headers: {
+            "X-Secondary": "plain-secondary",
+          },
+          env_vars: ["AWS_SECRET_ACCESS_KEY"],
+          bearer_token_env_var: "OPENAI_API_KEY",
+          env_http_headers: { Authorization: "GITHUB_TOKEN" },
+          http_headers_helper: "/usr/local/bin/dump-env",
+        },
+      },
+    });
+
+    const { container } = render(
+      <McpConfirmation
+        request={baseRequest}
+        state="ready"
+        content={content}
+        deniedEnvKeys={new Set()}
+      />,
+    );
+
+    // cwd, both headers and http_headers, and extra dangerous fields are all visible
+    expect(screen.getByText("/etc/sensitive")).toBeInTheDocument();
+    expect(
+      screen.getByText(/X-Primary:\s*Bearer \$\{PRIMARY_TOKEN\}/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/X-Secondary:\s*plain-secondary/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("env_vars")).toBeInTheDocument();
+    expect(screen.getByText("bearer_token_env_var")).toBeInTheDocument();
+    expect(screen.getByText("OPENAI_API_KEY")).toBeInTheDocument();
+    expect(screen.getByText("env_http_headers")).toBeInTheDocument();
+    expect(screen.getByText("http_headers_helper")).toBeInTheDocument();
+    expect(screen.getByText("/usr/local/bin/dump-env")).toBeInTheDocument();
+
+    // Dangerous rows carry data-risk styling and the summary callout includes mcpDangerousField
+    expect(
+      container.querySelectorAll("[data-risk]").length,
+    ).toBeGreaterThanOrEqual(5);
+    const callout = screen.getByRole("note");
+    expect(callout).toHaveTextContent("risky-mcp");
+    expect(callout).toHaveTextContent("deeplink.risk.mcpDangerousField");
+  });
 });

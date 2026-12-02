@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Zap } from "lucide-react";
 import { EditorLabel } from "@/components/providers/ProviderEditorFields";
+import { ImeSafeNativeInput } from "../ImeSafeInput";
 
 interface EndpointFieldProps {
   id: string;
@@ -100,11 +101,11 @@ export function EndpointField({
           </span>
         )}
       </div>
-      <input
+      <ImeSafeNativeInput
         id={id}
         type="text"
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onValueChange={onChange}
         placeholder={placeholder}
         aria-describedby={effectiveHint ? `${id}-hint` : undefined}
         autoComplete="off"

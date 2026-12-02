@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ImeSafeInput } from "../ImeSafeInput";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -46,11 +46,11 @@ export function ModelInputWithFetch({
 
     return (
       <div className="flex gap-1">
-        <Input
+        <ImeSafeInput
           id={id}
           type="text"
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onValueChange={onChange}
           placeholder={placeholder}
           autoComplete="off"
           className="flex-1"
@@ -89,11 +89,11 @@ export function ModelInputWithFetch({
   if (isLoading) {
     return (
       <div className="flex gap-1">
-        <Input
+        <ImeSafeInput
           id={id}
           type="text"
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onValueChange={onChange}
           placeholder={placeholder}
           autoComplete="off"
           className="flex-1"
@@ -109,11 +109,11 @@ export function ModelInputWithFetch({
   if (onFetch) {
     return (
       <div className="flex gap-1">
-        <Input
+        <ImeSafeInput
           id={id}
           type="text"
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onValueChange={onChange}
           placeholder={placeholder}
           autoComplete="off"
           className="flex-1"
@@ -134,11 +134,11 @@ export function ModelInputWithFetch({
 
   // 无 onFetch: 纯 Input
   return (
-    <Input
+    <ImeSafeInput
       id={id}
       type="text"
       value={value}
-      onChange={(e) => onChange(e.target.value)}
+      onValueChange={onChange}
       placeholder={placeholder}
       autoComplete="off"
     />
