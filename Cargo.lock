@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "codex-archive"
 version = "0.1.0"
-source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=474658de8b3013d6f2ee68ce0cc0402219de11cc#474658de8b3013d6f2ee68ce0cc0402219de11cc"
+source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=8134797936f76f59226c7f6144866353bd393769#8134797936f76f59226c7f6144866353bd393769"
 dependencies = [
  "zip",
 ]
@@ -828,7 +828,7 @@ dependencies = [
 [[package]]
 name = "codex-theme-engine"
 version = "0.1.0"
-source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=474658de8b3013d6f2ee68ce0cc0402219de11cc#474658de8b3013d6f2ee68ce0cc0402219de11cc"
+source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=8134797936f76f59226c7f6144866353bd393769#8134797936f76f59226c7f6144866353bd393769"
 dependencies = [
  "base64 0.23.1",
  "codex-archive",
@@ -848,7 +848,7 @@ dependencies = [
 [[package]]
 name = "codex-win-engine"
 version = "0.1.0"
-source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=474658de8b3013d6f2ee68ce0cc0402219de11cc#474658de8b3013d6f2ee68ce0cc0402219de11cc"
+source = "git+https://github.com/Wangnov/Codex-App-Manager.git?rev=8134797936f76f59226c7f6144866353bd393769#8134797936f76f59226c7f6144866353bd393769"
 dependencies = [
  "codex-archive",
  "libc",
