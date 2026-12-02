@@ -53,7 +53,15 @@ fn set_live(login: &MemoryLogin, credential: &Value) {
 fn live_sub(login: &MemoryLogin) -> Option<String> {
     let raw = login.value.lock().unwrap().clone()?;
     let credential = keychain::decode(&raw).ok()?;
-    oauth::identity(credential["id_token"].as_str()?)?.sub
+    identity::identity(credential["id_token"].as_str()?)?.sub
+}
+
+fn dir_holds_file_with(dir: &Path, bytes: &[u8]) -> bool {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .any(|entry| std::fs::read(entry.path()).is_ok_and(|content| content == bytes))
 }
 
 fn manager() -> (tempfile::TempDir, Arc<MemoryLogin>, AgyAccountManager) {
@@ -66,7 +74,7 @@ fn manager() -> (tempfile::TempDir, Arc<MemoryLogin>, AgyAccountManager) {
 async fn add(manager: &AgyAccountManager, sub: &str) {
     let mut store = manager.store.lock().await;
     let credential = credential(sub, "fresh");
-    let claims = oauth::identity(credential["id_token"].as_str().unwrap()).unwrap();
+    let claims = identity::identity(credential["id_token"].as_str().unwrap()).unwrap();
     upsert(&mut store, credential, &claims);
     manager.persist(&store).unwrap();
 }
@@ -76,23 +84,59 @@ async fn add(manager: &AgyAccountManager, sub: &str) {
 mod switching {
     use super::*;
 
+    /// agy 1.5 自己写回钥匙串的格式：没有 id_token，只有 id_token_email 和 writer_id。
+    fn agy15_credential(sub: &str, access: &str) -> Value {
+        let mut credential = credential(sub, access);
+        let object = credential.as_object_mut().unwrap();
+        object.remove("id_token");
+        object.insert("id_token_email".into(), json!(format!("{sub}@example.com")));
+        object.insert("writer_id".into(), json!("w1"));
+        credential
+    }
+
     #[tokio::test]
-    async fn status_collects_the_login_agy_already_has() {
-        let (_dir, login, manager) = manager();
+    async fn status_reports_an_uncollected_login_and_import_collects_it() {
+        let (dir, login, manager) = manager();
         set_live(&login, &credential("alice", "a1"));
+        // 查看状态不收录没见过的号，只报出它的名字，不写账号表
+        let status = manager.status().await.unwrap();
+        assert_eq!(status.current_account_id, None);
+        assert!(status.accounts.is_empty());
+        assert_eq!(
+            status.uncollected_login.as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(manager.current_account_id().await, None);
+        assert!(!dir.path().join(STORE_FILENAME).exists());
+
+        // 用户显式点「收录」才收进来
+        let account = manager.import_current().await.unwrap();
+        assert_eq!(account.id, "alice");
         let status = manager.status().await.unwrap();
         assert_eq!(status.current_account_id.as_deref(), Some("alice"));
         assert_eq!(status.accounts.len(), 1);
+        assert_eq!(status.uncollected_login, None);
+        assert_eq!(*login.writes.lock().unwrap(), 0, "查看、收录都不写钥匙串");
+    }
+
+    #[tokio::test]
+    async fn status_refreshes_the_copy_of_a_collected_login() {
+        let (_dir, login, manager) = manager();
+        add(&manager, "alice").await;
+        set_live(&login, &credential("alice", "renewed"));
+        let status = manager.status().await.unwrap();
+        assert_eq!(status.current_account_id.as_deref(), Some("alice"));
+        assert_eq!(status.uncollected_login, None);
+        let store = manager.store.lock().await;
         assert_eq!(
-            status.accounts[0].email.as_deref(),
-            Some("alice@example.com")
+            store.accounts["alice"].credential["token"]["access_token"],
+            "renewed"
         );
-        assert_eq!(*login.writes.lock().unwrap(), 0, "查看状态不写钥匙串");
     }
 
     #[tokio::test]
     async fn status_leaves_a_locked_keychain_alone_but_switch_can_unlock_it() {
-        let (_dir, login, manager) = manager();
+        let (dir, login, manager) = manager();
         set_live(&login, &credential("alice", "a1"));
         add(&manager, "bob").await;
         *login.locked.lock().unwrap() = true;
@@ -104,30 +148,77 @@ mod switching {
 
         manager.switch_to("bob").await.unwrap();
         assert_eq!(live_sub(&login).as_deref(), Some("bob"));
-        assert!(manager
+        // 没收录过的 alice 只暂存，不自动收进账号表
+        assert!(!manager
             .list()
             .await
             .iter()
             .any(|account| account.id == "alice"));
+        assert!(stash::raw_of(&dir.path().join(STASH_FILENAME), "alice").is_some());
     }
 
     #[tokio::test]
-    async fn switching_writes_the_target_and_keeps_the_displaced_login() {
+    async fn switching_stashes_an_uncollected_displaced_login_without_collecting_it() {
         let (dir, login, manager) = manager();
         add(&manager, "bob").await;
-        // agy 登着一个 CC Switch 还没见过的号
         set_live(&login, &credential("alice", "a1"));
+        let original = login.value.lock().unwrap().clone().unwrap();
 
         manager.switch_to("bob").await.unwrap();
         assert_eq!(live_sub(&login).as_deref(), Some("bob"));
 
-        // 被顶掉的 alice 收录了，能切回去
         let reopened = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login.clone());
         let ids: Vec<_> = reopened.list().await.into_iter().map(|a| a.id).collect();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&"alice".to_string()));
-        reopened.switch_to("alice").await.unwrap();
+        assert_eq!(ids, vec!["bob".to_string()]);
+        let stash_path = dir.path().join(STASH_FILENAME);
+        assert_eq!(stash::raw_of(&stash_path, "alice"), Some(original.clone()));
+
+        // 用户之后重新登回 alice 并显式收录：暂存里那份清理掉
+        *login.value.lock().unwrap() = Some(original);
+        reopened.import_current().await.unwrap();
+        assert_eq!(stash::raw_of(&stash_path, "alice"), None);
+    }
+
+    #[tokio::test]
+    async fn stash_keeps_one_entry_per_account_and_reads_the_legacy_format() {
+        let (dir, login, manager) = manager();
+        let stash_path = dir.path().join(STASH_FILENAME);
+        std::fs::write(
+            &stash_path,
+            serde_json::to_vec(&json!({"raw": "legacy", "saved_at": 1})).unwrap(),
+        )
+        .unwrap();
+        add(&manager, "bob").await;
+        set_live(&login, &credential("alice", "a1"));
+        manager.switch_to("bob").await.unwrap();
+        set_live(&login, &credential("carol", "c1"));
+        manager.switch_to("bob").await.unwrap();
+
+        assert_eq!(
+            stash::raw_of(&stash_path, stash::UNRECOGNIZED_KEY).as_deref(),
+            Some("legacy")
+        );
+        assert!(stash::raw_of(&stash_path, "alice").is_some());
+        assert!(stash::raw_of(&stash_path, "carol").is_some());
+        assert_eq!(manager.list().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_stash_stops_the_switch_and_is_kept() {
+        let (dir, login, manager) = manager();
+        let stash_path = dir.path().join(STASH_FILENAME);
+        std::fs::write(&stash_path, b"{ not json").unwrap();
+        add(&manager, "bob").await;
+        set_live(&login, &credential("alice", "a1"));
+
+        let error = manager.switch_to("bob").await.unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::Localized { key, .. } if key == "agy.account.login_stash_unreadable"
+        ));
         assert_eq!(live_sub(&login).as_deref(), Some("alice"));
+        assert_eq!(*login.writes.lock().unwrap(), 0);
+        assert_eq!(std::fs::read(&stash_path).unwrap(), b"{ not json");
     }
 
     #[tokio::test]
@@ -136,7 +227,6 @@ mod switching {
         add(&manager, "alice").await;
         add(&manager, "bob").await;
         manager.switch_to("alice").await.unwrap();
-        // agy 续期后把新的 access token 写回钥匙串
         set_live(&login, &credential("alice", "renewed"));
         manager.switch_to("bob").await.unwrap();
         let store = manager.store.lock().await;
@@ -150,26 +240,26 @@ mod switching {
     async fn switching_to_the_current_login_writes_nothing() {
         let (_dir, login, manager) = manager();
         set_live(&login, &credential("alice", "a1"));
-        manager.status().await.unwrap();
+        manager.import_current().await.unwrap();
         manager.switch_to("alice").await.unwrap();
         assert_eq!(*login.writes.lock().unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn removing_the_live_account_keeps_it_out_until_switched_away() {
-        let (_dir, login, manager) = manager();
+    async fn removing_the_live_account_keeps_it_out_and_stashes_it_on_switch() {
+        let (dir, login, manager) = manager();
         add(&manager, "bob").await;
         set_live(&login, &credential("alice", "a1"));
-        manager.status().await.unwrap();
+        manager.import_current().await.unwrap();
         manager.remove("alice").await.unwrap();
-        // 删掉后查看状态不会又收回来，钥匙串也没动
         let status = manager.status().await.unwrap();
         assert_eq!(status.current_account_id, None);
         assert_eq!(status.accounts.len(), 1);
         assert_eq!(live_sub(&login).as_deref(), Some("alice"));
-        // 切走时照样收录，不丢登录
+        // 切走时不复活，登录暂存起来不丢
         manager.switch_to("bob").await.unwrap();
-        assert_eq!(manager.list().await.len(), 2);
+        assert_eq!(manager.list().await.len(), 1);
+        assert!(stash::raw_of(&dir.path().join(STASH_FILENAME), "alice").is_some());
     }
 
     #[tokio::test]
@@ -178,10 +268,10 @@ mod switching {
         add(&manager, "bob").await;
         *login.value.lock().unwrap() = Some("something-else".into());
         manager.switch_to("bob").await.unwrap();
-        let stash: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join(STASH_FILENAME)).unwrap())
-                .unwrap();
-        assert_eq!(stash["raw"], "something-else");
+        assert_eq!(
+            stash::raw_of(&dir.path().join(STASH_FILENAME), stash::UNRECOGNIZED_KEY).as_deref(),
+            Some("something-else")
+        );
         assert_eq!(live_sub(&login).as_deref(), Some("bob"));
     }
 
@@ -200,94 +290,40 @@ mod switching {
         assert!(manager.switch_to("bob").await.is_err());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn account_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, _login, manager) = manager();
-        add(&manager, "bob").await;
-        let mode = std::fs::metadata(dir.path().join(STORE_FILENAME))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+    async fn cli_login_flow_waits_for_a_new_keychain_login_and_stashes_uncollected_current() {
+        let (dir, login, manager) = manager();
+        set_live(&login, &credential("alice", "a1"));
+        let start = manager.start_login().await.unwrap();
+        assert!(manager.list().await.is_empty());
+        assert!(stash::raw_of(&dir.path().join(STASH_FILENAME), "alice").is_some());
+        // 钥匙串还没换：继续等
+        assert!(manager.poll_login(&start.flow_id).await.unwrap().is_none());
+        // 用户在 agy CLI 里登进了新号（agy 1.5 格式，无 id_token，靠 id_token_email 识别）
+        set_live(&login, &agy15_credential("bob", "b1"));
+        let account = manager.poll_login(&start.flow_id).await.unwrap().unwrap();
+        assert_eq!(account.id, "email:bob@example.com");
+        assert_eq!(account.email.as_deref(), Some("bob@example.com"));
+        assert_eq!(manager.list().await.len(), 1);
+        assert!(manager.poll_login(&start.flow_id).await.is_err());
+        assert_eq!(*login.writes.lock().unwrap(), 0, "加号不写钥匙串");
     }
 
     #[tokio::test]
-    async fn quota_uses_the_token_agy_refreshed_for_the_live_account() {
-        let (_dir, login, manager) = manager();
-        add(&manager, "alice").await;
-        let mut live = credential("alice", "renewed-by-agy");
-        live["token"]["expiry"] = json!(in_an_hour());
-        set_live(&login, &live);
-        assert_eq!(
-            manager.access_token("alice").await.unwrap(),
-            "renewed-by-agy"
-        );
-        assert_eq!(*login.writes.lock().unwrap(), 0, "查额度不写钥匙串");
-    }
-
-    #[tokio::test]
-    async fn following_cards_query_the_account_agy_is_signed_in_with() {
-        let (_dir, login, manager) = manager();
-        assert_eq!(
-            manager.live_account_id().await,
-            None,
-            "agy 没登录时改问 agy"
-        );
-
-        add(&manager, "alice").await;
-        set_live(&login, &credential("bob", "b1"));
-        // 还没收录的号也收进来，之后直接查
-        assert_eq!(manager.live_account_id().await.as_deref(), Some("bob"));
-        assert_eq!(manager.list().await.len(), 2);
-
-        // 在 CC Switch 里删掉的号不再收回来，改问 agy
-        manager.remove("bob").await.unwrap();
-        assert_eq!(manager.live_account_id().await, None);
-        assert_eq!(*login.writes.lock().unwrap(), 0);
-    }
-
-    /// agy 1.5 自己写回钥匙串的格式：没有 id_token，只有 id_token_email 和 writer_id。
-    fn agy15_credential(sub: &str, access: &str) -> Value {
-        let mut credential = credential(sub, access);
-        let object = credential.as_object_mut().unwrap();
-        object.remove("id_token");
-        object.insert("id_token_email".into(), json!(format!("{sub}@example.com")));
-        object.insert("writer_id".into(), json!("w1"));
-        credential
-    }
-
-    #[tokio::test]
-    async fn agy15_login_is_recognized_by_its_refresh_token() {
+    async fn agy15_login_is_recognized_by_refresh_token_and_email() {
         let (_dir, login, manager) = manager();
         add(&manager, "alice").await;
         add(&manager, "bob").await;
-        let mut live = agy15_credential("alice", "renewed-by-agy15");
-        live["token"]["expiry"] = json!(in_an_hour());
-        set_live(&login, &live);
-
+        set_live(&login, &agy15_credential("alice", "renewed-by-agy15"));
         let status = manager.status().await.unwrap();
         assert_eq!(status.current_account_id.as_deref(), Some("alice"));
-        assert_eq!(status.accounts.len(), 2, "不会多出一个认不出的号");
-        // agy 续过的令牌照样收回来，查额度直接用
-        assert_eq!(
-            manager.access_token("alice").await.unwrap(),
-            "renewed-by-agy15"
-        );
-        assert_eq!(*login.writes.lock().unwrap(), 0);
-    }
+        assert_eq!(status.accounts.len(), 2);
 
-    #[tokio::test]
-    async fn agy15_login_falls_back_to_the_email() {
-        let (_dir, login, manager) = manager();
-        add(&manager, "alice").await;
-        // 在 agy 里重新登录过：refresh token 换了，邮箱没变（大小写不同也认）
-        let mut live = agy15_credential("alice", "a2");
-        live["token"]["refresh_token"] = json!("another-refresh");
-        live["id_token_email"] = json!("Alice@Example.com");
-        set_live(&login, &live);
-        assert_eq!(manager.live_account_id().await.as_deref(), Some("alice"));
+        let mut relogged = agy15_credential("alice", "a2");
+        relogged["token"]["refresh_token"] = json!("another-refresh");
+        relogged["id_token_email"] = json!("Alice@Example.com");
+        set_live(&login, &relogged);
+        assert_eq!(manager.current_account_id().await.as_deref(), Some("alice"));
         let store = manager.store.lock().await;
         assert_eq!(
             store.accounts["alice"].credential["token"]["refresh_token"],
@@ -296,25 +332,7 @@ mod switching {
     }
 
     #[tokio::test]
-    async fn switching_away_from_an_agy15_login_does_not_stash_it() {
-        let (dir, login, manager) = manager();
-        add(&manager, "alice").await;
-        add(&manager, "bob").await;
-        set_live(&login, &agy15_credential("alice", "a2"));
-        manager.switch_to("bob").await.unwrap();
-        assert_eq!(live_sub(&login).as_deref(), Some("bob"));
-        assert!(!dir.path().join(STASH_FILENAME).exists());
-        // 切回 alice 时写的是 agy 写回的那份（新格式），核对照样通过
-        manager.switch_to("alice").await.unwrap();
-        let raw = login.value.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            keychain::decode(&raw).unwrap()["id_token_email"],
-            "alice@example.com"
-        );
-    }
-
-    #[tokio::test]
-    async fn removing_an_agy15_live_account_keeps_it_out_and_recovers_it_on_switch() {
+    async fn removing_an_agy15_live_account_keeps_it_out_and_stashes_on_switch() {
         let (dir, login, manager) = manager();
         add(&manager, "alice").await;
         add(&manager, "bob").await;
@@ -322,106 +340,60 @@ mod switching {
 
         manager.remove("alice").await.unwrap();
         assert_eq!(*login.writes.lock().unwrap(), 0, "删账号不动钥匙串");
-        // agy 1.5 的钥匙串条目没有 id_token，删掉后依然靠 dismissed_emails 本地识别，
-        // 不会发网请求，也不会重新塞回列表
         let status = manager.status().await.unwrap();
         assert_eq!(status.current_account_id, None);
         assert_eq!(status.accounts.len(), 1);
-        assert_eq!(manager.live_account_id().await, None);
+        assert_eq!(manager.current_account_id().await, None);
 
-        // 切走时照样收录回 accounts，不会当成不认识的登录存进 stash
         manager.switch_to("bob").await.unwrap();
-        assert!(!dir.path().join(STASH_FILENAME).exists());
-        assert_eq!(manager.list().await.len(), 2);
+        assert_eq!(manager.list().await.len(), 1);
+        let stash_path = dir.path().join(STASH_FILENAME);
+        assert!(stash::raw_of(&stash_path, "alice").is_some());
+        assert_eq!(stash::raw_of(&stash_path, stash::UNRECOGNIZED_KEY), None);
     }
 
     #[tokio::test]
-    async fn legacy_dismissed_account_backfills_dismissed_email_once_recognized() {
-        let (_dir, login, manager) = manager();
-        // 模拟旧版删过的账号：只有 dismissed 里的 sub，没有 dismissed_emails
-        {
-            let mut store = manager.store.lock().await;
-            store.dismissed.push("alice".into());
-            manager.persist(&store).unwrap();
-        }
-        // 第一次经带 id_token 的旧格式或 userinfo 认出是谁时，顺手把邮箱补进 dismissed_emails
-        set_live(&login, &credential("alice", "a1"));
-        let status = manager.status().await.unwrap();
-        assert_eq!(status.current_account_id, None);
-        assert!(status.accounts.is_empty());
-        {
-            let store = manager.store.lock().await;
-            assert_eq!(
-                store.dismissed_emails.get("alice").map(String::as_str),
-                Some("alice@example.com")
-            );
-        }
-        // 之后 agy 1.5 改写成不带 id_token 的新格式，直接靠补齐的 dismissed_emails 本地识别
-        set_live(&login, &agy15_credential("alice", "a2"));
-        let status = manager.status().await.unwrap();
-        assert_eq!(status.current_account_id, None);
-        assert!(status.accounts.is_empty());
-    }
-
-    #[tokio::test]
-    async fn stored_refreshed_token_is_not_overwritten_by_stale_keychain_login() {
-        let (_dir, login, manager) = manager();
+    async fn an_unreadable_account_file_is_kept_instead_of_overwritten() {
+        let (dir, login, manager) = manager();
         add(&manager, "alice").await;
-        // 钥匙串里还是过期的旧令牌，CC Switch 查额度时已经续期并存在自己的副本里
-        set_live(&login, &agy15_credential("alice", "expired-in-keychain"));
-        {
-            let mut store = manager.store.lock().await;
-            let cred = &mut store.accounts.get_mut("alice").unwrap().credential;
-            cred["token"]["access_token"] = json!("refreshed-by-cc-switch");
-            cred["token"]["expiry"] = json!(in_an_hour());
-        }
-        assert_eq!(
-            manager
-                .status()
-                .await
-                .unwrap()
-                .current_account_id
-                .as_deref(),
-            Some("alice")
+        add(&manager, "bob").await;
+        let store_path = dir.path().join(STORE_FILENAME);
+        let mut unreadable = std::fs::read(&store_path).unwrap();
+        unreadable.extend_from_slice(b"\n}");
+        std::fs::write(&store_path, &unreadable).unwrap();
+        set_live(&login, &credential("carol", "c1"));
+
+        let reopened = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login.clone());
+        reopened.import_current().await.unwrap();
+
+        assert!(
+            dir_holds_file_with(dir.path(), &unreadable),
+            "the unreadable account file was overwritten"
         );
-        assert_eq!(
-            manager.access_token("alice").await.unwrap(),
-            "refreshed-by-cc-switch"
-        );
+        let has_quarantine_name = std::fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{STORE_FILENAME}.unreadable-"))
+        });
+        assert!(has_quarantine_name);
     }
 
-    /// 真机钥匙串冒烟：读写一条测试专用的条目（不是 agy 那条），确认写入（macOS 经 `security -i`，
-    /// Windows 经凭据管理器）、原地更新、读回都正常。默认不跑：`cargo test agy_account -- --ignored`。
-    #[test]
-    #[ignore]
-    #[cfg(any(target_os = "macos", windows))]
-    fn real_keychain_round_trip_on_a_test_item() {
-        let store = keychain::SystemKeychain::named("cc-switch-agy-selftest", "probe");
-        let first = keychain::encode(&credential("probe", "one")).unwrap();
-        store.write(&first).unwrap();
-        assert_eq!(store.read().unwrap().as_deref(), Some(first.as_str()));
-        let second = keychain::encode(&credential("probe", "two")).unwrap();
-        store.write(&second).unwrap();
-        assert_eq!(store.read().unwrap().as_deref(), Some(second.as_str()));
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("/usr/bin/security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                "cc-switch-agy-selftest",
-                "-a",
-                "probe",
-            ])
-            .output();
-        #[cfg(windows)]
-        let _ = std::process::Command::new("cmdkey")
-            .arg("/delete:cc-switch-agy-selftest:probe")
-            .output();
+    #[tokio::test]
+    async fn record_and_read_last_quota_snapshot() {
+        let (_dir, _login, manager) = manager();
+        add(&manager, "alice").await;
+        assert!(manager.last_quota("alice").await.is_none());
+        let snapshot = SubscriptionQuota::not_found("agy");
+        manager.record_quota("alice", &snapshot).await;
+        assert_eq!(
+            manager.last_quota("alice").await.map(|q| q.tool),
+            Some("agy".to_string())
+        );
     }
 }
 
 #[tokio::test]
-async fn removing_from_cc_switch_never_touches_the_keychain() {
+async fn removing_from_store_never_touches_the_keychain() {
     let (_dir, login, manager) = manager();
     add(&manager, "bob").await;
     set_live(&login, &credential("bob", "b1"));
@@ -438,44 +410,42 @@ async fn unknown_login_flow_reports_an_error() {
     assert!(!manager.cancel_login("nope").await);
 }
 
-fn in_an_hour() -> String {
-    (chrono::Local::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+#[test]
+fn tasklist_parser_matches_exact_agy_executable_only() {
+    assert!(has_agy_in_tasklist(
+        "\"agy.exe\",\"1234\",\"Console\",\"1\",\"50,000 K\"\r\n"
+    ));
+    assert!(has_agy_in_tasklist(
+        "  \"AGY.EXE\",\"5678\",\"Console\",\"1\",\"42,000 K\""
+    ));
+    assert!(!has_agy_in_tasklist(
+        "INFO: No tasks are running which match the specified criteria.\r\n"
+    ));
+    assert!(!has_agy_in_tasklist(
+        "信息: 没有运行的任务匹配指定标准。\r\n"
+    ));
+    assert!(!has_agy_in_tasklist(
+        "\"agy-node.exe\",\"12\",\"Console\",\"1\",\"10,000 K\"\n\"antigravity.exe\",\"34\",\"Console\",\"1\",\"20,000 K\"\n\"myagy.exe\",\"56\",\"Console\",\"1\",\"30,000 K\"\n"
+    ));
 }
 
-#[tokio::test]
-async fn quota_token_comes_from_the_stored_copy_while_fresh() {
-    let (_dir, _login, manager) = manager();
-    add(&manager, "bob").await;
-    manager
-        .store
-        .lock()
-        .await
-        .accounts
-        .get_mut("bob")
-        .unwrap()
-        .credential["token"]["expiry"] = json!(in_an_hour());
-    assert_eq!(manager.access_token("bob").await.unwrap(), "fresh");
-}
-
-#[tokio::test]
-async fn quota_token_is_refused_for_unknown_or_expired_accounts() {
-    let (_dir, _login, manager) = manager();
-    assert!(matches!(
-        manager.access_token("nobody").await,
-        Err(AccountQuotaError::NotFound)
-    ));
-    add(&manager, "bob").await;
-    manager
-        .store
-        .lock()
-        .await
-        .accounts
-        .get_mut("bob")
-        .unwrap()
-        .requires_reauth = true;
-    assert!(matches!(
-        manager.access_token("bob").await,
-        Err(AccountQuotaError::NeedsReauth)
-    ));
+#[test]
+fn cli_auth_commands_delegate_to_real_agy_cli() {
+    let win_login = format_windows_cli_command(None, "auth login");
+    assert!(win_login.contains("agy auth login"));
+    assert!(win_login.contains("%USERPROFILE%\\.gemini\\bin"));
+    let win_logout = format_windows_cli_command(
+        Some(Path::new(r"C:\Users\me\.gemini\bin\agy.exe")),
+        "auth logout",
+    );
+    assert_eq!(
+        win_logout,
+        r#"set "GEMINI_API_KEY=" & set "GOOGLE_GEMINI_BASE_URL=" & "C:\Users\me\.gemini\bin\agy.exe" auth logout"#
+    );
+    let unix_login =
+        format_unix_cli_command(Some(Path::new("/Users/me/.gemini/bin/agy")), "auth login");
+    assert_eq!(
+        unix_login,
+        "env -u GEMINI_API_KEY -u GOOGLE_GEMINI_BASE_URL '/Users/me/.gemini/bin/agy' auth login"
+    );
 }

@@ -22,6 +22,10 @@ use crate::services::subscription::{
 
 const OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// Adapted from realiti4/claude-swap 3914c763 (#435, MIT): give token refreshes
+/// 30s so a slow origin reply is less likely to time out after rotating the
+/// single-use refresh token.
+const OAUTH_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
 const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
@@ -369,13 +373,45 @@ async fn read_body_limited(response: reqwest::Response, max: usize) -> Option<Ve
     Some(body)
 }
 
+/// Non-secret trace identifier for refresh-token logs (`sha256:<8 hex>`).
+/// Never exposes the token or any response bytes.
+///
+/// Adapted from realiti4/claude-swap 3914c763 (#435, MIT).
+fn refresh_token_trace_id(refresh_token: &str) -> String {
+    format!("sha256:{}", code::secret_fingerprint(refresh_token))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshSendFailure {
+    /// Failed before any byte reached the server (DNS / TCP connect / TLS).
+    NeverSent,
+    /// Failed while sending or waiting for the reply; the single-use refresh
+    /// token may have been rotated server-side.
+    DeliveryUnknown(&'static str),
+}
+
+fn classify_refresh_send_error(error: &reqwest::Error) -> RefreshSendFailure {
+    if error.is_connect() {
+        RefreshSendFailure::NeverSent
+    } else if error.is_timeout() {
+        RefreshSendFailure::DeliveryUnknown("timeout")
+    } else if error.is_body() {
+        RefreshSendFailure::DeliveryUnknown("body")
+    } else if error.is_request() {
+        RefreshSendFailure::DeliveryUnknown("request")
+    } else {
+        RefreshSendFailure::DeliveryUnknown("transport")
+    }
+}
+
 impl QuotaHttp for NetworkQuotaHttp {
-    // Adapted from realiti4/claude-swap 72ccd58 (src/claude_swap/oauth.py)
+    // Adapted from realiti4/claude-swap 72ccd58, 3914c763 (#435, MIT)
     async fn refresh(&self, refresh_token: &str) -> RefreshOutcome {
         // No redirects: the request carries a refresh token.
         let Ok(client) = crate::proxy::http_client::get_for_auth_probe() else {
             return RefreshOutcome::Transient;
         };
+        let trace_id = refresh_token_trace_id(refresh_token);
         let body = serde_json::json!({
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
@@ -384,22 +420,66 @@ impl QuotaHttp for NetworkQuotaHttp {
         let Ok(body) = serde_json::to_vec(&body) else {
             return RefreshOutcome::Transient;
         };
+        log::debug!("Starting Claude OAuth refresh ({trace_id})");
         let response = client
             .post(OAUTH_TOKEN_URL)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(OAUTH_REFRESH_TIMEOUT)
             .body(body)
             .send()
             .await;
-        let Ok(response) = response else {
-            return RefreshOutcome::Transient;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                match classify_refresh_send_error(&error) {
+                    RefreshSendFailure::NeverSent => {
+                        log::debug!("Claude OAuth refresh not sent ({trace_id}, connect)");
+                    }
+                    RefreshSendFailure::DeliveryUnknown(kind) => {
+                        log::warn!(
+                            "Claude OAuth refresh ({trace_id}) got no usable reply ({kind}); \
+                             grant fate unknown, refresh token may be spent"
+                        );
+                    }
+                }
+                return RefreshOutcome::Transient;
+            }
         };
         let status = response.status().as_u16();
-        match read_body_limited(response, MAX_TOKEN_RESPONSE_BYTES).await {
-            Some(body) => classify_refresh_response(status, &body, now_ms()),
-            None => RefreshOutcome::Transient,
+        let Some(body) = read_body_limited(response, MAX_TOKEN_RESPONSE_BYTES).await else {
+            log::warn!(
+                "Claude OAuth refresh ({trace_id}) returned an unreadable or oversized reply \
+                 (HTTP {status}); grant fate unknown, refresh token may be spent"
+            );
+            return RefreshOutcome::Transient;
+        };
+        let outcome = classify_refresh_response(status, &body, now_ms());
+        match &outcome {
+            RefreshOutcome::Refreshed(_) => {
+                log::debug!("Claude OAuth refresh succeeded ({trace_id})");
+            }
+            RefreshOutcome::InvalidGrant => {
+                log::warn!(
+                    "Claude OAuth refresh rejected with invalid_grant ({trace_id}, HTTP {status})"
+                );
+            }
+            RefreshOutcome::InvalidClient => {
+                log::warn!(
+                    "Claude OAuth refresh rejected with invalid_client ({trace_id}, HTTP {status})"
+                );
+            }
+            RefreshOutcome::Transient if status >= 500 => {
+                log::warn!(
+                    "Claude OAuth refresh ({trace_id}) got HTTP {status}; \
+                     grant fate unknown, refresh token may be spent"
+                );
+            }
+            RefreshOutcome::Transient => {
+                log::debug!("Claude OAuth refresh transient failure ({trace_id}, HTTP {status})");
+            }
         }
+        outcome
     }
 
     async fn usage(&self, access_token: &str) -> Result<SubscriptionQuota, String> {
@@ -497,7 +577,8 @@ pub(crate) async fn read_quota(
 
     let quota = match code::quota_source(vault, paths, id)? {
         QuotaSource::Live => {
-            if age.is_some_and(|age| (0..limit).contains(&age)) {
+            let was_relogin = code::slot_needs_relogin(vault, id);
+            if !was_relogin && age.is_some_and(|age| (0..limit).contains(&age)) {
                 return cached(QuotaStatus::Cached);
             }
             let result = http.live_usage().await;
@@ -507,7 +588,16 @@ pub(crate) async fn read_quota(
                 return cached(QuotaStatus::Unavailable);
             }
             match result {
-                Ok(quota) if quota.success => quota,
+                Ok(quota) if quota.success => {
+                    // Adapted from realiti4/claude-swap e90d196f (#622, MIT):
+                    // auto-clear `needs_relogin` once a renewed live login proves valid.
+                    if was_relogin {
+                        if let Err(error) = code::adopt_renewed_live_if_needed(vault, paths, id) {
+                            log::warn!("自动同步重新登录的 Claude 凭证失败: {error}");
+                        }
+                    }
+                    quota
+                }
                 Ok(quota) => {
                     return cached(match quota.credential_status {
                         CredentialStatus::Expired => QuotaStatus::LiveExpired,
@@ -522,7 +612,8 @@ pub(crate) async fn read_quota(
         QuotaSource::Unsupported => return cached(QuotaStatus::Unavailable),
         // Open in a session terminal: read with its token, never refresh it.
         QuotaSource::Session(oauth) => {
-            if age.is_some_and(|age| (0..limit).contains(&age)) {
+            let was_relogin = code::slot_needs_relogin(vault, id);
+            if !was_relogin && age.is_some_and(|age| (0..limit).contains(&age)) {
                 return cached(QuotaStatus::Cached);
             }
             let token = match token_of(&oauth, "accessToken") {
@@ -530,7 +621,17 @@ pub(crate) async fn read_quota(
                 _ => return cached(QuotaStatus::LiveExpired),
             };
             match http.usage(&token).await {
-                Ok(quota) if quota.success => quota,
+                Ok(quota) if quota.success => {
+                    // Adapted from realiti4/claude-swap e06a9aec (#629, MIT):
+                    // auto-clear `needs_relogin` when an open session holds a renewed login.
+                    if was_relogin {
+                        if let Err(error) = code::adopt_renewed_session_if_needed(vault, id, &oauth)
+                        {
+                            log::warn!("自动同步会话内重新登录的 Claude 凭证失败: {error}");
+                        }
+                    }
+                    quota
+                }
                 _ => return cached(QuotaStatus::Unavailable),
             }
         }
@@ -622,18 +723,31 @@ pub(crate) const DEFAULT_DESKTOP_ID: &str = "default";
 const MAX_PROFILE_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Resolve the authoritative plan from Anthropic's `/api/oauth/profile` payload.
-/// Explicit `has_claude_max` / `has_claude_pro` booleans take precedence over a
-/// stale `organization_type` (for example, a cancelled Pro account that reverted
-/// to Free).
+///
+/// Precedence:
+/// - `claude_team` / `claude_enterprise` organization seats always keep their
+///   organization label (even when `has_claude_pro`/`has_claude_max` are false).
+/// - Explicit `has_claude_max == false && has_claude_pro == false` marks a
+///   downgraded Free account (overriding a stale `claude_pro` org type).
+/// - `/organization/plan_display_name` distinguishes `Ultra` from `Max 20x`
+///   when `has_claude_max` / `claude_max` is active, while keeping `Max 5x` /
+///   `Max 20x` from `rate_limit_tier` over a generic `"Max"` display name.
+///
+/// Adapted from realiti4/claude-swap 01b088c2, 80d1b88f, d26c4761, 123654cd (MIT).
 fn resolve_desktop_profile_plan(value: &Value) -> Option<String> {
-    let organization_type = value
-        .pointer("/organization/organization_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && text.len() <= 320);
+    let field = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && text.len() <= 320)
+    };
+    let organization_type = field("/organization/organization_type");
     if matches!(organization_type, Some("claude_team" | "claude_enterprise")) {
         return super::plan_label(organization_type, None).map(str::to_string);
     }
+    let plan_display_name = field("/organization/plan_display_name");
+    let rate_limit_tier = field("/organization/rate_limit_tier");
     let has_max = value
         .pointer("/account/has_claude_max")
         .and_then(Value::as_bool);
@@ -641,7 +755,12 @@ fn resolve_desktop_profile_plan(value: &Value) -> Option<String> {
         .pointer("/account/has_claude_pro")
         .and_then(Value::as_bool);
     if has_max == Some(true) {
-        return Some("Max".to_string());
+        return super::resolve_plan_name(
+            Some("claude_max"),
+            plan_display_name,
+            rate_limit_tier,
+            Some("max"),
+        );
     }
     if has_pro == Some(true) {
         return Some("Pro".to_string());
@@ -652,7 +771,7 @@ fn resolve_desktop_profile_plan(value: &Value) -> Option<String> {
     if organization_type.is_some_and(|v| v.eq_ignore_ascii_case("claude_free")) {
         return Some("Free".to_string());
     }
-    super::plan_label(organization_type, None).map(str::to_string)
+    super::resolve_plan_name(organization_type, plan_display_name, rate_limit_tier, None)
 }
 
 /// Prefer the live profile API's plan over a cached token's `subscriptionType`,
@@ -1343,5 +1462,150 @@ mod tests {
             "organization": { "organization_type": "claude_team" }
         });
         assert_eq!(resolve_desktop_profile_plan(&team).as_deref(), Some("Team"));
+
+        // Ultra shares `default_claude_max_20x` + `claude_max`, distinguished by `plan_display_name`.
+        let ultra = serde_json::json!({
+            "account": { "has_claude_pro": false, "has_claude_max": true },
+            "organization": {
+                "organization_type": "claude_max",
+                "rate_limit_tier": "default_claude_max_20x",
+                "plan_display_name": "Ultra"
+            }
+        });
+        assert_eq!(
+            resolve_desktop_profile_plan(&ultra).as_deref(),
+            Some("Ultra")
+        );
+        assert_eq!(
+            merge_desktop_plan(Some("Max 20x".into()), Some("Ultra".into())).as_deref(),
+            Some("Ultra")
+        );
+
+        // Max 5x keeps the tier detail when profile `plan_display_name` is generic "Max".
+        let max_5x = serde_json::json!({
+            "account": { "has_claude_pro": false, "has_claude_max": true },
+            "organization": {
+                "organization_type": "claude_max",
+                "rate_limit_tier": "default_claude_max_5x",
+                "plan_display_name": "Max"
+            }
+        });
+        assert_eq!(
+            resolve_desktop_profile_plan(&max_5x).as_deref(),
+            Some("Max 5x")
+        );
+
+        // Enterprise seat wins even with `default_claude_zero` and no `plan_display_name`.
+        let enterprise = serde_json::json!({
+            "account": { "has_claude_pro": false, "has_claude_max": false },
+            "organization": {
+                "organization_type": "claude_enterprise",
+                "rate_limit_tier": "default_claude_zero",
+                "plan_display_name": null
+            }
+        });
+        assert_eq!(
+            resolve_desktop_profile_plan(&enterprise).as_deref(),
+            Some("Enterprise")
+        );
+
+        // Paying Pro org on `default_claude_ai` keeps "Pro" when booleans are absent.
+        let pro_org = serde_json::json!({
+            "organization": {
+                "organization_type": "claude_pro",
+                "rate_limit_tier": "default_claude_ai"
+            }
+        });
+        assert_eq!(
+            resolve_desktop_profile_plan(&pro_org).as_deref(),
+            Some("Pro")
+        );
+    }
+
+    #[test]
+    fn oauth_refresh_timeout_is_30s_and_trace_id_is_sanitized() {
+        assert_eq!(OAUTH_REFRESH_TIMEOUT, std::time::Duration::from_secs(30));
+        let secret = "rt-super-secret-refresh-token";
+        let trace_id = refresh_token_trace_id(secret);
+        assert!(trace_id.starts_with("sha256:"));
+        assert_eq!(trace_id.len(), "sha256:".len() + 8);
+        assert!(!trace_id.contains(secret));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    async fn renewed_live_login_auto_clears_needs_relogin_on_quota_read() {
+        let fx = fixture();
+        login(&fx.paths, "work@example.com", "u-work", "tok-work-dead");
+        let work = code::save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        code::mark_needs_relogin(&fx.vault, &work.id).unwrap();
+        assert!(fx.vault.read_slot(&work.id).unwrap().needs_relogin());
+
+        // User re-logged in via `/login` with fresh tokens for the same account.
+        login(&fx.paths, "work@example.com", "u-work", "tok-work-fresh");
+        let http = FakeHttp::default();
+        http.live
+            .lock()
+            .unwrap()
+            .push(Ok(quota(vec![tier(TIER_FIVE_HOUR, 12.0, None)])));
+        let view = read_quota(&fx.vault, &fx.paths, &work.id, false, NOW, &http)
+            .await
+            .unwrap();
+        assert_eq!(view.status, QuotaStatus::Fresh);
+
+        let slot = fx.vault.read_slot(&work.id).unwrap();
+        assert!(
+            !slot.needs_relogin(),
+            "renewed live login must auto-clear needs_relogin"
+        );
+        assert_eq!(slot.oauth()["accessToken"], "tok-work-fresh");
+        assert_eq!(slot.oauth()["refreshToken"], "r-tok-work-fresh");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    async fn renewed_closed_session_auto_clears_needs_relogin_on_quota_read() {
+        let fx = fixture();
+        login(&fx.paths, "work@example.com", "u-work", "tok-work-dead");
+        let work = code::save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        // Move live Claude Code to another account so `work` is an inactive slot.
+        login(&fx.paths, "me@example.com", "u-me", "tok-me");
+
+        // Prepare a session profile for `work`, then mark `work` as needs_relogin.
+        let dir = code::sessions::prepare_in(&fx.vault, &fx.paths, &work.id)
+            .unwrap()
+            .dir;
+        code::mark_needs_relogin(&fx.vault, &work.id).unwrap();
+        assert!(fx.vault.read_slot(&work.id).unwrap().needs_relogin());
+
+        // Inside that session, the user ran `/login` and got fresh tokens, then exited.
+        let creds_path = dir.join(".credentials.json");
+        let mut creds: Value =
+            serde_json::from_str(&std::fs::read_to_string(&creds_path).unwrap()).unwrap();
+        creds["claudeAiOauth"]["accessToken"] = serde_json::json!("tok-work-session-fresh");
+        creds["claudeAiOauth"]["refreshToken"] = serde_json::json!("r-tok-work-session-fresh");
+        creds["claudeAiOauth"]["expiresAt"] = serde_json::json!(NOW + 3_600_000);
+        std::fs::write(&creds_path, creds.to_string()).unwrap();
+
+        let http = FakeHttp::default();
+        http.usage
+            .lock()
+            .unwrap()
+            .push(Ok(quota(vec![tier(TIER_FIVE_HOUR, 25.0, None)])));
+        let view = read_quota(&fx.vault, &fx.paths, &work.id, false, NOW, &http)
+            .await
+            .unwrap();
+        assert_eq!(view.status, QuotaStatus::Fresh);
+        assert_eq!(
+            *http.usage_calls.lock().unwrap(),
+            vec!["tok-work-session-fresh"]
+        );
+
+        let slot = fx.vault.read_slot(&work.id).unwrap();
+        assert!(
+            !slot.needs_relogin(),
+            "renewed closed session must auto-clear needs_relogin"
+        );
+        assert_eq!(slot.oauth()["refreshToken"], "r-tok-work-session-fresh");
     }
 }

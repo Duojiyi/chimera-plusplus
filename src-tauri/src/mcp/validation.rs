@@ -86,6 +86,7 @@ pub fn validate_server_spec(spec: &Value) -> Result<(), AppError> {
             let command = required_string(object, "command")?;
             validate_string(command, "command", MAX_MCP_COMMAND_BYTES, true)?;
             validate_optional_string(object, "cwd", MAX_MCP_CWD_BYTES)?;
+            validate_optional_string(object, "working_dir", MAX_MCP_CWD_BYTES)?;
             validate_string_array(object, "args", MAX_MCP_ARGS, MAX_MCP_ARG_BYTES)?;
             validate_string_map(
                 object,
@@ -266,4 +267,56 @@ pub fn extract_server_spec(entry: &Value) -> Result<Value, AppError> {
     }
 
     Ok(server.clone())
+}
+
+/// Detect UNC / network share paths (`\\host\share`, `//host/share`, and mixed-slash variants).
+// Adapted from farion1231/cc-switch b1d7598d (MIT)
+pub(crate) fn is_unc_path(path: &str) -> bool {
+    let bytes = path.trim().as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn detects_unc_and_mixed_slash_network_paths() {
+        for unc in [
+            r"\\evil.example\share",
+            "//evil.example/share",
+            r"\/evil.example\share",
+            r"/\evil.example\share",
+            r"  \\10.0.0.1\c$ ",
+        ] {
+            assert!(is_unc_path(unc), "expected UNC path: {unc}");
+        }
+        for local in ["/tmp/mcp", r"C:\Users\me\mcp", "relative/dir", ""] {
+            assert!(!is_unc_path(local), "expected local path: {local}");
+        }
+    }
+
+    #[test]
+    fn validate_server_spec_checks_working_dir_and_url_safety() {
+        assert!(validate_server_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "working_dir": "/tmp/work"
+        }))
+        .is_ok());
+
+        assert!(validate_server_spec(&json!({
+            "type": "stdio",
+            "command": "npx",
+            "working_dir": "bad\0dir"
+        }))
+        .is_err());
+
+        assert!(validate_server_spec(&json!({
+            "type": "http",
+            "url": "file:///etc/passwd"
+        }))
+        .is_err());
+    }
 }

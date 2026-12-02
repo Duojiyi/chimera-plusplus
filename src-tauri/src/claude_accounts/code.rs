@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    child_path, fitted_name, new_account_id, normalize_account_name, plan_label, strip_bom,
+    child_path, fitted_name, new_account_id, normalize_account_name, resolve_plan_name, strip_bom,
 };
 use crate::error::AppError;
 use crate::security_limits::{is_link_or_reparse_point, read_limited};
@@ -707,15 +707,172 @@ pub(crate) fn same_login(left: &Identity, right: &Identity) -> bool {
 }
 
 fn plan_of(account: Option<&Value>, oauth: Option<&Value>) -> Option<String> {
-    plan_label(
+    let plan_display_name = account
+        .and_then(|value| {
+            value
+                .get("planDisplayName")
+                .or_else(|| value.get("plan_display_name"))
+        })
+        .or_else(|| {
+            oauth.and_then(|value| {
+                value
+                    .get("planDisplayName")
+                    .or_else(|| value.get("plan_display_name"))
+            })
+        })
+        .and_then(Value::as_str);
+    resolve_plan_name(
         account
             .and_then(|value| value.get("organizationType"))
+            .and_then(Value::as_str),
+        plan_display_name,
+        oauth
+            .and_then(|value| value.get("rateLimitTier"))
             .and_then(Value::as_str),
         oauth
             .and_then(|value| value.get("subscriptionType"))
             .and_then(Value::as_str),
     )
-    .map(str::to_string)
+}
+
+/// `(accountUuid, organizationUuid)` carried directly inside `claudeAiOauth`,
+/// when present. Claude Code 2.1.329+ writes both at sign-in and carries them
+/// through refreshes, so they identify the live token even if `.claude.json`'s
+/// `oauthAccount` drifted.
+///
+/// Adapted from realiti4/claude-swap e430fbb0 (#641, MIT).
+fn oauth_login_ids(oauth: &Value) -> Option<(String, Option<String>)> {
+    let account_uuid = text_field(Some(oauth), "accountUuid")?;
+    let organization_uuid = text_field(Some(oauth), "organizationUuid");
+    Some((account_uuid, organization_uuid))
+}
+
+/// Whether `oauth`'s embedded `(accountUuid, organizationUuid)` fits `slot`:
+/// `Some(true)` if matched, `Some(false)` if ruled out, `None` if `slot` has
+/// no recorded `account_uuid`.
+///
+/// Adapted from realiti4/claude-swap e430fbb0 (#641, MIT).
+fn login_ids_fit_slot(
+    slot: &Slot,
+    account_uuid: &str,
+    organization_uuid: Option<&str>,
+) -> Option<bool> {
+    let ident = slot.identity();
+    let own_uuid = ident.account_uuid.as_deref()?;
+    if own_uuid != account_uuid {
+        return Some(false);
+    }
+    let same_org = match (organization_uuid, ident.organization_uuid.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    Some(same_org)
+}
+
+pub(crate) fn oauth_ids_compatible_with_slot(oauth: &Value, slot: &Slot) -> bool {
+    let Some((acc_uuid, org_uuid)) = oauth_login_ids(oauth) else {
+        return true;
+    };
+    login_ids_fit_slot(slot, &acc_uuid, org_uuid.as_deref()) != Some(false)
+}
+
+/// Resolve which saved slot Claude Code is actively using from the live
+/// `.credentials.json` token first, falling back to `.claude.json`'s
+/// `oauthAccount` label when tokens have rotated without embedded IDs.
+///
+/// Precedence (adapted from realiti4/claude-swap e0c57986 #642, MIT):
+/// 1. Embedded `(accountUuid, organizationUuid)` inside live `claudeAiOauth`
+///    when it uniquely identifies a slot (and rules out contradicting slots).
+/// 2. Stored slot holding the live token lineage (`refreshToken` or
+///    `accessToken` fingerprint), preferring the labelled slot if it holds it,
+///    else another single non-ruled-out slot that holds it.
+/// 3. The `.claude.json` `oauthAccount` label (unless ruled out by step 1).
+fn resolve_active_slot_id(slots: &[&Slot], live: &Live) -> Option<String> {
+    let eligible: Vec<&Slot> = slots
+        .iter()
+        .copied()
+        .filter(|slot| slot.kind != SlotKind::DesktopOnly)
+        .collect();
+    let label_ident = live_identity(live);
+    let label_slot = label_ident.as_ref().and_then(|ident| {
+        eligible
+            .iter()
+            .copied()
+            .find(|slot| same_login(ident, &slot.identity()))
+    });
+
+    let Some(live_oauth) = live.oauth.as_ref() else {
+        return label_slot.map(|slot| slot.id.clone());
+    };
+    if is_setup_token_oauth(live_oauth) {
+        return label_slot.map(|slot| slot.id.clone());
+    }
+
+    let mut ruled_out: Vec<&str> = Vec::new();
+    if let Some((acc_uuid, org_uuid)) = oauth_login_ids(live_oauth) {
+        let mut fits: Vec<&Slot> = eligible
+            .iter()
+            .copied()
+            .filter(|slot| {
+                slot.kind == SlotKind::Oauth
+                    && login_ids_fit_slot(slot, &acc_uuid, org_uuid.as_deref()) == Some(true)
+            })
+            .collect();
+        if fits.len() > 1 {
+            if let Some(org) = org_uuid.as_deref() {
+                fits.retain(|slot| slot.identity().organization_uuid.as_deref() == Some(org));
+            }
+        }
+        if fits.len() == 1 {
+            return Some(fits[0].id.clone());
+        }
+        ruled_out = eligible
+            .iter()
+            .copied()
+            .filter(|slot| {
+                slot.kind == SlotKind::Oauth
+                    && login_ids_fit_slot(slot, &acc_uuid, org_uuid.as_deref()) == Some(false)
+            })
+            .map(|slot| slot.id.as_str())
+            .collect();
+    }
+
+    let is_ruled_out = |slot: &Slot| ruled_out.contains(&slot.id.as_str());
+    let live_refresh = refresh_token_of(live_oauth);
+    let live_fp = token_fingerprint(Some(live_oauth));
+    let holds_lineage = |slot: &Slot| {
+        if slot.kind != SlotKind::Oauth {
+            return false;
+        }
+        let refresh_matches =
+            live_refresh.is_some() && refresh_token_of(&slot.claude_ai_oauth) == live_refresh;
+        let fp_matches =
+            live_fp.is_some() && token_fingerprint(Some(&slot.claude_ai_oauth)) == live_fp;
+        refresh_matches || fp_matches
+    };
+
+    if let Some(slot) = label_slot {
+        if !is_ruled_out(slot) && holds_lineage(slot) {
+            return Some(slot.id.clone());
+        }
+    }
+
+    let holders: Vec<&Slot> = eligible
+        .iter()
+        .copied()
+        .filter(|slot| {
+            label_slot.is_none_or(|labelled| labelled.id != slot.id)
+                && !is_ruled_out(slot)
+                && holds_lineage(slot)
+        })
+        .collect();
+    if holders.len() == 1 {
+        return Some(holders[0].id.clone());
+    }
+
+    label_slot
+        .filter(|slot| !is_ruled_out(slot))
+        .map(|slot| slot.id.clone())
 }
 
 impl Slot {
@@ -846,34 +1003,62 @@ pub(crate) fn list_in(vault: &CodeVault, paths: &LivePaths) -> CodeAccountsDto {
         Err(error) => (None, Some(error.to_string())),
     };
     let live_ident = live.as_ref().and_then(live_identity);
-    let mut saved_id = None;
-    let accounts: Vec<CodeAccountDto> = vault
-        .entries()
-        .into_iter()
-        .map(|entry| match entry {
-            SlotEntry::Readable(slot) => {
-                let mut dto = slot.dto(live_ident.as_ref());
-                dto.session_running = sessions::is_running(vault, &slot.id);
-                if dto.is_current && saved_id.is_none() {
-                    saved_id = Some(dto.id.clone());
-                }
-                dto
-            }
-            SlotEntry::Unreadable(id) => unreadable_dto(id),
+    let entries = vault.entries();
+    let readable_slots: Vec<&Slot> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SlotEntry::Readable(slot) => Some(slot.as_ref()),
+            SlotEntry::Unreadable(_) => None,
         })
         .collect();
+    let active_id = live
+        .as_ref()
+        .and_then(|live| resolve_active_slot_id(&readable_slots, live));
+    let active_slot = active_id
+        .as_deref()
+        .and_then(|id| readable_slots.iter().copied().find(|slot| slot.id == id));
+
+    let accounts: Vec<CodeAccountDto> = entries
+        .iter()
+        .map(|entry| match entry {
+            SlotEntry::Readable(slot) => {
+                let mut dto = slot.dto(None);
+                dto.is_current = active_id.as_deref() == Some(slot.id.as_str());
+                dto.session_running = sessions::is_running(vault, &slot.id);
+                dto
+            }
+            SlotEntry::Unreadable(id) => unreadable_dto(id.clone()),
+        })
+        .collect();
+
     let live_dto = match (&live, &live_ident) {
-        (Some(live), Some(ident)) => CodeLiveDto {
-            signed_in: true,
-            email: ident.email.clone(),
-            plan: if live.api_key.is_some() {
+        (Some(live), Some(ident)) => {
+            // If `.claude.json`'s `oauthAccount` drifted to another account while
+            // `.credentials.json` holds `active_slot`'s tokens, report the active
+            // slot's email and plan rather than the drifted label.
+            let drifted_from_active = active_slot
+                .filter(|slot| slot.kind == SlotKind::Oauth)
+                .filter(|slot| !same_login(ident, &slot.identity()));
+            let email = drifted_from_active
+                .and_then(|slot| slot.identity().email)
+                .or_else(|| ident.email.clone());
+            let plan = if live.api_key.is_some() {
                 Some("API Key".to_string())
             } else {
-                plan_of(live.account.as_ref(), live.oauth.as_ref())
-            },
-            fingerprint: ident.fingerprint.clone(),
-            saved_id,
-        },
+                drifted_from_active
+                    .and_then(|slot| {
+                        plan_of(slot.oauth_account.as_ref(), Some(&slot.claude_ai_oauth))
+                    })
+                    .or_else(|| plan_of(live.account.as_ref(), live.oauth.as_ref()))
+            };
+            CodeLiveDto {
+                signed_in: true,
+                email,
+                plan,
+                fingerprint: ident.fingerprint.clone(),
+                saved_id: active_id.clone(),
+            }
+        }
         _ => CodeLiveDto::default(),
     };
     CodeAccountsDto {
@@ -1592,15 +1777,133 @@ pub(crate) fn quota_source(
         vault.read_slot(id)?
     };
     let live = read_live(paths).ok();
-    // Same login by identity, or the very tokens Claude Code holds now (the
-    // live `.claude.json` may name someone else): either way refreshing the
-    // saved copy would rotate the refresh token out from under Claude Code.
-    let is_live = live.as_ref().is_some_and(|live| live_holds(live, &slot));
+    // Resolve from the live `.credentials.json` token first so a drifted
+    // `.claude.json` neither rotates the real live slot's tokens nor attributes
+    // the live account's usage to the drifted label slot.
+    let is_live = live.as_ref().is_some_and(|live| {
+        if let Some(live_oauth) = live.oauth.as_ref() {
+            if !oauth_ids_compatible_with_slot(live_oauth, &slot) {
+                return false;
+            }
+            let live_refresh = refresh_token_of(live_oauth);
+            let live_fp = token_fingerprint(Some(live_oauth));
+            let holds_tokens = (live_refresh.is_some()
+                && live_refresh == refresh_token_of(&slot.claude_ai_oauth))
+                || (live_fp.is_some() && live_fp == token_fingerprint(Some(&slot.claude_ai_oauth)));
+            if holds_tokens {
+                return true;
+            }
+            if let Some((acc_uuid, org_uuid)) = oauth_login_ids(live_oauth) {
+                if login_ids_fit_slot(&slot, &acc_uuid, org_uuid.as_deref()) == Some(true) {
+                    return true;
+                }
+            }
+            if tokens_owned_elsewhere(vault, live_oauth, &slot.identity()) {
+                return false;
+            }
+        }
+        live_holds(live, &slot)
+    });
     Ok(if is_live {
         QuotaSource::Live
     } else {
         QuotaSource::Saved(Box::new(slot))
     })
+}
+
+pub(crate) fn slot_needs_relogin(vault: &CodeVault, id: &str) -> bool {
+    vault
+        .read_slot(id)
+        .is_ok_and(|slot| slot.kind == SlotKind::Oauth && slot.needs_relogin)
+}
+
+/// If `id` is marked `needs_relogin` and the live Claude Code login now holds a
+/// renewed token pair belonging to the same account, absorb the fresh tokens
+/// into the vault and clear `needs_relogin`.
+///
+/// Adapted from realiti4/claude-swap e90d196f (#622, MIT).
+pub(crate) fn adopt_renewed_live_if_needed(
+    vault: &CodeVault,
+    paths: &LivePaths,
+    id: &str,
+) -> Result<bool, AppError> {
+    let _guard = CODE_LOCK.lock()?;
+    let mut slot = vault.read_slot(id)?;
+    if slot.kind != SlotKind::Oauth || !slot.needs_relogin {
+        return Ok(false);
+    }
+    let live = read_live(paths)?;
+    let Some(oauth) = live.oauth.as_ref() else {
+        return Ok(false);
+    };
+    let Some(new_refresh) = refresh_token_of(oauth) else {
+        return Ok(false);
+    };
+    if token_fingerprint(Some(oauth)).is_none()
+        || Some(new_refresh) == refresh_token_of(&slot.claude_ai_oauth)
+    {
+        return Ok(false);
+    }
+    if !oauth_ids_compatible_with_slot(oauth, &slot) {
+        return Ok(false);
+    }
+    let slot_ident = slot.identity();
+    if tokens_owned_elsewhere(vault, oauth, &slot_ident) {
+        return Ok(false);
+    }
+    let id_fits = oauth_login_ids(oauth)
+        .and_then(|(acc, org)| login_ids_fit_slot(&slot, &acc, org.as_deref()))
+        == Some(true);
+    let label_matches = live_identity(&live).is_some_and(|ident| same_login(&ident, &slot_ident));
+    if !id_fits && !label_matches {
+        return Ok(false);
+    }
+    let account = if label_matches { live.account } else { None };
+    slot.absorb(oauth.clone(), account);
+    vault.write_slot(&slot)?;
+    Ok(true)
+}
+
+/// If `id` is marked `needs_relogin` and an open session folder holds a renewed
+/// token pair belonging to the same account, absorb it and clear `needs_relogin`.
+///
+/// Adapted from realiti4/claude-swap e06a9aec (#629, MIT).
+pub(crate) fn adopt_renewed_session_if_needed(
+    vault: &CodeVault,
+    id: &str,
+    session_oauth: &Value,
+) -> Result<bool, AppError> {
+    let _guard = CODE_LOCK.lock()?;
+    let mut slot = vault.read_slot(id)?;
+    if slot.kind != SlotKind::Oauth || !slot.needs_relogin {
+        return Ok(false);
+    }
+    let Some(new_refresh) = refresh_token_of(session_oauth) else {
+        return Ok(false);
+    };
+    if token_fingerprint(Some(session_oauth)).is_none()
+        || Some(new_refresh) == refresh_token_of(&slot.claude_ai_oauth)
+    {
+        return Ok(false);
+    }
+    if !oauth_ids_compatible_with_slot(session_oauth, &slot) {
+        return Ok(false);
+    }
+    let Ok(dir) = sessions::profile_dir(vault, id) else {
+        return Ok(false);
+    };
+    let account = sessions::profile_account(&dir);
+    let same_account = {
+        let theirs = identity(account.as_ref(), None);
+        let ours = identity(slot.oauth_account.as_ref(), None);
+        (theirs.account_uuid.is_some() || theirs.email.is_some()) && same_login(&theirs, &ours)
+    };
+    if !same_account {
+        return Ok(false);
+    }
+    slot.absorb(session_oauth.clone(), account);
+    vault.write_slot(&slot)?;
+    Ok(true)
 }
 
 /// Writes refreshed tokens into the saved login right away (the refresh
@@ -2244,5 +2547,94 @@ pub(crate) mod tests {
         assert_eq!(listed.accounts.len(), 1);
         assert!(listed.accounts[0].unreadable);
         delete_in(&fx.vault, "broken").unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    fn active_slot_follows_live_credentials_when_claude_json_drifts() {
+        let fx = fixture();
+        login(&fx.paths, "alpha@example.com", "u-alpha", "tok-alpha");
+        let alpha = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        login(&fx.paths, "beta@example.com", "u-beta", "tok-beta");
+        let beta = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+
+        // Simulate Claude Desktop's Code tab overwriting `.claude.json`'s
+        // `oauthAccount` with beta while `.credentials.json` still holds alpha.
+        fs::write(
+            &fx.paths.credentials,
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-alpha",
+                    "refreshToken": "r-tok-alpha",
+                    "expiresAt": 4_102_444_800_000_i64,
+                    "subscriptionType": "pro"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let listed = list_in(&fx.vault, &fx.paths);
+        let alpha_dto = listed.accounts.iter().find(|a| a.id == alpha.id).unwrap();
+        let beta_dto = listed.accounts.iter().find(|a| a.id == beta.id).unwrap();
+        assert!(alpha_dto.is_current, "live token owner must be current");
+        assert!(!beta_dto.is_current, "drifted label must not be current");
+        assert_eq!(listed.live.saved_id.as_deref(), Some(alpha.id.as_str()));
+        assert_eq!(listed.live.email.as_deref(), Some("alpha@example.com"));
+
+        // Quota source must also follow the real live token owner.
+        assert!(matches!(
+            quota_source(&fx.vault, &fx.paths, &alpha.id).unwrap(),
+            QuotaSource::Live
+        ));
+        assert!(matches!(
+            quota_source(&fx.vault, &fx.paths, &beta.id).unwrap(),
+            QuotaSource::Saved(_)
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "switching is unsupported on macOS")]
+    fn active_slot_resolves_from_embedded_oauth_account_uuid_even_after_rotation() {
+        let fx = fixture();
+        login(&fx.paths, "alpha@example.com", "u-alpha", "tok-alpha");
+        let alpha = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+        login(&fx.paths, "beta@example.com", "u-beta", "tok-beta");
+        let beta = save_current_in(&fx.vault, &fx.paths, None).unwrap();
+
+        // Alpha's live tokens rotated AND `.claude.json` drifted to beta,
+        // but `claudeAiOauth` carries alpha's `accountUuid`.
+        fs::write(
+            &fx.paths.credentials,
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-alpha-rotated",
+                    "refreshToken": "r-tok-alpha-rotated",
+                    "expiresAt": 4_102_444_900_000_i64,
+                    "accountUuid": "u-alpha",
+                    "subscriptionType": "max",
+                    "rateLimitTier": "default_claude_max_20x",
+                    "planDisplayName": "Ultra"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let listed = list_in(&fx.vault, &fx.paths);
+        let alpha_dto = listed.accounts.iter().find(|a| a.id == alpha.id).unwrap();
+        let beta_dto = listed.accounts.iter().find(|a| a.id == beta.id).unwrap();
+        assert!(alpha_dto.is_current);
+        assert!(!beta_dto.is_current);
+        assert_eq!(listed.live.saved_id.as_deref(), Some(alpha.id.as_str()));
+        assert_eq!(listed.live.email.as_deref(), Some("alpha@example.com"));
+        assert!(matches!(
+            quota_source(&fx.vault, &fx.paths, &alpha.id).unwrap(),
+            QuotaSource::Live
+        ));
+        assert!(matches!(
+            quota_source(&fx.vault, &fx.paths, &beta.id).unwrap(),
+            QuotaSource::Saved(_)
+        ));
     }
 }

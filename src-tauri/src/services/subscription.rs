@@ -399,6 +399,46 @@ const KNOWN_TIERS: &[&str] = &[
     TIER_SEVEN_DAY_SONNET,
 ];
 
+const CLAUDE_ORG_OAUTH_NOT_ALLOWED: &str = "oauth_not_allowed_for_organization";
+const MAX_CLAUDE_AUTH_ERROR_BODY_BYTES: usize = 4096;
+
+/// Classify a Claude usage 401/403 response.
+///
+/// An HTTP 403 whose JSON body reports `oauth_not_allowed_for_organization`
+/// comes from a lapsed plan or organization policy rather than an expired
+/// token, so it keeps `CredentialStatus::Valid` and avoids needlessly burning
+/// a refresh token or reporting an expired sign-in.
+///
+/// Adapted from realiti4/claude-swap 5c49eb92 (#424, MIT).
+fn classify_claude_auth_error(
+    status: reqwest::StatusCode,
+    body: Option<&[u8]>,
+) -> SubscriptionQuota {
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let error_code = body
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|value| {
+                value
+                    .pointer("/error/details/error_code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        if error_code.as_deref() == Some(CLAUDE_ORG_OAUTH_NOT_ALLOWED) {
+            return SubscriptionQuota::error(
+                "claude",
+                CredentialStatus::Valid,
+                "Organization policy does not allow OAuth usage queries (oauth_not_allowed_for_organization). Renew the plan or check organization settings."
+                    .to_string(),
+            );
+        }
+    }
+    SubscriptionQuota::error(
+        "claude",
+        CredentialStatus::Expired,
+        format!("Authentication failed (HTTP {status}). Please re-login with Claude CLI."),
+    )
+}
+
 /// 查询 Claude 官方订阅额度
 ///
 /// 瞬时传输失败（网络/超时/读体中断）返回 `Err`（前端 reject → retry + 保留上次
@@ -424,11 +464,18 @@ pub(crate) async fn query_claude_quota(access_token: &str) -> Result<Subscriptio
     let status = resp.status();
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Ok(SubscriptionQuota::error(
-            "claude",
-            CredentialStatus::Expired,
-            format!("Authentication failed (HTTP {status}). Please re-login with Claude CLI."),
-        ));
+        let body = if status == reqwest::StatusCode::FORBIDDEN {
+            read_response_bytes_limited(
+                resp,
+                MAX_CLAUDE_AUTH_ERROR_BODY_BYTES,
+                "Claude auth error response",
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        return Ok(classify_claude_auth_error(status, body.as_deref()));
     }
 
     if !status.is_success() {
@@ -1850,5 +1897,47 @@ mod tests {
             .unwrap();
         assert_eq!(text, "small body");
         server.abort();
+    }
+
+    #[test]
+    fn claude_403_org_policy_is_distinguished_from_expired_token() {
+        let org_body = serde_json::json!({
+            "error": {
+                "details": {
+                    "error_code": "oauth_not_allowed_for_organization"
+                }
+            }
+        })
+        .to_string();
+
+        let org_403 =
+            classify_claude_auth_error(reqwest::StatusCode::FORBIDDEN, Some(org_body.as_bytes()));
+        assert!(!org_403.success);
+        assert!(matches!(org_403.credential_status, CredentialStatus::Valid));
+        assert!(org_403
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("oauth_not_allowed_for_organization")));
+
+        // 401 with the same body, or 403 with other/HTML/missing bodies, stay Expired.
+        for (status, body) in [
+            (reqwest::StatusCode::UNAUTHORIZED, Some(org_body.as_bytes())),
+            (reqwest::StatusCode::FORBIDDEN, None),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                Some(&b"<html>forbidden</html>"[..]),
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                Some(&br#"{"error":"x"}"#[..]),
+            ),
+        ] {
+            let result = classify_claude_auth_error(status, body);
+            assert!(!result.success);
+            assert!(matches!(
+                result.credential_status,
+                CredentialStatus::Expired
+            ));
+        }
     }
 }

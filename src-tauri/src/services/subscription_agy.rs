@@ -1,15 +1,22 @@
 //! Antigravity CLI 官方登录的剩余额度：问 agy 自己的 `/usage` 命令
-//! （`agy -p /usage --output-format json`），这条命令不调模型、不新建会话。
+//! （`agy --print /usage --output-format json`），这条命令不调模型、不新建会话。
 //!
-//! 这是后备路径：能切号的平台（macOS、Windows）先用 CC Switch 存的令牌直接问 Google
-//! （`commands::agy_account::agy_quota`，约 1 秒），认不出 agy 的登录时才走这里；
-//! 启动 agy 要七八秒。
+//! 这是唯一的查询方式：不拿 agy 的令牌、也不冒充 agy 的 OAuth 客户端标识去问 Google，
+//! 所以只查 agy 当前登着的号（别的号显示切走前最后一次查到的，见 `agy_account`）。
+//!
+//! Adapted from farion1231/cc-switch 9f387c2e, 80113bfd, d1ccdfc4, 2212741f (MIT)
 
+use std::process::Output;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use super::agy_account::{
+    keychain::{self, AgyLoginStore, SystemKeychain},
+    refresh_token_of,
+};
 use super::subscription::{CredentialStatus, QuotaTier, SubscriptionQuota};
+use crate::error::AppError;
 
 const TOOL: &str = "agy";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -89,8 +96,7 @@ fn parse_usage(stdout: &[u8]) -> Option<Vec<QuotaTier>> {
 }
 
 /// 一组额度桶（id、剩余比例、重置时间）→ 排好序的档；一档都认不出时返回 `None`。
-/// agy 的 `/usage` 和直接查 Google 额度接口（`agy_account::quota`）返回的是同一组桶。
-pub(crate) fn collect_tiers(
+fn collect_tiers(
     buckets: impl IntoIterator<Item = (Option<String>, Option<f64>, Option<String>)>,
 ) -> Option<Vec<QuotaTier>> {
     let mut tiers: Vec<QuotaTier> = buckets
@@ -114,16 +120,14 @@ pub(crate) fn collect_tiers(
     Some(tiers)
 }
 
-/// 由 `subscription::get_subscription_quota("agy")` 分发。没装 agy 时按「没有凭据」处理（卡片不显示）；
-/// 超时、没登录或输出看不懂都写成查询失败，错误里不带 agy 的原始输出。
-pub(crate) async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, String> {
-    let Some(bin) = tokio::task::spawn_blocking(crate::agy_config::real_agy_bin)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(SubscriptionQuota::not_found(TOOL));
-    };
-    let mut command = crate::agy_config::background_command(&bin);
+enum CommandExecError {
+    Io(std::io::Error),
+    Timeout,
+}
+
+fn build_usage_command(bin: &std::path::Path) -> tokio::process::Command {
+    // background_command 在 Windows 上带 CREATE_NO_WINDOW 并关闭自动更新。
+    let mut command = crate::agy_config::background_command(bin);
     command
         .args(["--print", "/usage", "--output-format", "json"])
         // 只问官方登录：GUI 进程里残留的 Key 会让 agy 改走 Key 模式。
@@ -131,10 +135,73 @@ pub(crate) async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, St
         .env_remove("GOOGLE_GEMINI_BASE_URL")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = match tokio::time::timeout(TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => return Ok(SubscriptionQuota::not_found(TOOL)),
-        Err(_) => return Err("Antigravity quota query timed out".to_string()),
+    if let Some(proxy) = crate::proxy::http_client::get_current_proxy_url() {
+        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            command.env(key, &proxy);
+        }
+    }
+    command
+}
+
+/// 查额度是后台操作，缺少可用的钥匙串凭据时别让 agy 回退到交互式登录。
+// Adapted from farion1231/cc-switch 80113bfd (MIT)
+fn keychain_quota_failure(read: Result<Option<String>, AppError>) -> Option<SubscriptionQuota> {
+    let raw = match read {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Some(SubscriptionQuota::error(
+                TOOL,
+                CredentialStatus::Valid,
+                "Could not read the Antigravity sign-in. Check keychain access and try again."
+                    .to_string(),
+            ));
+        }
+    };
+    if let Some(credential) = raw.as_deref().and_then(|raw| keychain::decode(raw).ok()) {
+        if refresh_token_of(&credential).is_some() {
+            return None;
+        }
+        let has_access_token = credential
+            .pointer("/token/access_token")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|token| !token.is_empty());
+        let access_token_current = match credential.pointer("/token/expiry") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(expiry) => expiry
+                .as_str()
+                .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok())
+                .is_some_and(|expiry| expiry.timestamp() > chrono::Utc::now().timestamp()),
+        };
+        if has_access_token && access_token_current {
+            return None;
+        }
+    }
+    Some(SubscriptionQuota::error(
+        TOOL,
+        CredentialStatus::Expired,
+        "Sign in with Antigravity before checking quota.".to_string(),
+    ))
+}
+
+// Adapted from farion1231/cc-switch d1ccdfc4 (MIT)
+fn quota_from_command_result(
+    result: Result<Output, CommandExecError>,
+) -> Result<SubscriptionQuota, String> {
+    let output = match result {
+        Ok(output) => output,
+        Err(CommandExecError::Io(error)) => {
+            log::warn!("[AgyQuota] 启动或执行 agy 失败: {error}");
+            return Ok(SubscriptionQuota::error(
+                TOOL,
+                CredentialStatus::Valid,
+                "Failed to run agy to query quota. Check your agy installation and try again."
+                    .to_string(),
+            ));
+        }
+        Err(CommandExecError::Timeout) => {
+            log::warn!("[AgyQuota] agy /usage 查询超时（{}s）", TIMEOUT.as_secs());
+            return Err("Antigravity quota query timed out".to_string());
+        }
     };
     let tiers = output
         .status
@@ -158,6 +225,36 @@ pub(crate) async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, St
         error: None,
         queried_at: Some(now_millis()),
     })
+}
+
+/// 由 `subscription::get_subscription_quota("agy")` 分发。没装 agy 时按「没有凭据」处理（卡片不显示）；
+/// 已找到可执行文件但启动失败、超时、没登录或输出看不懂都写成查询失败，错误里不带 agy 的原始输出。
+pub(crate) async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, String> {
+    let Some(bin) = tokio::task::spawn_blocking(crate::agy_config::real_agy_bin)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(SubscriptionQuota::not_found(TOOL));
+    };
+    // 显式选择 ADC 的 CLI 不依赖这个钥匙串条目。
+    if keychain::supported()
+        && !std::env::var("AGY_ADC_AUTH").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        let failure =
+            tokio::task::spawn_blocking(|| keychain_quota_failure(SystemKeychain::agy().read()))
+                .await
+                .map_err(|e| e.to_string())?;
+        if let Some(quota) = failure {
+            return Ok(quota);
+        }
+    }
+    let mut command = build_usage_command(&bin);
+    let outcome = match tokio::time::timeout(TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(CommandExecError::Io(error)),
+        Err(_) => Err(CommandExecError::Timeout),
+    };
+    quota_from_command_result(outcome)
 }
 
 fn now_millis() -> i64 {
@@ -219,5 +316,68 @@ mod tests {
             br#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h"}]}]}}}"#
         )
         .is_none());
+    }
+
+    #[test]
+    fn quota_requires_a_usable_local_login() {
+        for raw in [
+            None,
+            Some("not JSON"),
+            Some(r#"{"writer_id":"fixture","auth_method":"consumer"}"#),
+            Some(r#"{"token":{"refresh_token":""}}"#),
+            Some(r#"{"token":{"access_token":"fixture","expiry":"2000-01-01T00:00:00Z"}}"#),
+        ] {
+            let quota = keychain_quota_failure(Ok(raw.map(str::to_owned))).unwrap();
+            assert!(matches!(quota.credential_status, CredentialStatus::Expired));
+            assert!(!quota.success);
+        }
+
+        for raw in [
+            r#"{"token":{"refresh_token":"fixture","expiry":"2000-01-01T00:00:00Z"}}"#,
+            r#"{"token":{"access_token":"fixture","expiry":"2099-01-01T00:00:00Z"}}"#,
+        ] {
+            assert!(keychain_quota_failure(Ok(Some(raw.to_owned()))).is_none());
+        }
+
+        let quota = keychain_quota_failure(Err(AppError::Config("PRIVATE".into()))).unwrap();
+        assert!(matches!(quota.credential_status, CredentialStatus::Valid));
+        assert!(!quota.error.unwrap().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn io_exec_error_maps_to_valid_credential_error_instead_of_not_found() {
+        let quota = quota_from_command_result(Err(CommandExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "spawn failed",
+        ))))
+        .unwrap();
+        assert!(!quota.success);
+        assert!(matches!(quota.credential_status, CredentialStatus::Valid));
+        assert_eq!(
+            quota.error.as_deref(),
+            Some("Failed to run agy to query quota. Check your agy installation and try again.")
+        );
+    }
+
+    #[test]
+    fn build_usage_command_disables_auto_update_and_strips_api_key() {
+        let cmd = build_usage_command(std::path::Path::new("agy"));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|s| s.to_os_string())))
+            .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGY_CLI_DISABLE_AUTO_UPDATE")),
+            Some(&Some(std::ffi::OsString::from("true")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GEMINI_API_KEY")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GOOGLE_GEMINI_BASE_URL")),
+            Some(&None)
+        );
     }
 }

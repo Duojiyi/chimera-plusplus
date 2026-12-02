@@ -63,6 +63,10 @@ pub(crate) const AUTH_OVERRIDE_ENV: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    // Adapted from realiti4/claude-swap e629f2e9 (#634, MIT): Claude Desktop /
+    // host environments can redirect Claude Code's credential store away from
+    // `CLAUDE_CONFIG_DIR` unless this override is cleared too.
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 ];
 
 /// Whether a `settings.json` `env` entry belongs to a provider or an endpoint
@@ -158,7 +162,7 @@ pub(crate) fn profile_oauth(vault: &CodeVault, id: &str) -> Option<Value> {
     usable_oauth(creds.get(CREDENTIALS_KEY))
 }
 
-fn profile_account(dir: &Path) -> Option<Value> {
+pub(crate) fn profile_account(dir: &Path) -> Option<Value> {
     read_object(&dir.join(CLAUDE_JSON_FILE))?
         .get(ACCOUNT_KEY)
         .filter(|value| value.is_object())
@@ -167,8 +171,11 @@ fn profile_account(dir: &Path) -> Option<Value> {
 
 /// Takes newer tokens the session wrote back into the saved login. Only for
 /// the same account, and only when the session's token is of a later
-/// generation (later expiry). `true` when the saved login changed. The
+/// generation (later expiry), or when a `needs_relogin` slot has a renewed
+/// token pair in the closed session. `true` when the saved login changed. The
 /// caller holds `CODE_LOCK`.
+///
+/// Adapted from realiti4/claude-swap e06a9aec (#629, MIT).
 pub(crate) fn harvest_locked(vault: &CodeVault, id: &str) -> Result<bool, AppError> {
     let Ok(dir) = profile_dir(vault, id) else {
         return Ok(false);
@@ -188,13 +195,17 @@ pub(crate) fn harvest_locked(vault: &CodeVault, id: &str) -> Result<bool, AppErr
         let ours = account_identity(slot.oauth_account.as_ref());
         (theirs.account_uuid.is_some() || theirs.email.is_some()) && same_login(&theirs, &ours)
     };
-    let newer = expires_at(&oauth) > expires_at(&slot.claude_ai_oauth)
-        && refresh_token_of(&oauth).is_some()
-        && refresh_token_of(&oauth) != refresh_token_of(&slot.claude_ai_oauth);
-    if !same_account || !newer {
+    if !same_account || !oauth_ids_compatible_with_slot(&oauth, &slot) {
         return Ok(false);
     }
-    slot.absorb(oauth, None);
+    let has_new_refresh = refresh_token_of(&oauth).is_some()
+        && refresh_token_of(&oauth) != refresh_token_of(&slot.claude_ai_oauth);
+    let newer = has_new_refresh
+        && (slot.needs_relogin || expires_at(&oauth) > expires_at(&slot.claude_ai_oauth));
+    if !newer {
+        return Ok(false);
+    }
+    slot.absorb(oauth, account);
     vault.write_slot(&slot)?;
     Ok(true)
 }
@@ -1028,6 +1039,7 @@ mod tests {
             assert!(script.contains(&format!("set \"{name}=\"\r\n")), "{name}");
         }
         assert!(script.contains("set \"ANTHROPIC_BASE_URL=\"\r\n"));
+        assert!(script.contains("set \"CLAUDE_SECURESTORAGE_CONFIG_DIR=\"\r\n"));
         // Whatever else begins that way goes too, and cmd does not run what
         // sits in the folder it is opened in.
         assert!(script
@@ -1070,7 +1082,7 @@ mod tests {
     #[test]
     fn shared_settings_drop_every_provider_entry_but_keep_the_rest() {
         let (text, removed) = shared_settings(
-            r#"{"model":"opus","apiKeyHelper":"x","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1","ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED.k","ANTHROPIC_MODEL":"kimi-k2","ANTHROPIC_DEFAULT_SONNET_MODEL":"kimi-k2","CLAUDE_CODE_USE_BEDROCK":"1","API_TIMEOUT_MS":"600000","EDITOR":"vim"}}"#,
+            r#"{"model":"opus","apiKeyHelper":"x","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1","ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED.k","ANTHROPIC_MODEL":"kimi-k2","ANTHROPIC_DEFAULT_SONNET_MODEL":"kimi-k2","CLAUDE_CODE_USE_BEDROCK":"1","CLAUDE_SECURESTORAGE_CONFIG_DIR":"C:\\other","API_TIMEOUT_MS":"600000","EDITOR":"vim"}}"#,
         )
         .unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
@@ -1084,9 +1096,35 @@ mod tests {
             "ANTHROPIC_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
             "ANTHROPIC_BASE_URL",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             "apiKeyHelper",
         ] {
             assert!(removed.contains(&name.to_string()), "{name}");
         }
+    }
+
+    #[test]
+    fn renewed_session_login_clears_needs_relogin_on_harvest() {
+        let f = fixture();
+        let (a, _b) = two(&f);
+        let dir = prepare_in(&f.vault, &f.paths, &a).unwrap().dir;
+        mark_needs_relogin(&f.vault, &a).unwrap();
+        assert!(f.vault.read_slot(&a).unwrap().needs_relogin());
+
+        // Same refresh token as the condemned slot must not clear needs_relogin.
+        assert!(!harvest_in(&f.vault, &a).unwrap());
+        assert!(f.vault.read_slot(&a).unwrap().needs_relogin());
+
+        // Renewed login in the closed session folder clears needs_relogin even
+        // if expiresAt is not strictly greater than the old dead slot.
+        let mut creds = profile_creds(&dir);
+        creds[CREDENTIALS_KEY]["accessToken"] = json!("token-a-renewed");
+        creds[CREDENTIALS_KEY]["refreshToken"] = json!("r-token-a-renewed");
+        fs::write(dir.join(CREDENTIALS_FILE), creds.to_string()).unwrap();
+
+        assert!(harvest_in(&f.vault, &a).unwrap());
+        let slot = f.vault.read_slot(&a).unwrap();
+        assert!(!slot.needs_relogin());
+        assert_eq!(slot.claude_ai_oauth["refreshToken"], "r-token-a-renewed");
     }
 }

@@ -106,6 +106,7 @@ pub(crate) fn plan_label(
     subscription_type: Option<&str>,
 ) -> Option<&'static str> {
     let from_org = organization_type.and_then(|value| match value {
+        "claude_ultra" => Some("Ultra"),
         "claude_max" => Some("Max"),
         "claude_pro" => Some("Pro"),
         "claude_team" => Some("Team"),
@@ -114,6 +115,7 @@ pub(crate) fn plan_label(
     });
     from_org.or_else(|| {
         subscription_type.and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "ultra" => Some("Ultra"),
             "max" => Some("Max"),
             "pro" => Some("Pro"),
             "team" => Some("Team"),
@@ -121,6 +123,64 @@ pub(crate) fn plan_label(
             _ => None,
         })
     })
+}
+
+/// Plan label from `rateLimitTier` / `rate_limit_tier` when the tier names a
+/// paid plan tier directly.
+fn tier_plan_label(rate_limit_tier: Option<&str>) -> Option<&'static str> {
+    let tier = rate_limit_tier?.trim();
+    if tier.contains("max_20x") {
+        return Some("Max 20x");
+    }
+    if tier.contains("max_5x") {
+        return Some("Max 5x");
+    }
+    if tier == "default_claude_pro" {
+        return Some("Pro");
+    }
+    None
+}
+
+/// Resolve the display plan label across organization type, server
+/// `plan_display_name` (which separates `Ultra` from `Max 20x`), rate-limit
+/// tier, and subscription type.
+///
+/// Adapted from realiti4/claude-swap 01b088c2, 80d1b88f, d26c4761, 123654cd (MIT).
+pub(crate) fn resolve_plan_name(
+    organization_type: Option<&str>,
+    plan_display_name: Option<&str>,
+    rate_limit_tier: Option<&str>,
+    subscription_type: Option<&str>,
+) -> Option<String> {
+    // Team, Enterprise, and Pro organization types take precedence over the
+    // seat's rate-limit tier (e.g. `default_claude_zero` on Enterprise or
+    // `default_claude_ai` on paying Pro subscriptions) and over display name.
+    if let Some(org_label) = organization_type.and_then(|value| match value.trim() {
+        "claude_team" => Some("Team"),
+        "claude_enterprise" => Some("Enterprise"),
+        "claude_pro" => Some("Pro"),
+        _ => None,
+    }) {
+        return Some(org_label.to_string());
+    }
+
+    let tier_or_fallback = tier_plan_label(rate_limit_tier)
+        .or_else(|| plan_label(organization_type, subscription_type));
+
+    // The server's `plan_display_name` wins unless our tier table names the
+    // same plan more precisely ("Max 5x" vs "Max"). Ultra shares
+    // `default_claude_max_20x` and `claude_max`, so "Max 20x" does not start
+    // with "Ultra" and the server's name wins.
+    let display_name = plan_display_name.map(str::trim).filter(|name| {
+        !name.is_empty() && name.len() <= 100 && !name.chars().any(char::is_control)
+    });
+    if let Some(name) = display_name {
+        if !tier_or_fallback.is_some_and(|label| label.starts_with(name)) {
+            return Some(name.to_string());
+        }
+    }
+
+    tier_or_fallback.map(str::to_string)
 }
 
 // ===== running-process checks =====
@@ -349,10 +409,74 @@ mod tests {
     #[test]
     fn plans_come_from_the_profile_then_the_credential() {
         assert_eq!(plan_label(Some("claude_max"), Some("pro")), Some("Max"));
+        assert_eq!(plan_label(Some("claude_ultra"), Some("max")), Some("Ultra"));
         assert_eq!(plan_label(Some("claude_future"), Some("pro")), Some("Pro"));
         assert_eq!(plan_label(None, Some("Team")), Some("Team"));
+        assert_eq!(plan_label(None, Some("ultra")), Some("Ultra"));
         assert_eq!(plan_label(None, Some("free")), None);
         assert_eq!(plan_label(None, None), None);
+    }
+
+    #[test]
+    fn resolve_plan_name_distinguishes_ultra_max_tiers_and_org_seats() {
+        // Ultra shares `default_claude_max_20x` and `claude_max`, separated by `plan_display_name`.
+        assert_eq!(
+            resolve_plan_name(
+                Some("claude_max"),
+                Some("Ultra"),
+                Some("default_claude_max_20x"),
+                Some("max"),
+            )
+            .as_deref(),
+            Some("Ultra")
+        );
+        // More precise tier beats generic server "Max".
+        assert_eq!(
+            resolve_plan_name(
+                Some("claude_max"),
+                Some("Max"),
+                Some("default_claude_max_5x"),
+                Some("max"),
+            )
+            .as_deref(),
+            Some("Max 5x")
+        );
+        assert_eq!(
+            resolve_plan_name(
+                Some("claude_max"),
+                Some(""),
+                Some("default_claude_max_20x"),
+                Some("max"),
+            )
+            .as_deref(),
+            Some("Max 20x")
+        );
+        // Team / Enterprise / Pro org types win over seat tier and display name.
+        assert_eq!(
+            resolve_plan_name(
+                Some("claude_team"),
+                Some("Ultra"),
+                Some("default_claude_max_20x"),
+                None,
+            )
+            .as_deref(),
+            Some("Team")
+        );
+        assert_eq!(
+            resolve_plan_name(
+                Some("claude_enterprise"),
+                Some("Ultra"),
+                Some("default_claude_zero"),
+                None,
+            )
+            .as_deref(),
+            Some("Enterprise")
+        );
+        assert_eq!(
+            resolve_plan_name(Some("claude_pro"), None, Some("default_claude_ai"), None,)
+                .as_deref(),
+            Some("Pro")
+        );
     }
 
     #[test]

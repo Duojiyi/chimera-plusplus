@@ -683,3 +683,55 @@ async fn quota_does_not_query_with_expired_tokens() {
     assert_eq!(fx.live(), raw);
     assert!(fx.manager.quota("nope@x", "en", false).await.is_err());
 }
+
+fn dir_holds_file_with(dir: &Path, bytes: &[u8]) -> bool {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .any(|entry| std::fs::read(entry.path()).is_ok_and(|content| content == bytes))
+}
+
+#[tokio::test]
+async fn an_unreadable_account_file_is_kept_instead_of_overwritten() {
+    let fx = Fixture::new();
+    fx.set_live(&credential("100", CN, "a1", "s1"));
+    fx.manager.import_current().await.unwrap();
+    fx.set_live(&credential("200", INTL, "b1", "s2"));
+    fx.manager.import_current().await.unwrap();
+    let store_path = fx.data_dir.join(STORE_FILENAME);
+    let mut unreadable = std::fs::read(&store_path).unwrap();
+    unreadable.extend_from_slice(b"\n}");
+    std::fs::write(&store_path, &unreadable).unwrap();
+
+    let reopened = CodebuddyAccountManager::with_auth_dir(fx.data_dir.clone(), fx.auth_dir.clone());
+    fx.set_live(&credential("300", CN, "c1", "s3"));
+    let account = reopened.import_current().await.unwrap();
+
+    assert_eq!(account.id, "300@www.codebuddy.cn");
+    assert!(
+        dir_holds_file_with(&fx.data_dir, &unreadable),
+        "the unreadable account file was overwritten"
+    );
+    let has_quarantine_name = std::fs::read_dir(&fx.data_dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(&format!("{STORE_FILENAME}.unreadable-"))
+    });
+    assert!(has_quarantine_name);
+}
+
+#[tokio::test]
+async fn an_unreadable_rescue_stash_is_kept_instead_of_overwritten() {
+    let fx = Fixture::new();
+    let unreadable = br#"{"entries":[{"raw":"an earlier rescued login","saved_at":1}]"#.to_vec();
+    std::fs::write(fx.data_dir.join(STASH_FILENAME), &unreadable).unwrap();
+    fx.set_live(r#"{"$wbEncrypted":1,"envelope":"opaque"}"#);
+
+    assert!(fx.manager.import_current().await.is_err());
+
+    assert!(
+        dir_holds_file_with(&fx.data_dir, &unreadable),
+        "the unreadable rescue stash was overwritten"
+    );
+}

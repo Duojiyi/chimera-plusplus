@@ -276,6 +276,45 @@ pub struct CodebuddyAccountManager {
     quota_cache: Mutex<HashMap<(String, String), (Instant, CodebuddyQuota)>>,
 }
 
+/// 认不出的登录内容存档（`STASH_FILENAME`）
+#[derive(Default, Deserialize)]
+struct StashFile {
+    #[serde(default)]
+    entries: Vec<Value>,
+}
+
+/// 读账号表或暂存 JSON；不存在时返回默认值，损坏或不可读时重命名为
+/// `<文件名>.unreadable-<毫秒时间戳>` 保留，避免下一次保存把原有数据覆盖掉。
+// Adapted from farion1231/cc-switch 536eb802 (MIT)
+fn load_json_or_set_aside<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let error = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return value,
+            Err(error) => error.to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(error) => error.to_string(),
+    };
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(
+        ".unreadable-{}",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let aside = PathBuf::from(aside);
+    match std::fs::rename(path, &aside) {
+        Ok(()) => log::warn!(
+            "[CodebuddyAccount] {} 读不了（{error}），已改名为 {} 保留，按空表继续",
+            path.display(),
+            aside.display()
+        ),
+        Err(rename_error) => log::warn!(
+            "[CodebuddyAccount] {} 读不了（{error}），改名保留也失败（{rename_error}），按空表继续",
+            path.display()
+        ),
+    }
+    T::default()
+}
+
 impl CodebuddyAccountManager {
     pub fn new(data_dir: PathBuf) -> Self {
         Self::with_auth_dir(data_dir, default_auth_dir())
@@ -283,17 +322,7 @@ impl CodebuddyAccountManager {
 
     pub fn with_auth_dir(data_dir: PathBuf, auth_dir: PathBuf) -> Self {
         let path = data_dir.join(STORE_FILENAME);
-        let store = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                log::warn!("[CodebuddyAccount] 账号文件解析失败，按空表处理: {error}");
-                StoreFile::default()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StoreFile::default(),
-            Err(error) => {
-                log::warn!("[CodebuddyAccount] 账号文件读取失败，按空表处理: {error}");
-                StoreFile::default()
-            }
-        };
+        let store = load_json_or_set_aside(&path);
         Self {
             data_dir,
             auth_dir,
@@ -740,11 +769,7 @@ impl CodebuddyAccountManager {
             ),
         };
         let path = self.data_dir.join(STASH_FILENAME);
-        let mut entries: Vec<Value> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|value| value.get("entries").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+        let StashFile { mut entries } = load_json_or_set_aside(&path);
         if entries
             .iter()
             .any(|entry| entry.get(field).and_then(Value::as_str) == Some(raw.as_str()))

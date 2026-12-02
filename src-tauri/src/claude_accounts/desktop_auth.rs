@@ -32,6 +32,7 @@ pub(crate) struct DesktopToken {
     pub expires_at_ms: Option<i64>,
     pub subscription_type: Option<String>,
     pub rate_limit_tier: Option<String>,
+    pub plan_display_name: Option<String>,
 }
 
 pub(crate) enum TokenRead {
@@ -71,6 +72,7 @@ pub(crate) fn parse_cache(plain: &str) -> Vec<DesktopToken> {
                 expires_at_ms: value.get("expiresAt").and_then(Value::as_i64),
                 subscription_type: text("subscriptionType"),
                 rate_limit_tier: text("rateLimitTier"),
+                plan_display_name: text("planDisplayName").or_else(|| text("plan_display_name")),
             })
         })
         .collect()
@@ -87,17 +89,18 @@ pub(crate) fn pick(entries: &[DesktopToken], now_ms: i64) -> Option<&DesktopToke
         .or_else(|| entries.iter().find(fresh))
 }
 
-/// Plan from the token record: `rateLimitTier` tells Max 5x from 20x,
-/// `subscriptionType` the rest.
+/// Plan from the token record: `planDisplayName` separates `Ultra` from
+/// `Max 20x`, `rateLimitTier` tells Max 5x from 20x, `subscriptionType` the
+/// rest.
+///
+/// Adapted from realiti4/claude-swap 01b088c2, 80d1b88f (MIT).
 pub(crate) fn plan_of(entry: &DesktopToken) -> Option<String> {
-    let tier = entry.rate_limit_tier.as_deref().unwrap_or_default();
-    if tier.contains("max_20x") {
-        return Some("Max 20x".to_string());
-    }
-    if tier.contains("max_5x") {
-        return Some("Max 5x".to_string());
-    }
-    super::plan_label(None, entry.subscription_type.as_deref()).map(str::to_string)
+    super::resolve_plan_name(
+        None,
+        entry.plan_display_name.as_deref(),
+        entry.rate_limit_tier.as_deref(),
+        entry.subscription_type.as_deref(),
+    )
 }
 
 fn token_blob(user_data: &Path) -> Option<Vec<u8>> {
@@ -206,22 +209,41 @@ mod tests {
 
     #[test]
     fn plans_come_from_the_tier_then_the_subscription() {
-        let entry = |tier: Option<&str>, sub: Option<&str>| DesktopToken {
+        let entry = |tier: Option<&str>, sub: Option<&str>, display: Option<&str>| DesktopToken {
             token: "t".into(),
             has_profile_scope: true,
             expires_at_ms: None,
             subscription_type: sub.map(str::to_string),
             rate_limit_tier: tier.map(str::to_string),
+            plan_display_name: display.map(str::to_string),
         };
         assert_eq!(
-            plan_of(&entry(Some("default_claude_max_5x"), Some("max"))).as_deref(),
+            plan_of(&entry(Some("default_claude_max_5x"), Some("max"), None)).as_deref(),
             Some("Max 5x")
         );
         assert_eq!(
-            plan_of(&entry(Some("default_claude_ai"), Some("pro"))).as_deref(),
+            plan_of(&entry(
+                Some("default_claude_max_20x"),
+                Some("max"),
+                Some("Ultra"),
+            ))
+            .as_deref(),
+            Some("Ultra")
+        );
+        assert_eq!(
+            plan_of(&entry(
+                Some("default_claude_max_5x"),
+                Some("max"),
+                Some("Max"),
+            ))
+            .as_deref(),
+            Some("Max 5x")
+        );
+        assert_eq!(
+            plan_of(&entry(Some("default_claude_ai"), Some("pro"), None)).as_deref(),
             Some("Pro")
         );
-        assert_eq!(plan_of(&entry(None, None)), None);
+        assert_eq!(plan_of(&entry(None, None, None)), None);
     }
 
     #[test]

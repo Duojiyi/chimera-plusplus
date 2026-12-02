@@ -880,4 +880,31 @@ mod tests {
         assert!(!second_dir.exists());
         assert!(submit_callback(&second, "code#current").is_err());
     }
+
+    #[test]
+    fn prepare_env_clears_securestorage_config_dir_and_sets_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("claude");
+        prepare_env(&mut command, dir.path());
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "CLAUDE_SECURESTORAGE_CONFIG_DIR" && v.is_none()),
+            "prepare_env must remove CLAUDE_SECURESTORAGE_CONFIG_DIR: {envs:?}"
+        );
+        assert!(
+            envs.iter().any(|(k, v)| {
+                k == "CLAUDE_CONFIG_DIR" && v.as_deref() == Some(&dir.path().to_string_lossy())
+            }),
+            "prepare_env must set CLAUDE_CONFIG_DIR: {envs:?}"
+        );
+    }
 }

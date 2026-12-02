@@ -78,18 +78,36 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// 从 live 读回编辑器用的 `{ env, config }`。Key 不在任何文件里，所以 `env` 恒为空。
+/// 只装了桌面版、从没跑过 agy CLI 时 `settings.json` 不存在或为空：返回无模型内容的空结构，
+/// 配合 `has_managed_content` 让首次导入安全跳过而不是报错或生成虚假默认供应商。
+// Adapted from farion1231/cc-switch 0d13ec4c (MIT)
 pub fn read_live_settings() -> Result<Value, AppError> {
-    let settings_file = settings_path();
+    read_live_settings_from(&settings_path())
+}
+
+fn read_live_settings_from(settings_file: &Path) -> Result<Value, AppError> {
+    let empty_settings = || {
+        json!({
+            "env": {},
+            "config": {
+                "model": { "name": Value::Null }
+            }
+        })
+    };
     if !settings_file.exists() {
-        return Err(AppError::localized(
-            "agy.config.missing",
-            "Antigravity 配置文件不存在",
-            "Antigravity configuration files are missing",
-        ));
+        return Ok(empty_settings());
     }
-    let raw = fs::read(&settings_file).map_err(|e| AppError::io(&settings_file, e))?;
+    let raw = fs::read(settings_file).map_err(|e| AppError::io(settings_file, e))?;
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(empty_settings());
+    }
     let settings: Value = serde_json::from_slice(&raw)
         .map_err(|e| AppError::Config(format!("Invalid agy settings.json: {e}")))?;
+    if !settings.is_object() {
+        return Err(AppError::Config(
+            "Invalid agy settings.json: expected JSON object".to_string(),
+        ));
+    }
     let model = settings.get("model").cloned().filter(|v| !v.is_null());
     Ok(json!({
         "env": {},
@@ -351,10 +369,11 @@ fn shell_word(value: &str) -> String {
 }
 
 /// 在后台跑 agy（查额度、列模型）。Windows 正式版是 GUI 子系统，控制台程序作子进程时
-/// 不带 `CREATE_NO_WINDOW` 会另弹一个黑色控制台窗口。
+/// 不带 `CREATE_NO_WINDOW` 会另弹一个黑色控制台窗口；同时关闭后台自动更新。
+// Adapted from farion1231/cc-switch d1ccdfc4, 119534e7 (MIT)
 pub(crate) fn background_command(bin: &Path) -> tokio::process::Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = tokio::process::Command::new(bin);
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -366,19 +385,13 @@ pub(crate) fn background_command(bin: &Path) -> tokio::process::Command {
 /// 定位真实的 `agy`：先 PATH，再常见安装目录，最后问一次登录 shell。
 /// 从 Dock / Finder 启动时 PATH 只有系统目录，所以后两步不可省。
 /// 旧版测试装的包装脚本永远不会被返回。
+// Adapted from farion1231/cc-switch ab96ccbf, b2306621 (MIT)
 pub(crate) fn real_agy_bin() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    // install.ps1 installs to %LOCALAPPDATA%\agy\bin, which a GUI process's PATH may lack.
     let system_dirs: Vec<PathBuf> = if cfg!(windows) {
-        dirs::data_local_dir()
-            .map(|dir| dir.join("agy").join("bin"))
-            .into_iter()
-            .collect()
+        windows_agy_dirs(dirs::data_local_dir(), &get_home_dir())
     } else {
-        vec![
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ]
+        unix_agy_dirs(&get_home_dir())
     };
     resolve_real_agy(
         &path_var,
@@ -386,6 +399,30 @@ pub(crate) fn real_agy_bin() -> Option<PathBuf> {
         &system_dirs,
         !cfg!(test) && cfg!(unix),
     )
+}
+
+/// Windows 上不在 PATH 里的安装位置（GUI 进程的 PATH 常缺用户级条目）：
+/// install.ps1 装到 `%LOCALAPPDATA%\agy\bin`；只装了桌面版时 `agy.exe` 在
+/// `%USERPROFILE%\.gemini\bin`，安装器不把它加进 PATH。
+// Adapted from farion1231/cc-switch ab96ccbf (MIT)
+fn windows_agy_dirs(local_data: Option<PathBuf>, home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = local_data
+        .map(|dir| dir.join("agy").join("bin"))
+        .into_iter()
+        .collect();
+    dirs.push(home.join(".gemini").join("bin"));
+    dirs
+}
+
+/// macOS / Linux 上不在 PATH 里的安装位置：Homebrew 的 bin；只装了桌面版时 `agy`
+/// 在 `~/.gemini/bin`，桌面版不把它加进 PATH。
+// Adapted from farion1231/cc-switch b2306621 (MIT)
+fn unix_agy_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".gemini").join("bin"),
+    ]
 }
 
 fn resolve_real_agy(
@@ -612,5 +649,113 @@ mod tests {
             format!("ab-{:016x}", fnv1a(b"a/b"))
         );
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn windows_dirs_include_desktop_installer_bin_after_install_script_dir() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            windows_agy_dirs(Some(PathBuf::from("/local")), home),
+            vec![
+                PathBuf::from("/local/agy/bin"),
+                PathBuf::from("/home/me/.gemini/bin")
+            ]
+        );
+        assert_eq!(
+            windows_agy_dirs(None, home),
+            vec![PathBuf::from("/home/me/.gemini/bin")]
+        );
+    }
+
+    #[test]
+    fn unix_dirs_include_desktop_bin_after_system_dirs() {
+        assert_eq!(
+            unix_agy_dirs(Path::new("/home/me")),
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/home/me/.gemini/bin")
+            ]
+        );
+    }
+
+    #[test]
+    fn resolver_finds_desktop_only_agy_in_gemini_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+        let desktop_dir = home.join(".gemini").join("bin");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let desktop_bin = desktop_dir.join(bin_name);
+        fs::write(&desktop_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&desktop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dirs = vec![desktop_dir];
+        let empty_path = std::ffi::OsString::new();
+        assert_eq!(
+            resolve_real_agy(&empty_path, &home, &dirs, false),
+            Some(desktop_bin)
+        );
+
+        let local_dir = home.join(".local").join("bin");
+        fs::create_dir_all(&local_dir).unwrap();
+        let local_bin = local_dir.join(bin_name);
+        fs::write(&local_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&local_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            resolve_real_agy(&empty_path, &home, &dirs, false),
+            Some(local_bin)
+        );
+    }
+
+    #[test]
+    fn background_command_disables_auto_update() {
+        let cmd = background_command(Path::new("agy"));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|s| s.to_os_string())))
+            .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGY_CLI_DISABLE_AUTO_UPDATE")),
+            Some(&Some(std::ffi::OsString::from("true")))
+        );
+    }
+
+    #[test]
+    fn missing_and_empty_settings_have_no_managed_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings_file = tmp
+            .path()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+
+        assert!(!settings_file.exists());
+        let missing = read_live_settings_from(&settings_file).unwrap();
+        assert!(!has_managed_content(&missing));
+
+        fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+        fs::write(&settings_file, "   \n").unwrap();
+        let empty = read_live_settings_from(&settings_file).unwrap();
+        assert!(!has_managed_content(&empty));
+
+        fs::write(&settings_file, r#"{"model":"Gemini 3.1 Pro"}"#).unwrap();
+        let populated = read_live_settings_from(&settings_file).unwrap();
+        assert!(has_managed_content(&populated));
+        assert_eq!(populated["config"]["model"]["name"], "Gemini 3.1 Pro");
+
+        fs::write(&settings_file, "not-json").unwrap();
+        assert!(read_live_settings_from(&settings_file).is_err());
+
+        fs::write(&settings_file, "[]").unwrap();
+        assert!(read_live_settings_from(&settings_file).is_err());
     }
 }
