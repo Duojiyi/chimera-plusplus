@@ -292,7 +292,15 @@ struct CodexReplayCaches {
 static CODEX_REPLAY_CACHES: OnceLock<Mutex<CodexReplayCaches>> = OnceLock::new();
 
 fn replay_caches() -> &'static Mutex<CodexReplayCaches> {
-    CODEX_REPLAY_CACHES.get_or_init(|| Mutex::new(CodexReplayCaches::default()))
+    let caches = CODEX_REPLAY_CACHES.get_or_init(|| Mutex::new(CodexReplayCaches::default()));
+    // These are pure caches; a panic while holding the lock must not disable
+    // them forever. Under edition 2021 an `if let Ok(..) = lock() { } else { }`
+    // keeps the poisoned guard alive through the `else` arm, so a nested
+    // re-lock there would self-deadlock the sync thread.
+    if caches.is_poisoned() {
+        caches.clear_poison();
+    }
+    caches
 }
 
 pub(crate) fn clear_codex_replay_caches() {
@@ -316,30 +324,39 @@ fn trim_cache_map<K, V>(map: &mut HashMap<K, V>, max_entries: usize) {
 }
 
 fn prune_codex_replay_caches(files: &[PathBuf], rollout_index: &RolloutIndex, max_entries: usize) {
+    if let Ok(mut caches) = replay_caches().lock() {
+        prune_replay_cache_maps(&mut caches, files, rollout_index, max_entries);
+    }
+}
+
+fn prune_replay_cache_maps(
+    caches: &mut CodexReplayCaches,
+    files: &[PathBuf],
+    rollout_index: &RolloutIndex,
+    max_entries: usize,
+) {
     let mut live_paths: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     for paths in rollout_index.values() {
         for path in paths {
             live_paths.insert(path.as_path());
         }
     }
-    if let Ok(mut caches) = replay_caches().lock() {
-        caches
-            .parent_signatures
-            .retain(|(path, _), _| live_paths.contains(path.as_path()));
-        caches
-            .fork_evidence
-            .retain(|path, _| live_paths.contains(path.as_path()));
-        caches
-            .replay_prefixes
-            .retain(|path, _| live_paths.contains(path.as_path()));
-        caches
-            .pending
-            .retain(|path, _| live_paths.contains(path.as_path()));
-        trim_cache_map(&mut caches.parent_signatures, max_entries);
-        trim_cache_map(&mut caches.fork_evidence, max_entries);
-        trim_cache_map(&mut caches.replay_prefixes, max_entries);
-        trim_cache_map(&mut caches.pending, max_entries);
-    }
+    caches
+        .parent_signatures
+        .retain(|(path, _), _| live_paths.contains(path.as_path()));
+    caches
+        .fork_evidence
+        .retain(|path, _| live_paths.contains(path.as_path()));
+    caches
+        .replay_prefixes
+        .retain(|path, _| live_paths.contains(path.as_path()));
+    caches
+        .pending
+        .retain(|path, _| live_paths.contains(path.as_path()));
+    trim_cache_map(&mut caches.parent_signatures, max_entries);
+    trim_cache_map(&mut caches.fork_evidence, max_entries);
+    trim_cache_map(&mut caches.replay_prefixes, max_entries);
+    trim_cache_map(&mut caches.pending, max_entries);
 }
 
 fn is_rollout_filename(file_name: &str) -> bool {
@@ -5625,9 +5642,10 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_replay_caches_overwrite_by_path_and_prune_stale_and_excess_entries() {
-        clear_codex_replay_caches();
+        // Operates on a local cache instance: the process-global
+        // CODEX_REPLAY_CACHES is shared with every parallel sync test, so exact
+        // size assertions against it race with their `clear_codex_replay_caches`.
         let dir = tempdir().unwrap();
         let stamp_file = dir.path().join("stamp.jsonl");
         fs::write(&stamp_file, "{}\n").unwrap();
@@ -5641,55 +5659,55 @@ mod tests {
         let stale =
             PathBuf::from("rollout-2025-01-01T00-00-00-99999999-9999-7999-8999-999999999999.jsonl");
 
-        {
-            let mut caches = replay_caches().lock().unwrap();
-            // Overwriting same path with newer (modified, size) keeps a single entry.
-            caches.replay_prefixes.insert(keep_a.clone(), (100, 10, 1));
-            caches.replay_prefixes.insert(keep_a.clone(), (200, 20, 2));
-            assert_eq!(caches.replay_prefixes.len(), 1);
-            assert_eq!(caches.replay_prefixes.get(&keep_a), Some(&(200, 20, 2)));
+        let mut caches = CodexReplayCaches::default();
+        // Overwriting same path with newer (modified, size) keeps a single entry.
+        caches.replay_prefixes.insert(keep_a.clone(), (100, 10, 1));
+        caches.replay_prefixes.insert(keep_a.clone(), (200, 20, 2));
+        assert_eq!(caches.replay_prefixes.len(), 1);
+        assert_eq!(caches.replay_prefixes.get(&keep_a), Some(&(200, 20, 2)));
 
-            caches.replay_prefixes.insert(keep_b.clone(), (100, 10, 1));
-            caches.replay_prefixes.insert(keep_c.clone(), (100, 10, 1));
-            caches.replay_prefixes.insert(stale.clone(), (100, 10, 1));
+        caches.replay_prefixes.insert(keep_b.clone(), (100, 10, 1));
+        caches.replay_prefixes.insert(keep_c.clone(), (100, 10, 1));
+        caches.replay_prefixes.insert(stale.clone(), (100, 10, 1));
 
-            let empty_evidence = Arc::new(ForkFileEvidence {
-                requests: HashMap::new(),
-                token_lines: HashMap::new(),
-                stamp,
-            });
+        let empty_evidence = Arc::new(ForkFileEvidence {
+            requests: HashMap::new(),
+            token_lines: HashMap::new(),
+            stamp,
+        });
+        for path in [&keep_a, &keep_b, &keep_c, &stale] {
             caches
                 .fork_evidence
-                .insert(keep_a.clone(), empty_evidence.clone());
-            caches
-                .fork_evidence
-                .insert(keep_b.clone(), empty_evidence.clone());
-            caches
-                .fork_evidence
-                .insert(keep_c.clone(), empty_evidence.clone());
-            caches.fork_evidence.insert(stale.clone(), empty_evidence);
-
-            caches.pending.insert(
-                stale.clone(),
-                PendingEntry {
-                    modified: 1,
-                    size: 1,
-                    reason: PendingReason::Stable("stale".into()),
-                },
-            );
+                .insert(path.clone(), empty_evidence.clone());
         }
+        caches.pending.insert(
+            stale.clone(),
+            PendingEntry {
+                modified: 1,
+                size: 1,
+                reason: PendingReason::Stable("stale".into()),
+            },
+        );
 
         let files = vec![keep_a.clone(), keep_b.clone(), keep_c.clone()];
         let index = build_rollout_index(&files);
-        prune_codex_replay_caches(&files, &index, 2);
+        prune_replay_cache_maps(&mut caches, &files, &index, 2);
 
-        let caches = replay_caches().lock().unwrap();
         assert!(!caches.replay_prefixes.contains_key(&stale));
         assert!(!caches.fork_evidence.contains_key(&stale));
         assert!(!caches.pending.contains_key(&stale));
         assert_eq!(caches.replay_prefixes.len(), 2);
         assert_eq!(caches.fork_evidence.len(), 2);
-        drop(caches);
-        clear_codex_replay_caches();
+    }
+
+    #[test]
+    fn replay_cache_lock_recovers_from_poison() {
+        let _ = std::thread::spawn(|| {
+            let _guard = replay_caches().lock().unwrap();
+            panic!("poison replay caches");
+        })
+        .join();
+        assert!(!replay_caches().is_poisoned());
+        assert!(replay_caches().lock().is_ok());
     }
 }

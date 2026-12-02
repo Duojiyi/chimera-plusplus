@@ -3766,7 +3766,8 @@ impl ProxyService {
     fn write_claude_live(&self, config: &Value) -> Result<(), String> {
         let path = get_claude_settings_path();
         let settings = crate::services::provider::sanitize_claude_settings_for_live(config);
-        write_json_file(&path, &settings).map_err(|e| format!("写入 Claude 配置失败: {e}"))
+        crate::services::provider::write_claude_settings_coordinated(&path, &settings)
+            .map_err(|e| format!("写入 Claude 配置失败: {e}"))
     }
 
     fn read_codex_live(&self) -> Result<Value, String> {
@@ -9834,6 +9835,58 @@ experimental_bearer_token = "PROXY_MANAGED"
         assert_eq!(
             crate::settings::get_current_provider(&AppType::Claude).as_deref(),
             Some("a")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn write_claude_live_coordinates_with_claude_settings_lock_and_cancels_tombstone_sweeps() {
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        crate::services::provider::flush_claude_tombstones();
+
+        let path = get_claude_settings_path();
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-old"
+                }
+            }),
+        )
+        .expect("seed claude live settings");
+
+        // Provider switch to empty env leaves temporary "" tombstones and queues a sweep.
+        crate::services::provider::write_claude_provider_settings(&json!({ "env": {} }))
+            .expect("switch claude to empty provider");
+
+        let gen_before = crate::services::provider::claude_live_write_generation();
+        let service = ProxyService::new(Arc::new(Database::memory().unwrap()));
+        service
+            .write_claude_live(&json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:15721",
+                    "ANTHROPIC_AUTH_TOKEN": ""
+                }
+            }))
+            .expect("write claude live via coordinated helper");
+
+        let gen_after = crate::services::provider::claude_live_write_generation();
+        assert!(
+            gen_after > gen_before,
+            "write_claude_live must increment CLAUDE_LIVE_WRITES ({gen_before} -> {gen_after})"
+        );
+
+        // Flushing sweeps must be a no-op because write_claude_live coordinated with
+        // CLAUDE_SETTINGS_LOCK, bumped CLAUDE_LIVE_WRITES, and cancelled earlier sweeps.
+        crate::services::provider::flush_claude_tombstones();
+
+        let live: Value = read_json_file(&path).expect("read claude live after flush");
+        assert_eq!(live["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:15721");
+        assert_eq!(
+            live["env"]["ANTHROPIC_AUTH_TOKEN"], "",
+            "coordinated write_claude_live must cancel pending tombstone sweep"
         );
     }
 }

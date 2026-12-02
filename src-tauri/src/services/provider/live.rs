@@ -414,6 +414,11 @@ pub(crate) fn write_claude_settings_coordinated(
     write_json_file(path, value)
 }
 
+#[cfg(test)]
+pub(crate) fn claude_live_write_generation() -> u64 {
+    CLAUDE_LIVE_WRITES.load(Ordering::SeqCst)
+}
+
 fn delete_claude_settings_coordinated(path: &Path) -> Result<(), AppError> {
     let _guard = claude_settings_lock();
     CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);

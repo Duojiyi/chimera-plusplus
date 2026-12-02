@@ -32,6 +32,8 @@ pub use live::{
 };
 
 // Internal re-exports (pub(crate))
+#[cfg(test)]
+pub(crate) use live::claude_live_write_generation;
 pub(crate) use live::{
     build_effective_settings_with_common_config, codex_common_snippet, initialize_dsh_profiles,
     normalize_provider_common_config_for_storage, provider_exists_in_live_config,
@@ -40,10 +42,8 @@ pub(crate) use live::{
 };
 pub(crate) use live::{
     flush_claude_tombstones, sanitize_claude_settings_for_live, write_claude_provider_settings,
+    write_claude_settings_coordinated,
 };
-// Re-exported for `services::proxy::ProxyService::write_claude_live` (R1A-05 / R1B-04).
-#[allow(unused_imports)]
-pub(crate) use live::write_claude_settings_coordinated;
 
 // Internal re-exports
 use live::{remove_opencode_provider_from_live, remove_provider_from_live, write_gemini_live};
