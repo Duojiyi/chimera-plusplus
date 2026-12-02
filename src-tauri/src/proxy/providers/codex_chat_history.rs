@@ -450,8 +450,8 @@ pub fn record_responses_sse_stream(
     )
 }
 
-// Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT)
-// and scope cache entries by client session (adapted from 38efe109, MIT).
+// Bound per-event SSE buffering (Adapted from farion1231/cc-switch 8b045ff7, MIT)
+// and scope cache entries by client session (Adapted from 38efe109, MIT).
 fn record_responses_sse_stream_with_limit(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     history: Arc<CodexChatHistoryStore>,

@@ -99,10 +99,10 @@ hmac = "0.12"
 json5 = "0.4"
 json-five = "0.3.1"
 sys-locale = "0.3"
-chimera-runtime = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "a3dac60c48bd6ff466e93a8a072450a153915b15", package = "chimera-runtime" }
-chimera-platform = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "a3dac60c48bd6ff466e93a8a072450a153915b15", package = "chimera-platform" }
-codex-win-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "474658de8b3013d6f2ee68ce0cc0402219de11cc", package = "codex-win-engine" }
-codex-theme-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "474658de8b3013d6f2ee68ce0cc0402219de11cc", package = "codex-theme-engine" }
+chimera-runtime = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "dfcb68f289fea8fc2bcb307d188d68226d3245ca", package = "chimera-runtime" }
+chimera-platform = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "dfcb68f289fea8fc2bcb307d188d68226d3245ca", package = "chimera-platform" }
+codex-win-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "8134797936f76f59226c7f6144866353bd393769", package = "codex-win-engine" }
+codex-theme-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "8134797936f76f59226c7f6144866353bd393769", package = "codex-theme-engine" }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"

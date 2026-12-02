@@ -4,7 +4,7 @@
 
 Chimera++ links three crates from this project's own repository: `chimera-runtime`,
 `chimera-platform` and `chimera-domain`, pinned to commit
-`a3dac60c48bd6ff466e93a8a072450a153915b15` of
+`dfcb68f289fea8fc2bcb307d188d68226d3245ca` of
 https://github.com/Duojiyi/chimera-plusplus. Their workspace declares
 `AGPL-3.0-only`; the `LICENSE`, `NOTICE` and `THIRD_PARTY_SOURCES.md` files at that
 commit state the terms and the provenance of the code.
@@ -41,7 +41,7 @@ Source: https://github.com/Wangnov/Codex-App-Manager
 Copyright (c) 2026 Wangnov
 
 Licensed under the MIT License. The Windows runtime detection and installation engine is
-used through pinned source dependencies (v0.5.17). The full license text is available
+used through pinned source dependencies (v0.5.20). The full license text is available
 from the upstream repository.
 
 ## Codex App Mirror

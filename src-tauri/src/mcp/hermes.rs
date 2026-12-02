@@ -116,6 +116,7 @@ fn convert_to_hermes_format(spec: &Value) -> Result<Value, AppError> {
 /// - If `command` exists: set `type: "stdio"`, extract `command`, `args`, `env`
 /// - If `url` exists: set `type: "http"` (`"sse"` with `transport: sse`), extract `url`, `headers`
 /// - Strip Hermes-specific fields: `enabled`, `timeout`, `connect_timeout`, `tools`, `sampling`
+///
 /// Adapted from farion1231/cc-switch a02c3a16 (MIT).
 fn convert_from_hermes_format(id: &str, spec: &Value) -> Result<Value, AppError> {
     let obj = spec

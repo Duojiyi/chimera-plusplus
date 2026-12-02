@@ -28,9 +28,56 @@ use axum::{
 };
 use hyper_util::rt::TokioIo;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
+
+/// 当前活跃的本地代理监听地址与端口（用于防止用量脚本回打自身代理端口）。
+// Adapted from farion1231/cc-switch dce5608b (MIT)
+static ACTIVE_PROXY_LISTENERS: OnceLock<StdRwLock<Vec<(String, u16)>>> = OnceLock::new();
+
+/// 活跃代理监听器的 RAII 注册句柄，释放时自动反注册。
+pub(crate) struct ActiveProxyListenerGuard {
+    address: String,
+    port: u16,
+}
+
+impl Drop for ActiveProxyListenerGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_PROXY_LISTENERS.get() {
+            if let Ok(mut list) = lock.write() {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|(addr, port)| addr == &self.address && *port == self.port)
+                {
+                    list.swap_remove(pos);
+                }
+            }
+        }
+    }
+}
+
+/// 注册当前正在监听的本地代理地址与端口。
+pub(crate) fn register_active_proxy_listener(
+    address: impl Into<String>,
+    port: u16,
+) -> ActiveProxyListenerGuard {
+    let address = address.into();
+    let lock = ACTIVE_PROXY_LISTENERS.get_or_init(|| StdRwLock::new(Vec::new()));
+    if let Ok(mut list) = lock.write() {
+        list.push((address.clone(), port));
+    }
+    ActiveProxyListenerGuard { address, port }
+}
+
+/// 返回当前所有活跃本地代理监听器的 `(address, port)` 快照。
+pub(crate) fn active_proxy_listeners() -> Vec<(String, u16)> {
+    ACTIVE_PROXY_LISTENERS
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .map(|list| list.clone())
+        .unwrap_or_default()
+}
 
 /// A Codex wire-protocol detection is valid only for the exact provider
 /// configuration that produced it. Binding the cache entry to a fingerprint
@@ -163,6 +210,11 @@ impl ProxyServer {
         // 更新全局代理端口，用于系统代理检测
         crate::proxy::http_client::set_proxy_port(actual_port);
 
+        // 注册活跃本地代理监听器，防止 usage_script 自转发回打自定义端口；
+        // 句柄移入 accept loop 任务，生命周期与运行中的代理严格一致。
+        let listener_guard =
+            register_active_proxy_listener(local_addr.ip().to_string(), actual_port);
+
         // 保存关闭句柄
         *self.shutdown_tx.write().await = Some(shutdown_tx);
 
@@ -180,6 +232,7 @@ impl ProxyServer {
         // 开启 preserve_header_case 以捕获客户端请求头的原始大小写
         let state = self.state.clone();
         let handle = tokio::spawn(async move {
+            let _listener_guard = listener_guard;
             let mut shutdown_rx = shutdown_rx;
             loop {
                 tokio::select! {
@@ -1048,7 +1101,49 @@ mod tests {
         );
         let info = proxy.start().await.expect("start proxy on ::1");
         assert_ne!(info.port, 0);
+        assert!(
+            active_proxy_listeners()
+                .iter()
+                .any(|(addr, port)| addr == "::1" && *port == info.port),
+            "running IPv6 proxy listener should be registered"
+        );
         std::net::TcpStream::connect(("::1", info.port)).expect("connect to [::1]");
         proxy.stop().await.expect("stop test proxy");
+        assert!(
+            !active_proxy_listeners()
+                .iter()
+                .any(|(addr, port)| addr == "::1" && *port == info.port),
+            "stopped IPv6 proxy listener should be unregistered"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_registers_and_unregisters_custom_port_listener_for_ssrf_guard() {
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_address: "localhost".to_string(),
+                listen_port: 0,
+                ..ProxyConfig::default()
+            },
+            db,
+            None,
+        );
+        let info = proxy.start().await.expect("start proxy on custom port");
+        assert_ne!(info.port, 0);
+        assert_ne!(info.port, ProxyConfig::default().listen_port);
+        assert!(
+            active_proxy_listeners()
+                .iter()
+                .any(|(addr, port)| addr == "127.0.0.1" && *port == info.port),
+            "custom proxy listener should register its resolved IP and bound port"
+        );
+        proxy.stop().await.expect("stop custom proxy");
+        assert!(
+            !active_proxy_listeners()
+                .iter()
+                .any(|(addr, port)| addr == "127.0.0.1" && *port == info.port),
+            "custom proxy listener should unregister once stopped"
+        );
     }
 }

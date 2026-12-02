@@ -2,7 +2,7 @@
 // to the revision Cargo.lock locks for chimera-runtime, chimera-platform and
 // chimera-domain (checked by scripts/release-workflow-guards.test.mjs).
 export const REPOSITORY_URL = "https://github.com/Duojiyi/chimera-plusplus";
-export const AGPL_SOURCE_COMMIT = "a3dac60c48bd6ff466e93a8a072450a153915b15";
+export const AGPL_SOURCE_COMMIT = "dfcb68f289fea8fc2bcb307d188d68226d3245ca";
 
 export function licenseLinks(version: string) {
   const tag = /^\d+\.\d+\.\d+/.test(version) ? `v${version}` : null;

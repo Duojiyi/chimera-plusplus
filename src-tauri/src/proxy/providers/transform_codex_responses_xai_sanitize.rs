@@ -1012,7 +1012,7 @@ where
     )
 }
 
-// Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT).
+// Bound per-event SSE buffering (Adapted from farion1231/cc-switch 8b045ff7, MIT).
 fn create_xai_native_responses_sse_stream_with_limit<E>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     restore_map: HashMap<String, NamespacedName>,

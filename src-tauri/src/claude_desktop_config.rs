@@ -91,6 +91,7 @@ fn is_pre_5_claude_haiku(upstream_model: &str) -> bool {
 /// - 上游是小版本（Opus/Sonnet 5.5、Fable 5.1/5.2）时发布对应小版本目录 id；
 /// - Haiku 档键 `claude-haiku-4-5` 当目标不是旧 Haiku 时发布 `claude-haiku-5-5`；
 /// - 若目标目录 id 已被用户显式配置（在 `reserved` 中）则保留原键避免撞名。
+///
 /// Adapted from farion1231/cc-switch 54115a8c, 058aa18c (MIT).
 fn published_route_id(
     route_id: String,

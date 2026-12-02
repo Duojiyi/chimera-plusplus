@@ -127,7 +127,10 @@ pub(crate) fn activate_main_window(
         .map_err(|error| format!("恢复任务栏图标失败: {error}"))?;
     window
         .unminimize()
-        .and_then(|()| window.show())
+        .map_err(|error| format!("打开主窗口失败: {error}"))?;
+    crate::window_fit::fit_to_work_area(window);
+    window
+        .show()
         .and_then(|()| window.set_focus())
         .map_err(|error| format!("打开主窗口失败: {error}"))?;
     #[cfg(target_os = "windows")]

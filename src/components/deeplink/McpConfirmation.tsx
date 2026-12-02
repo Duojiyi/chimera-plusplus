@@ -185,7 +185,7 @@ export function McpConfirmation({
                 ? Object.entries(spec.env)
                 : [];
               // Display `headers` and `http_headers` separately so one never
-              // hides the other (adapted from farion1231/cc-switch dce5608b MIT).
+              // hides the other (Adapted from farion1231/cc-switch dce5608b MIT).
               const headers = isPlainObject(spec.headers)
                 ? Object.entries(spec.headers)
                 : [];

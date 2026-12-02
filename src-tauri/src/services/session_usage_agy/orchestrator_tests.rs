@@ -29,6 +29,18 @@ fn native(path: &Path, planner: &str, mode: &str) -> rusqlite::Connection {
     conn
 }
 
+fn seeded_db() -> Database {
+    let db = Database::memory().unwrap();
+    // Pin pricing to a post-intro-promo date (gemini-4-argon/carbon promo ended
+    // 2026-11-30) so cost assertions stay accurate and wall-clock independent.
+    Database::ensure_model_pricing_seeded_at(
+        &db.conn.lock().unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+    )
+    .unwrap();
+    db
+}
+
 fn detail(db: &Database, step: u64) -> (String, String, String) {
     db.conn
         .lock()
@@ -72,13 +84,13 @@ fn hydrogen_orchestrator_native_display_is_priced_without_losing_provenance() {
         "gemini-flash-worker-agy",
         &native_models::test_model_id("Gemini 4 Hydrogen (Orchestrator)"),
     );
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let rows = rows(mode);
     assert_eq!(
         import_records(&db, "session", &rows, Some(&source)).unwrap(),
         (2, 0)
     );
-    assert_price(&db, 1, "gemini-4-carbon", mode, "3.1");
+    assert_price(&db, 1, "gemini-4-carbon", mode, "6.2");
     assert_price(&db, 3, "gemini-4-hydrogen-orchestrator", mode, "2.325");
     assert_eq!(
         import_records(&db, "session", &rows, Some(&source)).unwrap(),
@@ -114,7 +126,7 @@ fn orchestrator_splits_native_generations_and_preserves_request_mode() {
             .path()
             .join("brain/session/.system_generated/logs/transcript_full.jsonl");
         let _native = native(&dir.path().join("conversations/session.db"), planner, mode);
-        let db = Database::memory().unwrap();
+        let db = seeded_db();
         let mut rows = rows(mode);
         // A concrete per-response model still wins over both mode and native metadata.
         rows.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","input_tokens":1_000_000}));
@@ -122,9 +134,9 @@ fn orchestrator_splits_native_generations_and_preserves_request_mode() {
             import_records(&db, "session", &rows, Some(&source)).unwrap(),
             (3, 0)
         );
-        assert_price(&db, 1, expected, mode, "3.1");
+        assert_price(&db, 1, expected, mode, "6.2");
         assert_price(&db, 3, "gemini-4-hydrogen", mode, "2.325");
-        assert_price(&db, 5, "gemini-4-carbon-high", "gemini-4-carbon-high", "2");
+        assert_price(&db, 5, "gemini-4-carbon-high", "gemini-4-carbon-high", "4");
         assert_eq!(
             import_records(&db, "session", &rows, Some(&source)).unwrap(),
             (0, 3)
@@ -156,7 +168,7 @@ fn orchestrator_requires_native_evidence_and_keeps_recovered_models_on_read_fail
     let source = dir
         .path()
         .join("brain/session/.system_generated/logs/transcript_full.jsonl");
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let mode = "Orchestrator (Carbon)";
     let mut rows = rows(mode);
     import_records(&db, "session", &rows, Some(&source)).unwrap();
@@ -171,7 +183,7 @@ fn orchestrator_requires_native_evidence_and_keeps_recovered_models_on_read_fail
         import_records(&db, "session", &rows, Some(&source)).unwrap(),
         (2, 0)
     );
-    assert_price(&db, 1, "gemini-4-carbon", mode, "3.1");
+    assert_price(&db, 1, "gemini-4-carbon", mode, "6.2");
     assert_price(&db, 3, "gemini-4-hydrogen", mode, "2.325");
 
     native.execute_batch("DROP TABLE gen_metadata").unwrap();
@@ -182,7 +194,7 @@ fn orchestrator_requires_native_evidence_and_keeps_recovered_models_on_read_fail
         import_records(&db, "session", &rows, Some(&source)).unwrap(),
         (1, 1)
     );
-    assert_price(&db, 1, "gemini-4-carbon", mode, "5.1");
+    assert_price(&db, 1, "gemini-4-carbon", mode, "10.2");
     assert_price(&db, 3, "gemini-4-hydrogen", mode, "2.325");
     db.conn
         .lock()
@@ -227,7 +239,7 @@ fn orchestrator_backfills_timed_history_after_parser_upgrade_once() {
         mode,
     );
     drop(native);
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let files = || vec![("session".into(), source.clone())];
     sync_agy_usage_from_files(&db, files()).unwrap();
     {
@@ -242,7 +254,7 @@ fn orchestrator_backfills_timed_history_after_parser_upgrade_once() {
     }
     let result = sync_agy_usage_from_files(&db, files()).unwrap();
     assert_eq!((result.imported, result.skipped), (2, 0));
-    assert_price(&db, 1, "gemini-4-carbon", mode, "3.1");
+    assert_price(&db, 1, "gemini-4-carbon", mode, "6.2");
     assert_price(&db, 3, "gemini-4-hydrogen", mode, "2.325");
     let result = sync_agy_usage_from_files(&db, files()).unwrap();
     assert_eq!((result.imported, result.skipped), (0, 0));
@@ -282,7 +294,7 @@ fn cli_orchestrator_worker_alias_attributes_to_hydrogen_with_or_without_native_d
 
     // Without a native database, the planner alias stays unresolved while the worker alias
     // already identifies Hydrogen and uses its base price.
-    let db_no_native = Database::memory().unwrap();
+    let db_no_native = seeded_db();
     assert_eq!(
         import_records(&db_no_native, "session", &cli_rows, None).unwrap(),
         (3, 0)
@@ -334,13 +346,13 @@ fn cli_orchestrator_worker_alias_attributes_to_hydrogen_with_or_without_native_d
         &native_models::test_model_id("gemini-4-hydrogen-high"),
     );
 
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let mut rows = cli_rows;
     assert_eq!(
         import_records(&db, "session", &rows, Some(&source)).unwrap(),
         (3, 0)
     );
-    assert_price(&db, 1, "gemini-4-carbon", "gemini-pro-orchestrator", "3.1");
+    assert_price(&db, 1, "gemini-4-carbon", "gemini-pro-orchestrator", "6.2");
     assert_price(
         &db,
         3,
@@ -411,7 +423,7 @@ fn cli_orchestrator_worker_history_reattributes_after_v2_cursor_upgrade_once() {
     native_models::set_test_generation(&native, 7, "gemini-flash-worker-agy", &worker_fields);
     drop(native);
 
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let files = || vec![("session".into(), source.clone())];
     sync_agy_usage_from_files(&db, files()).unwrap();
     {
@@ -441,7 +453,7 @@ fn cli_orchestrator_worker_history_reattributes_after_v2_cursor_upgrade_once() {
 
     let result = sync_agy_usage_from_files(&db, files()).unwrap();
     assert_eq!((result.imported, result.skipped), (1, 1));
-    assert_price(&db, 1, "gemini-4-carbon", "gemini-pro-orchestrator", "3.1");
+    assert_price(&db, 1, "gemini-4-carbon", "gemini-pro-orchestrator", "6.2");
     assert_price(
         &db,
         3,
@@ -481,7 +493,7 @@ fn cli_worker_ignores_generic_native_labels_when_field19_is_empty() {
         "",
         &native_models::test_model_id("Gemini Flash"),
     );
-    let db = Database::memory().unwrap();
+    let db = seeded_db();
     let worker_rows = [
         json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
         json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-flash-worker-agy","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
@@ -513,7 +525,7 @@ fn cli_worker_does_not_inherit_stale_direct_hydrogen_selection_across_rewind() {
     }
     // Rewinding/rewriting a direct `Gemini 4 Hydrogen (XHigh)` step into a CLI Orchestrator
     // worker step without a native DB must not keep the stale direct-model tier or display.
-    let db_rewind = Database::memory().unwrap();
+    let db_rewind = seeded_db();
     let direct_rows = [
         json!({"step_index":0,"type":"USER_INPUT","content":"changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). No need to comment"}),
         json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1_000_000,"output_tokens":100_000,"cache_read_tokens":1_000_000}),
@@ -565,12 +577,12 @@ fn cli_worker_does_not_inherit_stale_direct_hydrogen_selection_across_rewind() {
         "gemini-flash-worker-agy",
         &native_models::test_model_id("Gemini 4 Hydrogen (Orchestrator)"),
     );
-    let db_mixed = Database::memory().unwrap();
+    let db_mixed = seeded_db();
     assert_eq!(
         import_records(&db_mixed, "session", &rows(mode), Some(&source)).unwrap(),
         (2, 0)
     );
-    assert_price(&db_mixed, 1, "gemini-4-carbon", mode, "3.1");
+    assert_price(&db_mixed, 1, "gemini-4-carbon", mode, "6.2");
     assert_price(
         &db_mixed,
         3,
@@ -628,13 +640,13 @@ fn orchestrator_neon_and_g1_pro_aliases_attribute_and_reparse_after_v3_cursor() 
             "Orchestrator (Argon)",
             "gemini-pro-orchestrator-g1-pro",
             "gemini-4-argon",
-            "3.1",
+            "6.2",
         ),
         (
             "gemini-pro-orchestrator-g1-pro",
             "gemini-pro-orchestrator-g1-pro",
             "gemini-4-argon",
-            "3.1",
+            "6.2",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -653,7 +665,7 @@ fn orchestrator_neon_and_g1_pro_aliases_attribute_and_reparse_after_v3_cursor() 
         let native_conn = native(&dir.path().join("conversations/session.db"), planner, mode);
         drop(native_conn);
 
-        let db = Database::memory().unwrap();
+        let db = seeded_db();
         let files = || vec![("session".into(), source.clone())];
         let initial = sync_agy_usage_from_files(&db, files()).unwrap();
         assert_eq!((initial.imported, initial.skipped), (2, 0), "{mode}");

@@ -2,59 +2,17 @@ use rquickjs::{Context, Function, Runtime};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 
 use crate::error::AppError;
-
-/// 当前活跃的本地代理监听地址与端口（用于防止用量脚本回打自身代理端口）。
-// Adapted from farion1231/cc-switch dce5608b (MIT)
-static ACTIVE_PROXY_LISTENERS: OnceLock<RwLock<Vec<(String, u16)>>> = OnceLock::new();
-
-/// 活跃代理监听器的 RAII 注册句柄，释放时自动反注册。
-#[allow(dead_code)]
-pub(crate) struct ActiveProxyListenerGuard {
-    address: String,
-    port: u16,
-}
-
-impl Drop for ActiveProxyListenerGuard {
-    fn drop(&mut self) {
-        if let Some(lock) = ACTIVE_PROXY_LISTENERS.get() {
-            if let Ok(mut list) = lock.write() {
-                if let Some(pos) = list
-                    .iter()
-                    .position(|(addr, port)| addr == &self.address && *port == self.port)
-                {
-                    list.swap_remove(pos);
-                }
-            }
-        }
-    }
-}
-
-/// 注册当前正在监听的本地代理地址与端口。
-#[allow(dead_code)]
-pub(crate) fn register_active_proxy_listener(
-    address: impl Into<String>,
-    port: u16,
-) -> ActiveProxyListenerGuard {
-    let address = address.into();
-    let lock = ACTIVE_PROXY_LISTENERS.get_or_init(|| RwLock::new(Vec::new()));
-    if let Ok(mut list) = lock.write() {
-        list.push((address.clone(), port));
-    }
-    ActiveProxyListenerGuard { address, port }
-}
+#[cfg(test)]
+pub(crate) use crate::proxy::server::register_active_proxy_listener;
 
 /// 获取当前活跃的本地代理监听地址列表（并默认包含本应用内置默认代理端口 15721）。
+// Adapted from farion1231/cc-switch dce5608b (MIT)
 fn monitored_proxy_listeners() -> Vec<(String, u16)> {
-    let mut listeners = ACTIVE_PROXY_LISTENERS
-        .get()
-        .and_then(|lock| lock.read().ok())
-        .map(|list| list.clone())
-        .unwrap_or_default();
+    let mut listeners = crate::proxy::server::active_proxy_listeners();
     let default_port = crate::proxy::ProxyConfig::default().listen_port;
     if default_port != 0 {
         for addr in ["127.0.0.1", "::1"] {
@@ -1335,6 +1293,52 @@ mod tests {
             hits.load(Ordering::SeqCst),
             0,
             "active proxy listener must never receive usage_script requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn running_proxy_server_on_custom_port_blocks_usage_script_self_forwarding() {
+        use std::sync::Arc;
+
+        let db = Arc::new(crate::database::Database::memory().expect("memory db"));
+        let proxy = crate::proxy::server::ProxyServer::new(
+            crate::proxy::ProxyConfig {
+                listen_address: "127.0.0.1".to_string(),
+                listen_port: 0,
+                ..crate::proxy::ProxyConfig::default()
+            },
+            db,
+            None,
+        );
+        let info = proxy.start().await.expect("start custom-port proxy");
+        assert_ne!(info.port, crate::proxy::ProxyConfig::default().listen_port);
+
+        let base_url = format!("http://127.0.0.1:{}", info.port);
+        let script = r#"({
+            request: { url: "{{baseUrl}}/health", method: "GET" },
+            extractor: (r) => ({ isValid: true, remaining: 1 })
+        })"#;
+
+        let err = execute_usage_script(script, "sk-test", &base_url, 5, None, None, None)
+            .await
+            .expect_err("usage script targeting running custom-port ProxyServer must be blocked");
+        assert!(
+            matches!(
+                err,
+                AppError::Localized {
+                    key: "usage_script.self_forwarding_blocked",
+                    ..
+                }
+            ),
+            "expected usage_script.self_forwarding_blocked, got: {err:?}"
+        );
+
+        proxy.stop().await.expect("stop custom-port proxy");
+        assert!(
+            !monitored_proxy_listeners()
+                .iter()
+                .any(|(addr, port)| addr == "127.0.0.1" && *port == info.port),
+            "stopped custom-port ProxyServer should be removed from monitored listeners"
         );
     }
 }

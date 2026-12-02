@@ -58,7 +58,7 @@ impl StreamHandler {
     /// 处理流式响应，返回分流后的客户端流
     ///
     /// 客户端流立即返回，内部流在后台收集事件
-    // Bound per-event SSE buffering (adapted from farion1231/cc-switch 8b045ff7, MIT).
+    // Bound per-event SSE buffering (Adapted from farion1231/cc-switch 8b045ff7, MIT).
     pub fn handle_stream<S>(
         &self,
         stream: S,
