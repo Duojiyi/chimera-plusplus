@@ -1062,7 +1062,7 @@ fn rewrite_xai_native_sse_block(
 ) -> Bytes {
     let mut event_name: Option<&str> = None;
     let mut data_parts: Vec<&str> = Vec::new();
-    for line in block.lines() {
+    for line in crate::proxy::sse::split_sse_lines(block) {
         if let Some(event) = strip_sse_field(line, "event") {
             event_name = Some(event.trim());
         }
@@ -1611,5 +1611,47 @@ mod tests {
         let err = stream.next().await.unwrap().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn xai_sse_rewrites_bare_cr_framed_events() {
+        let event = json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "name": "mcp__demo__run",
+                "arguments": "{\"count\":5.0}"
+            }
+        });
+        let wire = format!("event: response.output_item.done\rdata: {event}\r\rdata: [DONE]\r\r");
+        let mut restore_map = HashMap::new();
+        restore_map.insert(
+            "mcp__demo__run".to_string(),
+            NamespacedName {
+                namespace: "mcp__demo".to_string(),
+                name: "run".to_string(),
+            },
+        );
+        let stream = create_xai_native_responses_sse_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(wire))]),
+            restore_map,
+        );
+        tokio::pin!(stream);
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        let text = String::from_utf8(out).unwrap();
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["item"]["namespace"], "mcp__demo");
+        assert_eq!(parsed["item"]["name"], "run");
+        let args: Value =
+            serde_json::from_str(parsed["item"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["count"].as_u64(), Some(5));
+        assert!(text.contains("data: [DONE]"));
     }
 }

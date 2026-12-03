@@ -302,7 +302,7 @@ fn merge_catalog_with_local_themes(
     }
 
     for theme in local_themes {
-        if !catalog_ids.contains(&theme.id) {
+        if catalog_ids.insert(theme.id.clone()) {
             skins.push(catalog_skin_from_local_theme(theme, active));
         }
     }
@@ -791,5 +791,48 @@ mod tests {
         )
         .expect_err("offline with no local themes must return fetch error");
         assert!(err.contains("网络不可用"), "{err}");
+
+        // 4. Duplicate local theme IDs (e.g. manually copied subdirectories) are deduplicated
+        //    both when merged with an online catalog and during offline fallback.
+        let dup_first = ThemeSummary {
+            id: "dup-local".to_string(),
+            name: "First Copy".to_string(),
+            description: "First".to_string(),
+            dir: PathBuf::from("/tmp/dup-a"),
+            has_native_theme: false,
+            colors: BTreeMap::new(),
+            preview: None,
+            meta: ThemeMeta::default(),
+        };
+        let dup_second = ThemeSummary {
+            id: "dup-local".to_string(),
+            name: "Second Copy".to_string(),
+            description: "Second".to_string(),
+            dir: PathBuf::from("/tmp/dup-b"),
+            has_native_theme: false,
+            colors: BTreeMap::new(),
+            preview: None,
+            meta: ThemeMeta::default(),
+        };
+        let dedup_online = super::merge_catalog_with_local_themes(
+            Ok(vec![catalog_skin]),
+            vec![dup_first.clone(), dup_second.clone()],
+            None,
+        )
+        .expect("online dedup");
+        assert_eq!(dedup_online.len(), 2);
+        assert_eq!(dedup_online[1].id, "dup-local");
+        assert_eq!(dedup_online[1].name, "First Copy");
+
+        let dedup_offline = super::merge_catalog_with_local_themes(
+            Err("offline".to_string()),
+            vec![dup_first, dup_second],
+            Some("dup-local"),
+        )
+        .expect("offline dedup");
+        assert_eq!(dedup_offline.len(), 1);
+        assert_eq!(dedup_offline[0].id, "dup-local");
+        assert_eq!(dedup_offline[0].name, "First Copy");
+        assert!(dedup_offline[0].applied);
     }
 }

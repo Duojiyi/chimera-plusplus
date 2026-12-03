@@ -1999,6 +1999,101 @@ describe("ClaudeAccountsCard · the default Claude Desktop", () => {
       screen.queryByRole("button", { name: "保存 Desktop 登录" }),
     ).toBeNull();
   });
+
+  it("still refreshes quotas and desktopSwapStatus when codeRefreshSeq advances mid-load (R3B-01)", async () => {
+    const staleVault = structuredClone(accounts);
+    staleVault.accounts[1].needsRelogin = true;
+    const recoveredVault = structuredClone(accounts);
+    recoveredVault.accounts[1].needsRelogin = false;
+
+    let resolveQuotaMe!: (v: {
+      email: string | null;
+      plan: string | null;
+      quota: ClaudeQuota;
+    }) => void;
+    let resolveReloadList!: (v: ClaudeCodeAccounts) => void;
+
+    api.listCode
+      .mockResolvedValueOnce(staleVault)
+      .mockImplementationOnce(
+        () =>
+          new Promise<ClaudeCodeAccounts>((resolve) => {
+            resolveReloadList = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(recoveredVault);
+
+    api.desktopSwapStatus
+      .mockResolvedValueOnce(
+        swapStatus({
+          currentAccountId: "work",
+          snapshots: [
+            { accountId: "work", capturedAt: "2026-11-04", isCurrent: true },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        swapStatus({
+          currentAccountId: "me",
+          snapshots: [
+            { accountId: "me", capturedAt: "2026-11-05", isCurrent: true },
+          ],
+        }),
+      );
+
+    api.desktopAccountQuota
+      .mockImplementationOnce(() =>
+        Promise.resolve({ email: "work@example.com", plan: "Max", quota }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveQuotaMe = resolve;
+          }),
+      )
+      .mockResolvedValue({ email: null, plan: null, quota });
+
+    render(<ClaudeAccountsCard mode="desktop" />);
+    const list = await screen.findByRole("list", {
+      name: "Claude Desktop 账号",
+    });
+    await waitFor(() => expect(api.desktopSwapStatus).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(api.desktopAccountQuota).toHaveBeenCalledWith("me", false),
+    );
+    expect(
+      within(list).getByText("Desktop 当前使用").closest("li"),
+    ).toHaveAttribute("data-id", "work");
+
+    // Trigger a reload via window focus; load() pauses on its listCode() call (#2).
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(2));
+
+    // In-flight fresh quota for "me" arrives mid-load, incrementing codeRefreshSeq
+    // and dispatching its own listCode() (#3) which resolves with recoveredVault.
+    await act(async () => {
+      resolveQuotaMe({ email: "me@example.com", plan: "Pro", quota });
+    });
+    await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument(),
+    );
+
+    // load()'s superseded listCode() (#2) now resolves with staleVault:
+    // - must NOT overwrite code with staleVault (needsRelogin stays cleared)
+    // - MUST still run readQuotas() and desktopSwapStatus() so Desktop swap UI updates!
+    await act(async () => {
+      resolveReloadList(staleVault);
+    });
+    await waitFor(() => expect(api.desktopSwapStatus).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        within(list).getByText("Desktop 当前使用").closest("li"),
+      ).toHaveAttribute("data-id", "me"),
+    );
+    expect(api.desktopAccountQuota.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument();
+  });
 });
 
 describe("ClaudeAccountsCard · the overview", () => {

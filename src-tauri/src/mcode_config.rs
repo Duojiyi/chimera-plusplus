@@ -65,7 +65,7 @@ pub(crate) fn write_and_commit<T>(
         if let Some(expected) = &written {
             if snapshot(path)? != *expected {
                 return Err(AppError::Conflict(format!(
-                    "Config changed after CC Switch wrote it; refusing to roll back {}",
+                    "Config changed after Chimera++ wrote it; refusing to roll back {}",
                     path.display()
                 )));
             }

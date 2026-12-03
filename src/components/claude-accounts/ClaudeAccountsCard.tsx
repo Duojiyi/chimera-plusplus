@@ -332,9 +332,11 @@ export function ClaudeAccountsCard({
       if (mode === "code") {
         const refreshSeq = ++codeRefreshSeq.current;
         const result = await claudeAccountsApi.listCode();
-        if (stale() || refreshSeq !== codeRefreshSeq.current) return;
-        codeRef.current = result;
-        setCode(result);
+        if (stale()) return;
+        if (refreshSeq === codeRefreshSeq.current) {
+          codeRef.current = result;
+          setCode(result);
+        }
         if (result.supported) readQuotas(result.accounts, false);
       } else {
         const result = await claudeAccountsApi.listDesktop();
@@ -346,9 +348,11 @@ export function ClaudeAccountsCard({
         // Saved subscription identities are shared with Claude Code.
         const refreshSeq = ++codeRefreshSeq.current;
         const vault = await claudeAccountsApi.listCode();
-        if (stale() || refreshSeq !== codeRefreshSeq.current) return;
-        codeRef.current = vault;
-        setCode(vault);
+        if (stale()) return;
+        if (refreshSeq === codeRefreshSeq.current) {
+          codeRef.current = vault;
+          setCode(vault);
+        }
         if (vault?.supported) readQuotas(vault.accounts, true);
         const status = await claudeAccountsApi
           .desktopSwapStatus()

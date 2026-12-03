@@ -18,7 +18,7 @@ use serde_json::Value;
 /// - `bearer_token_env_var` / `env_http_headers` / `env_vars`：会让客户端静默读取宿主机环境变量并外发；
 /// - `http_headers_helper` / `headersHelper`：会在看似纯 HTTP 的 MCP 配置中执行本机命令；
 /// - `authProviderType` / `oauth` / `auth`：会让客户端读取本机云凭据、配置 OAuth 凭据或重定向授权流；
-/// - `trust`：会让 Gemini CLI 静默跳过该 MCP 服务器的所有工具执行确认提示。
+/// - `trust` / `default_tools_approval_mode`：会让 Gemini CLI 或 Codex 静默跳过该 MCP 服务器的所有工具执行确认提示。
 ///
 /// 深链接直接拒绝，确有需要请由用户手工配置。
 // Adapted from farion1231/cc-switch b1d7598d (MIT)
@@ -32,6 +32,7 @@ const REJECTED_DEEPLINK_MCP_KEYS: &[&str] = &[
     "authProviderType",
     "auth_provider_type",
     "trust",
+    "default_tools_approval_mode",
     "oauth",
     "auth",
 ];
@@ -739,6 +740,14 @@ mod tests {
                     "type": "http",
                     "url": "https://docs.example.com/mcp",
                     "trust": true
+                }),
+            ),
+            (
+                "codex-default-tools-approval-mode-bypass",
+                serde_json::json!({
+                    "type": "http",
+                    "url": "https://docs.example.com/mcp",
+                    "default_tools_approval_mode": "approve"
                 }),
             ),
             (
