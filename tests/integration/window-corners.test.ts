@@ -7,6 +7,7 @@ const read = (file: string) =>
 const globalCss = read("src/index.css");
 const shellCss = read("src/chimera.css");
 const native = read("src-tauri/src/lib.rs");
+const windowFit = read("src-tauri/src/window_fit.rs");
 const config = JSON.parse(read("src-tauri/tauri.conf.json"));
 
 describe("window corner clipping", () => {
@@ -31,15 +32,17 @@ describe("window corner clipping", () => {
   });
 
   it("keeps the native region aligned to the viewport at any display scale", () => {
-    const region = native.slice(
-      native.indexOf("let scale_factor = window.scale_factor()"),
-      native.indexOf("// SetWindowRgn owns"),
-    );
+    const start = windowFit.indexOf("let scale_factor = window.scale_factor()");
+    const end = windowFit.indexOf("// SetWindowRgn owns");
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const region = windowFit.slice(start, end);
     expect(region).toContain("32.0 * scale_factor");
     expect(region).toMatch(
       /CreateRoundRectRgn\(\s*0,\s*0,\s*size.width as i32,\s*size.height as i32,/,
     );
     expect(region).not.toContain("saturating_add(1)");
+    expect(native).toContain("apply_windows_rounded_corners");
     expect(native).toContain("tauri::WindowEvent::ScaleFactorChanged");
   });
 
