@@ -265,8 +265,8 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
           annotations: ExternalSync.of(true),
         });
         viewRef.current.dispatch(transaction);
+        onChangeRef.current(formatted);
       }
-      onChangeRef.current(formatted);
       toast.success(t("common.formatSuccess", { defaultValue: "格式化成功" }), {
         closeButton: true,
       });

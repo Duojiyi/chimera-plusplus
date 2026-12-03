@@ -138,6 +138,31 @@ const PROVIDER_FILTERS: ProviderFilter[] = [
   "codebuddy",
 ];
 
+/** Providers whose transcripts are read-only in Chimera++; backend rejects deletion. */
+export const READ_ONLY_DELETE_PROVIDERS = new Set([
+  "dsh",
+  "copilot",
+  "workbuddy",
+  "codebuddy",
+  "mcode",
+]);
+
+export const canDeleteSession = (session: SessionMeta) =>
+  Boolean(session.sourcePath) &&
+  !READ_ONLY_DELETE_PROVIDERS.has(session.providerId);
+
+const getDeleteUnavailableReason = (
+  session: SessionMeta,
+): string | undefined => {
+  if (READ_ONLY_DELETE_PROVIDERS.has(session.providerId)) {
+    return `${getProviderLabel(session.providerId)} 会话不支持在此删除，请前往对应工具内删除`;
+  }
+  if (!session.sourcePath) {
+    return "此会话没有可删除的本地记录文件";
+  }
+  return undefined;
+};
+
 type SessionListViewMode = "flat" | "grouped";
 
 type SessionListRow = { key: string; depth: number } & (
@@ -656,7 +681,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   };
 
   const requestDelete = (targets: SessionMeta[]) => {
-    const deletable = targets.filter((session) => session.sourcePath);
+    const deletable = targets.filter(canDeleteSession);
     if (deletable.length > 0) {
       setDeleteTargets(deletable.map((session) => ({ session })));
     }
@@ -669,7 +694,9 @@ export function SessionManagerPage({ appId }: { appId: string }) {
       ) ?? INITIAL_LOCAL_DELETE_STATE;
     if (!deleteTargets?.length || localState.isDeleting) return;
 
-    const targets = deleteTargets.filter(({ session }) => session.sourcePath);
+    const targets = deleteTargets.filter(({ session }) =>
+      canDeleteSession(session),
+    );
     setDeleteTargets(null);
     if (!targets.length) return;
 
@@ -924,7 +951,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   };
 
   const deletableFilteredSessions = useMemo(
-    () => filteredSessions.filter((session) => Boolean(session.sourcePath)),
+    () => filteredSessions.filter(canDeleteSession),
     [filteredSessions],
   );
 
@@ -937,7 +964,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   );
 
   const selectedDeletableSessions = useMemo(
-    () => selectedSessions.filter((session) => Boolean(session.sourcePath)),
+    () => selectedSessions.filter(canDeleteSession),
     [selectedSessions],
   );
 
@@ -973,9 +1000,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const getGroupSelectionState = (
     groupSessions: SessionMeta[],
   ): GroupSelectionState => {
-    const selectableSessions = groupSessions.filter((session) =>
-      Boolean(session.sourcePath),
-    );
+    const selectableSessions = groupSessions.filter(canDeleteSession);
     const selectedCount = selectableSessions.filter((session) =>
       selectedSessionKeys.has(getSessionKey(session)),
     ).length;
@@ -993,7 +1018,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   };
 
   const toggleSessionChecked = (session: SessionMeta, checked: boolean) => {
-    if (!session.sourcePath) return;
+    if (!canDeleteSession(session)) return;
     const key = getSessionKey(session);
     setSelectedSessionKeys((current) => {
       const next = new Set(current);
@@ -1010,9 +1035,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     groupSessions: SessionMeta[],
     checked: boolean,
   ) => {
-    const selectableSessions = groupSessions.filter((session) =>
-      Boolean(session.sourcePath),
-    );
+    const selectableSessions = groupSessions.filter(canDeleteSession);
     if (selectableSessions.length === 0) return;
 
     setSelectedSessionKeys((current) => {
@@ -1062,6 +1085,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const renderSessionItem = (session: SessionMeta, showFolder = true) => {
     const sessionKey = getSessionKey(session);
     const isSelected = selectedKey !== null && sessionKey === selectedKey;
+    const checkDisabledReason = getDeleteUnavailableReason(session);
 
     return (
       <SessionItem
@@ -1072,7 +1096,8 @@ export function SessionManagerPage({ appId }: { appId: string }) {
         searchQuery={search}
         showFolder={showFolder}
         isChecked={selectedSessionKeys.has(sessionKey)}
-        isCheckDisabled={!session.sourcePath}
+        isCheckDisabled={!canDeleteSession(session)}
+        checkDisabledTitle={checkDisabledReason}
         onSelect={setSelectedKey}
         onToggleChecked={(checked) => toggleSessionChecked(session, checked)}
       />
@@ -1951,20 +1976,47 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                             messages={messages}
                             unavailableReason={exportUnavailableReason}
                           />
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="gap-1.5 text-muted-foreground"
-                            onClick={() => requestDelete([selectedSession])}
-                            disabled={!selectedSession.sourcePath || isDeleting}
-                          >
-                            <Trash2 className="size-3.5" aria-hidden />
-                            {isDeleting
-                              ? "删除中…"
-                              : t("sessionManager.delete", {
-                                  defaultValue: "删除会话",
-                                })}
-                          </Button>
+                          {(() => {
+                            const deleteUnavailableReason =
+                              getDeleteUnavailableReason(selectedSession);
+                            const deleteButton = (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="gap-1.5 text-muted-foreground"
+                                title={deleteUnavailableReason}
+                                onClick={() => requestDelete([selectedSession])}
+                                disabled={
+                                  !canDeleteSession(selectedSession) ||
+                                  isDeleting
+                                }
+                              >
+                                <Trash2 className="size-3.5" aria-hidden />
+                                {isDeleting
+                                  ? "删除中…"
+                                  : t("sessionManager.delete", {
+                                      defaultValue: "删除会话",
+                                    })}
+                              </Button>
+                            );
+                            return deleteUnavailableReason ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="inline-flex"
+                                    title={deleteUnavailableReason}
+                                  >
+                                    {deleteButton}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  {deleteUnavailableReason}
+                                </TooltipContent>
+                              </Tooltip>
+                            ) : (
+                              deleteButton
+                            );
+                          })()}
                         </div>
                       </div>
 

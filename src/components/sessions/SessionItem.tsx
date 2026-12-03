@@ -21,6 +21,7 @@ interface SessionItemProps {
   selectionMode: boolean;
   isChecked: boolean;
   isCheckDisabled?: boolean;
+  checkDisabledTitle?: string;
   /** The folder is already named by the group the row sits in. */
   showFolder?: boolean;
   searchQuery?: string;
@@ -34,6 +35,7 @@ export function SessionItem({
   selectionMode,
   isChecked,
   isCheckDisabled = false,
+  checkDisabledTitle,
   showFolder = true,
   searchQuery,
   onSelect,
@@ -49,7 +51,10 @@ export function SessionItem({
   return (
     <div className={cn("session-list-row", isSelected && "is-selected")}>
       {selectionMode && (
-        <div className="session-list-row-check">
+        <div
+          className="session-list-row-check"
+          title={isCheckDisabled ? checkDisabledTitle : undefined}
+        >
           <Checkbox
             checked={isChecked}
             disabled={isCheckDisabled}

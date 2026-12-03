@@ -110,8 +110,8 @@ const designPreview =
   new URLSearchParams(window.location.search).get("preview") === "design";
 
 /** get_app_config_path points at config.json; the folder is what users want. */
-const configFolder = (path: string) =>
-  /\.json$/i.test(path) ? path.replace(/[\/][^\/]+$/, "") : path;
+export const configFolder = (path: string) =>
+  /\.json$/i.test(path) ? path.replace(/[\\/][^\\/]+$/, "") : path;
 const joinPath = (dir: string, name: string) =>
   `${dir}${dir.includes("\\") ? "\\" : "/"}${name}`;
 

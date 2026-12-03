@@ -25,6 +25,7 @@ type DraftField = "start" | "end";
 const PRESETS: UsageRangePreset[] = ["today", "1d", "7d", "14d", "30d"];
 const DEFAULT_MIN_USAGE_DATE = "2020-01-01";
 const MAX_CUSTOM_RANGE_SECONDS = 30 * 86400;
+const MAX_CUSTOM_RANGE_DAYS = 30;
 
 interface UsageDateRangePickerProps {
   selection: UsageRangeSelection;
@@ -58,6 +59,36 @@ function toTs(d: Date): number {
 
 function fromTs(ts: number): Date {
   return new Date(ts * 1000);
+}
+
+/**
+ * Returns true when `[startTs, endTs]` exceeds the 30-day custom range limit.
+ * Accounts for fall-back DST transitions (25-hour local days) and inclusive
+ * 30-calendar-day spans so `resolveUsageRange({ preset: "30d" })` and 30-day
+ * calendar ranges are never rejected during fall-back DST windows.
+ */
+export function exceedsMaxCustomRange(startTs: number, endTs: number): boolean {
+  const startDate = fromTs(startTs);
+  const endDate = fromTs(endTs);
+  const dstFallBackSeconds = Math.max(
+    0,
+    (endDate.getTimezoneOffset() - startDate.getTimezoneOffset()) * 60,
+  );
+  if (endTs - startTs <= MAX_CUSTOM_RANGE_SECONDS + dstFallBackSeconds) {
+    return false;
+  }
+  const startUtcDay = Date.UTC(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate(),
+  );
+  const endUtcDay = Date.UTC(
+    endDate.getFullYear(),
+    endDate.getMonth(),
+    endDate.getDate(),
+  );
+  const inclusiveDays = Math.round((endUtcDay - startUtcDay) / 86400000) + 1;
+  return inclusiveDays > MAX_CUSTOM_RANGE_DAYS;
 }
 
 function fmtDate(ts: number): string {
@@ -318,7 +349,7 @@ export function UsageDateRangePicker({
       setError(t("usage.invalidTimeRangeOrder", "开始时间不能晚于结束时间"));
       return;
     }
-    if (end - start > MAX_CUSTOM_RANGE_SECONDS) {
+    if (exceedsMaxCustomRange(start, end)) {
       setError(t("usage.timeRangeTooLarge", "时间范围过大，请缩小范围"));
       return;
     }
@@ -517,6 +548,7 @@ export function UsageDateRangePicker({
                 type="button"
                 size="sm"
                 className="flex-1"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={handleApply}
               >
                 {t("common.confirm")}

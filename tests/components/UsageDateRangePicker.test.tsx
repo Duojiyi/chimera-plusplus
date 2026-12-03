@@ -1,7 +1,10 @@
 // Adapted from farion1231/cc-switch 8b2f3432, 0ed12410, 69e4995d (MIT)
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { UsageDateRangePicker } from "@/components/usage/UsageDateRangePicker";
+import {
+  UsageDateRangePicker,
+  exceedsMaxCustomRange,
+} from "@/components/usage/UsageDateRangePicker";
 
 function toTs(d: Date): number {
   return Math.floor(d.getTime() / 1000);
@@ -300,5 +303,75 @@ describe("UsageDateRangePicker full-day selection", () => {
       customEndDate: toTs(new Date(2026, 5, 22, 23, 59, 59)),
       liveEndTime: false,
     });
+  });
+
+  it("prevents Confirm mousedown from blurring date inputs on WebKit/macOS before handleApply runs (R2B-07)", () => {
+    const onApply = renderOpen({
+      preset: "custom",
+      customStartDate: toTs(new Date(2026, 5, 10, 0, 0, 0)),
+      customEndDate: toTs(new Date(2026, 5, 12, 23, 59, 59)),
+    });
+    const [startInput] =
+      document.querySelectorAll<HTMLInputElement>('input[type="date"]');
+    const confirmBtn = screen.getByRole("button", { name: "common.confirm" });
+
+    fireEvent.focus(startInput);
+    fireEvent.change(startInput, { target: { value: "0002-11-18" } });
+
+    // On WKWebView, mouseDown must preventDefault() so the input does not blur with relatedTarget === null.
+    const mouseDownEvent = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+    });
+    confirmBtn.dispatchEvent(mouseDownEvent);
+    expect(mouseDownEvent.defaultPrevented).toBe(true);
+
+    fireEvent.click(confirmBtn);
+    expect(onApply).not.toHaveBeenCalled();
+    expect(screen.getByText("请选择完整的开始/结束时间")).toBeInTheDocument();
+  });
+
+  it("allows an inclusive 30-day range spanning a 25-hour fall-back DST day while rejecting 31 days (R2B-07)", () => {
+    // Simulate EDT (UTC-4, offset 240) -> EST (UTC-5, offset 300) fall-back on 2026-11-01.
+    const dstCutoffMs = Date.UTC(2026, 10, 1, 6, 0, 0);
+    const offsetSpy = vi
+      .spyOn(Date.prototype, "getTimezoneOffset")
+      .mockImplementation(function (this: Date) {
+        return this.getTime() < dstCutoffMs ? 240 : 300;
+      });
+    try {
+      // 2026-10-15 00:00:00 EDT .. 2026-11-13 23:59:59 EST = 29*86400 + 86399 + 3600 = 2,595,599s
+      const dstStart = Math.floor(Date.UTC(2026, 9, 15, 4, 0, 0) / 1000);
+      const dstEnd30 = Math.floor(Date.UTC(2026, 10, 14, 4, 59, 59) / 1000);
+      expect(dstEnd30 - dstStart).toBe(30 * 86400 + 3599);
+      expect(exceedsMaxCustomRange(dstStart, dstEnd30)).toBe(false);
+
+      // 31 inclusive calendar days across DST is still rejected.
+      const dstEnd31 = dstEnd30 + 86400;
+      expect(exceedsMaxCustomRange(dstStart, dstEnd31)).toBe(true);
+
+      // Non-DST 30 days + 1s (31 calendar days) is still rejected.
+      const nonDstStart = toTs(new Date(2026, 4, 23, 0, 0, 0));
+      const nonDstOver = nonDstStart + 30 * 86400 + 1;
+      expect(exceedsMaxCustomRange(nonDstStart, nonDstOver)).toBe(true);
+
+      // End-to-end confirm inside the picker with a DST fall-back 30-day custom range.
+      vi.setSystemTime(new Date(Date.UTC(2026, 10, 15, 12, 0, 0)));
+      const onApply = renderOpen({
+        preset: "custom",
+        customStartDate: dstStart,
+        customEndDate: dstEnd30,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "common.confirm" }));
+      expect(onApply).toHaveBeenCalledTimes(1);
+      expect(onApply).toHaveBeenCalledWith({
+        preset: "custom",
+        customStartDate: dstStart,
+        customEndDate: dstEnd30,
+        liveEndTime: false,
+      });
+    } finally {
+      offsetSpy.mockRestore();
+    }
   });
 });

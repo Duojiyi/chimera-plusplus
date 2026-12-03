@@ -106,7 +106,9 @@ vi.mock("@/views/UsageView", () => {
     },
   };
 });
-import ChimeraApp from "@/ChimeraApp";
+import ChimeraApp, {
+  __setProviderEditorStylesLoaderForTest,
+} from "@/ChimeraApp";
 import App from "@/App";
 
 beforeAll(async () => {
@@ -218,7 +220,10 @@ beforeEach(() => {
       },
     );
 });
-afterEach(cleanup);
+afterEach(() => {
+  __setProviderEditorStylesLoaderForTest(null);
+  cleanup();
+});
 
 it("opens the saved-line manager and restores trigger focus on Escape", async () => {
   mount();
@@ -1352,4 +1357,61 @@ describe("Pi page navigation retains work", () => {
       ).toHaveLength(1);
     },
   );
+
+  it("awaits ProviderEditorPage.css before mounting the native editor to avoid first-open FOUC (R2B-02)", async () => {
+    const cssReady = deferred<unknown>();
+    __setProviderEditorStylesLoaderForTest(() => cssReady.promise);
+
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "管理线路" }));
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "管理线路" })).getByRole(
+        "button",
+        { name: "编辑Alpha" },
+      ),
+    );
+
+    // Editor must not mount unstyled while ProviderEditorPage.css is still loading.
+    expect(document.querySelector(".provider-editor-page")).toBeNull();
+    expect(
+      screen.queryByRole("heading", { name: "编辑线路", level: 2 }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      cssReady.resolve({});
+      await cssReady.promise;
+    });
+
+    expect(
+      await screen.findByRole("heading", { name: "编辑线路", level: 2 }),
+    ).toBeVisible();
+    expect(document.querySelector(".provider-editor-page")).not.toBeNull();
+  });
+
+  it("cancels a pending native editor open when navigating away before ProviderEditorPage.css loads (R2B-02)", async () => {
+    const cssReady = deferred<unknown>();
+    __setProviderEditorStylesLoaderForTest(() => cssReady.promise);
+
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "管理线路" }));
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "管理线路" })).getByRole(
+        "button",
+        { name: "编辑Alpha" },
+      ),
+    );
+    expect(document.querySelector(".provider-editor-page")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Codex 管理" }));
+
+    await act(async () => {
+      cssReady.resolve({});
+      await cssReady.promise;
+    });
+
+    expect(document.querySelector(".provider-editor-page")).toBeNull();
+    expect(
+      screen.queryByRole("heading", { name: "编辑线路", level: 2 }),
+    ).not.toBeInTheDocument();
+  });
 });

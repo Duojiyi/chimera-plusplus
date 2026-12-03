@@ -297,6 +297,41 @@ const ToolView = lazy(() =>
     default: ToolView,
   })),
 );
+
+let providerEditorStylesLoaded = false;
+let providerEditorStylesPromise: Promise<void> | null = null;
+let loadProviderEditorStylesImpl: () => Promise<unknown> = () =>
+  import("./components/ProviderEditorPage.css");
+
+/**
+ * Load the lazy provider-editor stylesheet once and memoize completion so the
+ * native editor never mounts unstyled on first open (prevents FOUC while
+ * keeping ProviderEditorPage.css out of the initial index CSS bundle).
+ */
+export function preloadProviderEditorStyles(): Promise<void> {
+  if (providerEditorStylesLoaded) return Promise.resolve();
+  if (!providerEditorStylesPromise) {
+    providerEditorStylesPromise = loadProviderEditorStylesImpl()
+      .then(() => {
+        providerEditorStylesLoaded = true;
+      })
+      .catch(() => {
+        // Allow retry on next open without blocking the editor permanently.
+        providerEditorStylesPromise = null;
+      });
+  }
+  return providerEditorStylesPromise;
+}
+
+/** Test-only hook for controlling ProviderEditorPage.css load timing. */
+export function __setProviderEditorStylesLoaderForTest(
+  loader: (() => Promise<unknown>) | null,
+) {
+  providerEditorStylesLoaded = false;
+  providerEditorStylesPromise = null;
+  loadProviderEditorStylesImpl =
+    loader ?? (() => import("./components/ProviderEditorPage.css"));
+}
 import {
   canOpenProductView,
   hasEnabledCapability,
@@ -1241,6 +1276,39 @@ export default function ChimeraApp({
   void draftConnection;
   void editorSaveError;
 
+  // Warm-preload the editor stylesheet once the shell has painted so the first
+  // click opens instantaneously without adding it to the startup CSS bundle.
+  useEffect(() => {
+    if (providerEditorStylesLoaded) return;
+    if (typeof window.requestIdleCallback === "function") {
+      const handle = window.requestIdleCallback(() => {
+        void preloadProviderEditorStyles();
+      });
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timer = window.setTimeout(() => {
+      void preloadProviderEditorStyles();
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const commitOpenEditor = (
+    draft: ReturnType<typeof providerDraft>,
+    appId: AppId,
+    inUse: boolean,
+    returnFocus: HTMLElement | null,
+  ) => {
+    editorRef.current = draft;
+    editorReturnFocusRef.current = returnFocus;
+    setEditorSaveError(null);
+    setModels(null);
+    setModelFetchError(null);
+    editorBaselineRef.current = editorDraftSignature(draft);
+    setEditorAppId(appId);
+    setEditorInUse(inUse);
+    setEditor(draft);
+  };
+
   const openEditor = (
     draft: ReturnType<typeof providerDraft>,
     appId: AppId = "codex",
@@ -1249,17 +1317,16 @@ export default function ChimeraApp({
       Boolean(draft.original) &&
       draft.original?.id === activeProvider?.id,
   ) => {
-    void import("./components/ProviderEditorPage.css");
-    editorOpenSeqRef.current += 1;
-    editorRef.current = draft;
-    editorReturnFocusRef.current = document.activeElement as HTMLElement | null;
-    setEditorSaveError(null);
-    setModels(null);
-    setModelFetchError(null);
-    editorBaselineRef.current = editorDraftSignature(draft);
-    setEditorAppId(appId);
-    setEditorInUse(inUse);
-    setEditor(draft);
+    const request = ++editorOpenSeqRef.current;
+    const returnFocus = document.activeElement as HTMLElement | null;
+    if (providerEditorStylesLoaded) {
+      commitOpenEditor(draft, appId, inUse, returnFocus);
+      return;
+    }
+    void preloadProviderEditorStyles().then(() => {
+      if (request !== editorOpenSeqRef.current) return;
+      commitOpenEditor(draft, appId, inUse, returnFocus);
+    });
   };
 
   const openToolEditor = async (lineId: string, appId: AppId) => {
@@ -1288,6 +1355,7 @@ export default function ChimeraApp({
         additive
           ? Promise.resolve("")
           : providersApi.getCurrent(appId).catch(() => ""),
+        preloadProviderEditorStyles(),
       ]);
       if (!ownsOpen()) return;
       const provider = all[lineId];

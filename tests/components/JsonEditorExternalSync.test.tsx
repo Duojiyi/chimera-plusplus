@@ -149,4 +149,19 @@ describe("JsonEditor external sync does not echo back into onChange", () => {
       screen.queryByRole("button", { name: "格式化" }),
     ).not.toBeInTheDocument();
   });
+
+  it("does not invoke onChange when clicking Format on already-formatted JSON (R2B-14)", async () => {
+    const onChange = vi.fn();
+    const alreadyFormatted = JSON.stringify({ a: 1, b: { c: 2 } }, null, 2);
+
+    render(<JsonEditor value={alreadyFormatted} onChange={onChange} />);
+
+    await waitFor(() =>
+      expect(document.querySelector(".cm-editor")).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "格式化" }));
+
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });

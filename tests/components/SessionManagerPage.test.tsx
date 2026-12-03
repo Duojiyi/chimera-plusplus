@@ -17,7 +17,11 @@ import {
   it,
   vi,
 } from "vitest";
-import { SessionManagerPage } from "@/components/sessions/SessionManagerPage";
+import {
+  READ_ONLY_DELETE_PROVIDERS,
+  SessionManagerPage,
+  canDeleteSession,
+} from "@/components/sessions/SessionManagerPage";
 import { DELETE_BACKUPS_QUERY_KEY } from "@/components/sessions/SessionDeleteBackupsDialog";
 import {
   sessionsApi,
@@ -1728,5 +1732,113 @@ describe("SessionManagerPage", () => {
     ).toBeInTheDocument();
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
+  });
+
+  it("blocks deletion for read-only providers in single and batch modes with clear tooltip (R2B-04)", async () => {
+    for (const providerId of [
+      "dsh",
+      "copilot",
+      "workbuddy",
+      "codebuddy",
+      "mcode",
+    ]) {
+      expect(READ_ONLY_DELETE_PROVIDERS.has(providerId)).toBe(true);
+      expect(
+        canDeleteSession({
+          providerId,
+          sessionId: `${providerId}-1`,
+          sourcePath: `/mock/${providerId}/s1.jsonl`,
+        }),
+      ).toBe(false);
+    }
+    expect(
+      canDeleteSession({
+        providerId: "codex",
+        sessionId: "c1",
+        sourcePath: "/mock/codex/c1.jsonl",
+      }),
+    ).toBe(true);
+    expect(
+      canDeleteSession({
+        providerId: "codex",
+        sessionId: "c2",
+      }),
+    ).toBe(false);
+
+    const dshSession: SessionListEntry = {
+      providerId: "dsh",
+      sessionId: "dsh-1",
+      title: "DSH Readonly Session",
+      sourcePath: "/mock/dsh/dsh-1.jsonl",
+      lastActiveAt: 2000,
+    };
+    const copilotSession: SessionListEntry = {
+      providerId: "copilot",
+      sessionId: "copilot-1",
+      title: "Copilot Readonly Session",
+      sourcePath: "/mock/copilot/copilot-1.jsonl",
+      lastActiveAt: 1500,
+    };
+    const codexSession: SessionListEntry = {
+      providerId: "codex",
+      sessionId: "codex-1",
+      title: "Codex Deletable Session",
+      sourcePath: "/mock/codex/codex-1.jsonl",
+      lastActiveAt: 1000,
+    };
+    setSessionFixtures([dshSession, copilotSession, codexSession], {});
+
+    const deleteMany = vi
+      .spyOn(sessionsApi, "deleteMany")
+      .mockImplementation(async (items) =>
+        items.map((item) => ({
+          ...item,
+          success: true,
+          sourceDeleted: true,
+          cleanupPending: false,
+        })),
+      );
+    try {
+      renderPage("all");
+      await screen.findByRole("heading", { name: "DSH Readonly Session" });
+
+      // Single delete button is disabled with a clear Chinese tooltip for read-only providers.
+      const deleteBtn = screen.getByRole("button", { name: /删除会话/i });
+      expect(deleteBtn).toBeDisabled();
+      expect(deleteBtn).toHaveAttribute(
+        "title",
+        expect.stringContaining("不支持在此删除，请前往对应工具内删除"),
+      );
+
+      // Batch select-all only selects the deletable Codex session and excludes read-only sessions.
+      fireEvent.click(screen.getByRole("button", { name: /批量管理/i }));
+      fireEvent.click(screen.getByRole("button", { name: /全选当前/i }));
+      expect(screen.getByText("已选 1 项")).toBeInTheDocument();
+
+      const checkboxes = screen.getAllByRole("checkbox", { name: "选择会话" });
+      expect(checkboxes).toHaveLength(3);
+      expect(checkboxes[0]).toBeDisabled();
+      expect(checkboxes[1]).toBeDisabled();
+      expect(checkboxes[2]).not.toBeDisabled();
+      expect(checkboxes[2]).toBeChecked();
+
+      fireEvent.click(screen.getByRole("button", { name: /批量删除/i }));
+      await confirmDelete(/删除会话/);
+
+      await waitFor(() => expect(deleteMany).toHaveBeenCalledTimes(1));
+      expect(deleteMany).toHaveBeenCalledWith([
+        {
+          providerId: "codex",
+          sessionId: "codex-1",
+          sourcePath: "/mock/codex/codex-1.jsonl",
+        },
+      ]);
+      // No stuck retry banner is left behind.
+      expect(
+        screen.queryByRole("button", { name: "重试未完成的删除" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      deleteMany.mockRestore();
+    }
   });
 });

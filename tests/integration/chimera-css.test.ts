@@ -104,3 +104,54 @@ describe("DeepLinkImportDialog.css — MCP server rows column cap and mobile col
     expect(mediaSlice).toContain("grid-template-columns: minmax(0, 1fr)");
   });
 });
+
+describe("FullScreenPanel & ProviderEditorPage CSS loading and cascade (R2B-01 / R2B-02)", () => {
+  const panelTsx = fs.readFileSync(
+    path.resolve(__dirname, "../../src/components/common/FullScreenPanel.tsx"),
+    "utf8",
+  );
+  const panelCss = fs.readFileSync(
+    path.resolve(__dirname, "../../src/components/common/FullScreenPanel.css"),
+    "utf8",
+  );
+  const editorCss = fs.readFileSync(
+    path.resolve(__dirname, "../../src/components/ProviderEditorPage.css"),
+    "utf8",
+  );
+  const liquidGlassPagesCss = fs.readFileSync(
+    path.resolve(__dirname, "../../src/theme/liquid-glass-pages.css"),
+    "utf8",
+  );
+
+  it("imports ProviderEditorPage.css from FullScreenPanel so McpFormModal and all panel consumers get full styles", () => {
+    expect(panelTsx).toContain('import "./FullScreenPanel.css";');
+    expect(panelTsx).toContain('import "@/components/ProviderEditorPage.css";');
+  });
+
+  it("co-locates sidebar-hide and generic header rules in FullScreenPanel.css", () => {
+    expect(panelCss).toContain(
+      "body:not(.is-mac):has([data-fullscreen-panel]) .chimera-shell > aside",
+    );
+    expect(panelCss).toContain(
+      ".chimera-shell:has(> .provider-editor-page[data-fullscreen-panel]) > aside",
+    );
+    expect(panelCss).toContain(
+      "[data-fullscreen-panel]:not(.provider-editor-page)",
+    );
+  });
+
+  it("keeps .provider-editor-page .provider-editor transparent against dynamic CSS load order", () => {
+    const editorBlock = extractBlock(
+      ".provider-editor-page .provider-editor",
+      editorCss,
+    );
+    expect(editorBlock).toContain("background: transparent;");
+    expect(editorBlock).not.toContain("linear-gradient(");
+
+    const glassBlock = extractBlock(
+      ".chimera-shell .provider-editor-page .provider-editor",
+      liquidGlassPagesCss,
+    );
+    expect(glassBlock).toContain("background: transparent;");
+  });
+});

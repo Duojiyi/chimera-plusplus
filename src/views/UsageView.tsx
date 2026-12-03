@@ -252,6 +252,9 @@ export function UsageView() {
   const [conversationsLoading, setConversationsLoading] = useState(false);
   const [conversationQuery, setConversationQuery] = useState("");
   const sessionSync = useRef<Promise<SessionSyncResult> | null>(null);
+  const sessionSyncIsAll = useRef(false);
+  const syncedAllOnce = useRef(false);
+  const pendingAllSync = useRef(false);
   const initialLoad = useRef(false);
   const requestId = useRef(0);
   const conversationRequest = useRef(0);
@@ -345,11 +348,16 @@ export function UsageView() {
   );
 
   const finishSync = useCallback(
-    (promise: Promise<SessionSyncResult>) => {
+    (promise: Promise<SessionSyncResult>, syncAll: boolean) => {
       void promise.then(
         (result) => {
           if (!mounted.current || sessionSync.current !== promise) return;
           sessionSync.current = null;
+          sessionSyncIsAll.current = false;
+          if (syncAll) {
+            syncedAllOnce.current = true;
+            pendingAllSync.current = false;
+          }
           setSyncing(false);
           setSyncFailure("");
           setSessionFiles(result.filesScanned);
@@ -368,6 +376,7 @@ export function UsageView() {
         (reason) => {
           if (!mounted.current || sessionSync.current !== promise) return;
           sessionSync.current = null;
+          sessionSyncIsAll.current = false;
           setSyncing(false);
           setSyncFailure(String(reason));
         },
@@ -388,7 +397,8 @@ export function UsageView() {
           : usageApi.syncCodexSessionUsage(),
       );
       sessionSync.current = promise;
-      finishSync(promise);
+      sessionSyncIsAll.current = syncAll;
+      finishSync(promise, syncAll);
     },
     [finishSync],
   );
@@ -442,19 +452,17 @@ export function UsageView() {
     };
   }, []);
 
-  const syncedAllOnce = useRef(false);
-  const pendingAllSync = useRef(false);
   useEffect(() => {
     const firstLoad = !initialLoad.current;
     initialLoad.current = true;
     const shouldSyncForNewApp =
       !firstLoad && appFilter !== "codex" && !syncedAllOnce.current;
-    if (shouldSyncForNewApp) {
-      if (sessionSync.current) {
-        pendingAllSync.current = true;
-      } else {
-        syncedAllOnce.current = true;
-      }
+    if (
+      shouldSyncForNewApp &&
+      sessionSync.current &&
+      !sessionSyncIsAll.current
+    ) {
+      pendingAllSync.current = true;
     }
     void loadUsage(range, firstLoad || shouldSyncForNewApp, appFilter);
   }, [loadUsage, range, appFilter]);
@@ -462,9 +470,8 @@ export function UsageView() {
   useEffect(() => {
     if (!syncing && pendingAllSync.current && !syncedAllOnce.current) {
       pendingAllSync.current = false;
-      syncedAllOnce.current = true;
       setSyncing(true);
-      startSync(latestAppFilter.current);
+      startSync("all");
     }
   }, [syncing, startSync]);
 

@@ -50,6 +50,7 @@ const originalTauri = vi.hoisted(() => {
 vi.mock("@/lib/api/usage", () => ({
   usageApi: {
     syncCodexSessionUsage: vi.fn(),
+    syncSessionUsage: vi.fn(),
     getUsageSummary: vi.fn(),
     getUsageTrends: vi.fn(),
     getModelStats: vi.fn(),
@@ -128,6 +129,7 @@ async function openRebuild(user: ReturnType<typeof userEvent.setup>) {
 beforeEach(() => {
   vi.resetAllMocks();
   api.syncCodexSessionUsage.mockResolvedValue(sync);
+  api.syncSessionUsage.mockResolvedValue(sync);
   api.getUsageSummary.mockResolvedValue(summary);
   api.getUsageTrends.mockResolvedValue([day]);
   api.getModelStats.mockResolvedValue(models);
@@ -362,8 +364,14 @@ describe("UsageView", () => {
     const user = userEvent.setup();
     render(<UsageView />);
     await loaded();
-    expect(screen.getByRole("button", { name: "柱状图" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "近 7 天" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "柱状图" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "近 7 天" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     await user.click(screen.getByRole("button", { name: "日历" }));
     expect(screen.getByRole("button", { name: "日历" })).toHaveAttribute(
       "aria-pressed",
@@ -514,7 +522,10 @@ describe("UsageView", () => {
       expect(screen.getByText(heading)).toBeVisible();
       expect(screen.getByText(`峰值 ${label} · 2,000`)).toBeVisible();
       if (!hourly) {
-        expect(screen.getByRole("button", { name: "日历" })).toHaveAttribute("aria-pressed", "false");
+        expect(screen.getByRole("button", { name: "日历" })).toHaveAttribute(
+          "aria-pressed",
+          "false",
+        );
       }
       expect(screen.getByText(label, { selector: AXIS })).toBeVisible();
       expect(liveStatus()).toHaveTextContent(/^统计加载完成，今日共/);
@@ -708,4 +719,63 @@ it("shows the inline Codex details using the overview range and leaves polling o
   expect(
     await within(details).findByTestId("advanced-usage-dashboard"),
   ).toHaveTextContent("refresh:0 range:7d app:codex");
+});
+
+it("drains pendingAllSync with syncSessionUsage() even after switching codex -> claude -> codex while codex sync is in flight (R2B-10)", async () => {
+  const user = userEvent.setup();
+  const codexSync = deferred<SessionSyncResult>();
+  api.syncCodexSessionUsage.mockReturnValueOnce(codexSync.promise);
+  api.syncSessionUsage.mockResolvedValueOnce(sync);
+
+  render(<UsageView />);
+  await waitFor(() =>
+    expect(api.syncCodexSessionUsage).toHaveBeenCalledTimes(1),
+  );
+
+  const filterBar = screen.getByRole("group", { name: "应用范围" });
+  await user.click(
+    within(filterBar).getByRole("button", { name: "Claude Code" }),
+  );
+  await user.click(within(filterBar).getByRole("button", { name: "Codex" }));
+
+  // Complete initial Codex sync -> queued pendingAllSync must invoke syncSessionUsage(), NOT re-run syncCodexSessionUsage().
+  await act(async () => codexSync.resolve({ ...sync, imported: 0 }));
+
+  await waitFor(() => expect(api.syncSessionUsage).toHaveBeenCalledTimes(1));
+  expect(api.syncCodexSessionUsage).toHaveBeenCalledTimes(1);
+});
+
+it("only sets syncedAllOnce after syncSessionUsage() succeeds so failures can retry on later app switches (R2B-10)", async () => {
+  const user = userEvent.setup();
+  api.syncSessionUsage
+    .mockRejectedValueOnce(new Error("transient sync error"))
+    .mockResolvedValueOnce({ ...sync, imported: 0 });
+
+  render(<UsageView />);
+  await loaded();
+
+  const filterBar = screen.getByRole("group", { name: "应用范围" });
+  await user.click(
+    within(filterBar).getByRole("button", { name: "Claude Code" }),
+  );
+  await waitFor(() => expect(api.syncSessionUsage).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "刷新用量" })).toBeEnabled(),
+  );
+
+  // Because the first syncSessionUsage() failed, switching to Gemini must retry it.
+  await user.click(
+    within(filterBar).getByRole("button", { name: "Gemini CLI" }),
+  );
+  await waitFor(() => expect(api.syncSessionUsage).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "刷新用量" })).toBeEnabled(),
+  );
+
+  // Once it has succeeded, subsequent non-Codex switches do not re-trigger syncSessionUsage().
+  await user.click(within(filterBar).getByRole("button", { name: "全部应用" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "刷新用量" })).toBeEnabled(),
+  );
+  expect(api.syncSessionUsage).toHaveBeenCalledTimes(2);
 });

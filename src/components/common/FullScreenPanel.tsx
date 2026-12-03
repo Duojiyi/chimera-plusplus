@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { ChevronLeft } from "lucide-react";
 import { DRAG_REGION_ATTR, DRAG_REGION_STYLE } from "@/lib/platform";
 import "./FullScreenPanel.css";
+import "@/components/ProviderEditorPage.css";
 import { isTextEditableTarget } from "@/utils/domUtils";
 import { useRegisterOpenDialog } from "@/hooks/useDialogFocus";
 import { cn } from "@/lib/utils";

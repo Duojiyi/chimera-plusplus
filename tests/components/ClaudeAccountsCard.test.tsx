@@ -293,9 +293,7 @@ describe("ClaudeAccountsCard · Claude Code", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "刷新 个人 的额度" }));
 
-    await waitFor(() =>
-      expect(api.codeQuota).toHaveBeenCalledWith("me", true),
-    );
+    await waitFor(() => expect(api.codeQuota).toHaveBeenCalledWith("me", true));
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "切换到此账号 个人" }),
@@ -306,6 +304,86 @@ describe("ClaudeAccountsCard · Claude Code", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument();
     await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(2));
+  });
+
+  it("ignores stale out-of-order listCode() responses during concurrent fresh quota refreshes (R2B-08)", async () => {
+    const bothStale = structuredClone(accounts);
+    bothStale.accounts[0].needsRelogin = true;
+    bothStale.accounts[1].needsRelogin = true;
+
+    const onlyFirstCleared = structuredClone(accounts);
+    onlyFirstCleared.accounts[0].needsRelogin = false;
+    onlyFirstCleared.accounts[1].needsRelogin = true;
+
+    const bothCleared = structuredClone(accounts);
+    bothCleared.accounts[0].needsRelogin = false;
+    bothCleared.accounts[1].needsRelogin = false;
+
+    let resolveQuotaA!: (v: ClaudeQuota) => void;
+    let resolveQuotaB!: (v: ClaudeQuota) => void;
+    let resolveList1!: (v: ClaudeCodeAccounts) => void;
+    let resolveList2!: (v: ClaudeCodeAccounts) => void;
+
+    api.listCode
+      .mockResolvedValueOnce(bothStale)
+      .mockImplementationOnce(
+        () =>
+          new Promise<ClaudeCodeAccounts>((resolve) => {
+            resolveList1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ClaudeCodeAccounts>((resolve) => {
+            resolveList2 = resolve;
+          }),
+      );
+
+    api.codeQuota.mockImplementation((id) => {
+      if (id === "work") {
+        return new Promise<ClaudeQuota>((resolve) => {
+          resolveQuotaA = resolve;
+        });
+      }
+      return new Promise<ClaudeQuota>((resolve) => {
+        resolveQuotaB = resolve;
+      });
+    });
+
+    render(<ClaudeAccountsCard mode="code" />);
+    await waitFor(() => expect(api.codeQuota).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByText(/需要重新登录/).length).toBeGreaterThanOrEqual(
+      2,
+    );
+
+    // Account A becomes fresh -> dispatches listCode #1 (stale snapshot with B still needsRelogin=true).
+    await act(async () => {
+      resolveQuotaA(quota);
+    });
+    await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(2));
+
+    // Account B becomes fresh before listCode #1 returns -> dispatches listCode #2 (fresh snapshot).
+    await act(async () => {
+      resolveQuotaB(quota);
+    });
+    await waitFor(() => expect(api.listCode).toHaveBeenCalledTimes(3));
+
+    // listCode #2 resolves FIRST with both cleared.
+    await act(async () => {
+      resolveList2(bothCleared);
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument(),
+    );
+
+    // Out-of-order listCode #1 resolves SECOND with stale B.needsRelogin=true -> must be ignored!
+    await act(async () => {
+      resolveList1(onlyFirstCleared);
+    });
+    expect(screen.queryByText("需要重新登录")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "切换到此账号 个人" }),
+    ).not.toBeDisabled();
   });
 
   it("asks before switching while Claude Code runs, then forces on confirm", async () => {

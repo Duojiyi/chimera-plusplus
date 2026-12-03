@@ -26,3 +26,20 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
+
+/* Portal editors use the same shell typography and titlebar width as route pages. */
+.chimera-shell:has(> .provider-editor-page[data-fullscreen-panel]) > aside {
+  display: none;
+}
+
+/* macOS keeps the sidebar: its brand row carries the traffic lights. */
+body:not(.is-mac):has([data-fullscreen-panel]) .chimera-shell > aside {
+  display: none;
+}
+
+/* Generic full-screen panels (tool editors, MCP, pricing) share the line
+   editor's header rule so every panel reads as one shell. */
+[data-fullscreen-panel]:not(.provider-editor-page)
+  > .flex-shrink-0:first-child {
+  border-bottom: 1px solid var(--border-subtle);
+}

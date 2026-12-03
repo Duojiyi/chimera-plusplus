@@ -14,6 +14,7 @@ import type { SessionMeta } from "@/types";
 import {
   formatSessionTitle,
   getBaseName,
+  getProviderLabel,
   getSessionKey,
   hasSubSessions,
   isArchivedSession,
@@ -66,11 +67,17 @@ export function SessionDeleteDialog({
     (session) => session.providerId === "codex",
   );
   const includesSubSessions = sessions.some(hasSubSessions);
-  // OpenCode keeps sessions in its own store; only the other tools' deletes
-  // are copied aside first.
-  const unbackedUp = sessions.filter(
+  // Only claude, codex, gemini, and grokbuild copy sessions aside before delete;
+  // other tools delete directly without a backup.
+  const unbackedUpSessions = sessions.filter(
     (session) => !BACKED_UP_PROVIDERS.has(session.providerId),
-  ).length;
+  );
+  const unbackedUp = unbackedUpSessions.length;
+  const unbackedUpLabels = [
+    ...new Set(
+      unbackedUpSessions.map((session) => getProviderLabel(session.providerId)),
+    ),
+  ].join("、");
   const shown = targets.slice(0, DELETE_PREVIEW_LIMIT);
   const hidden = count - shown.length;
 
@@ -100,7 +107,7 @@ export function SessionDeleteDialog({
                 ? "以下本地会话记录将被删除。删除前会自动备份，可在「已删除的会话」里恢复。"
                 : unbackedUp === count
                   ? "以下本地会话记录将被永久删除，删除后无法恢复。"
-                  : "以下本地会话记录将被删除。OpenCode 会话删除后无法恢复，其余会话删除前会自动备份，可在「已删除的会话」里恢复。"}
+                  : `以下本地会话记录将被删除。${unbackedUpLabels} 会话删除后无法恢复，其余会话删除前会自动备份，可在「已删除的会话」里恢复。`}
           </DialogDescription>
         </DialogHeader>
 

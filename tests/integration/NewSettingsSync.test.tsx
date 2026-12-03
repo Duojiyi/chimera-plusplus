@@ -11,7 +11,8 @@ vi.mock("@/lib/api/settings", () => ({
   settingsApi: {
     get: mocks.get,
     getAutoLaunchStatus: async () => false,
-    getAppConfigPath: async () => "C:\Users\me\.chimera-plus-plus\config.json",
+    getAppConfigPath: async () =>
+      "C:\\Users\\me\\.chimera-plus-plus\\config.json",
   },
 }));
 vi.mock("@/lib/updater", () => ({ getCurrentVersion: async () => "test" }));
@@ -19,7 +20,7 @@ vi.mock("@/contexts/UpdateContext", () => ({ useUpdate: () => ({}) }));
 vi.mock("@/components/theme-provider", () => ({
   useTheme: () => ({ theme: "light", setTheme: vi.fn() }),
 }));
-import { NewSettingsView } from "@/views/NewSettingsView";
+import { NewSettingsView, configFolder } from "@/views/NewSettingsView";
 beforeEach(() => {
   window.history.replaceState(null, "", "#settings-backups");
   mocks.get.mockReset().mockResolvedValue({});
@@ -40,4 +41,35 @@ it("does not expose a usable sync panel before settings are loaded", () => {
   mocks.get.mockReturnValue(new Promise(() => {}));
   render(<NewSettingsView />);
   expect(screen.queryByRole("button", { name: /WebDAV|S3/ })).toBeNull();
+});
+it("strips Windows backslash config.json and renders clean data/log/backup/db paths (R2B-03)", async () => {
+  expect(configFolder("C:\\Users\\me\\.chimera-plus-plus\\config.json")).toBe(
+    "C:\\Users\\me\\.chimera-plus-plus",
+  );
+  expect(configFolder("C:\\Users\\me\\.chimera-plus-plus\\CONFIG.JSON")).toBe(
+    "C:\\Users\\me\\.chimera-plus-plus",
+  );
+  expect(configFolder("/Users/me/.chimera-plus-plus/config.json")).toBe(
+    "/Users/me/.chimera-plus-plus",
+  );
+  expect(configFolder("C:\\Users\\me\\.chimera-plus-plus")).toBe(
+    "C:\\Users\\me\\.chimera-plus-plus",
+  );
+
+  render(<NewSettingsView />);
+  fireEvent.click(screen.getByRole("link", { name: "通用" }));
+
+  expect(
+    await screen.findByText("C:\\Users\\me\\.chimera-plus-plus"),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText("C:\\Users\\me\\.chimera-plus-plus\\logs"),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText("C:\\Users\\me\\.chimera-plus-plus\\backups"),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText("C:\\Users\\me\\.chimera-plus-plus\\chimera.db"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/config\.json\\/)).toBeNull();
 });
