@@ -10,6 +10,34 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.6] - 2026-12-03
+
+### Added
+
+- 同步上游 `Codex-App-Manager v0.5.20`（`codex/zip-9-runtime` `dfcb68f2`）与 Codex Windows 便携版 MSIX 锁定版本 `codex-app-26.1120.50957`；同步 `openai/codex v0.173.0` 内置供应商识别（新增 `gcp` 与 `amazon-bedrock-runtime`）及 OAuth 客户端版本 `0.173.0`。
+- 同步 `claude-swap v1.4.0` 账号增强：新增 `Ultra` 订阅方案识别、基于实时令牌的当前账号匹配、`CLAUDE_SECURESTORAGE_CONFIG_DIR` 自定义目录支持，以及组织策略 `403` 状态区分。
+- 扩展多工具与配额展示：补齐 OpenCode 2.4 `session_part` 与 V1/V2 配置兼容、Kimi Global 站点支持及 Pi 大于 128 MiB 会话读取；新增 Antigravity 与 Kimi 月度配额界面及托盘面板支持；支持本地自定义皮肤自动合并至外观列表，并在离线且本地已有皮肤时自动回退展示。
+- 同步最新模型与计价/路由适配（含 Opus / Sonnet 5.5、Fable 5.2、Bedrock 兼容等），新增前端 `ImeSafeInput` 中文输入法组合态防误触封装。
+
+### Changed
+
+- 异步化核心数据库读取与管理命令，停止投影与回填已废弃的 `disable_response_storage` 并自动清理陈旧配置项；新增 `window_fit` 工作区边界适配与 Windows 圆角策略，并为退出清理流程（`cleanup_before_exit`）增加 8 秒看门狗超时保护。
+- 将 `ProviderEditorPage.css` 与 `FullScreenPanel.css` 从首屏入口拆分为按需懒加载，首屏 CSS 体积减少约 41 KiB，保持在 200 KiB 预算以内。
+- 优化前端编辑与筛选稳定性：为 `JsonEditor` 增加 `ExternalSync` 外部同步防护与格式化幂等处理；完善 `UsageDateRangePicker` 自定义日期范围跨度校验（覆盖夏令时边界）与确认按钮失焦竞态修复；同步对齐 AGPL-3.0 `THIRD_PARTY_NOTICES.md` 与源码版本信息。
+
+### Fixed
+
+- 同步上游 CC Switch v4.0.22–v4.0.47+9 核心代理与容错修复：覆盖代理整流器、缓存与计费修正、Mistral / Gemini / Bedrock / xAI 原生 Responses SSE（含裸 `\r` 分帧与溢出截断保护）、IPv6 回退、故障转移 `route_revision` 并发版本控制，以及 Codex 便携版默认工作目录（`USERPROFILE`）、回环 `NO_PROXY` 注入与 90 秒启动探测窗口。
+- 修复 Codex 会话删除时的 `attached_thread_parent_id` 侧栏子会话级联删除与 `config.toml` 自定义 `log_dir` 下 `logs_2.sqlite` 同步清理；前端会话管理补齐只读数据源（DeepSeek Harness / Copilot / WorkBuddy / CodeBuddy / MCode）删除保护与批量删除未备份项精确告警提示。
+- 修复 Skills 安装与同步中的 NTFS 联接点（junction）、隐藏目录、ZIP 边界与下载停滞超时缺陷；修复 Claude 配置文件并发写入锁与退出/重启前墓碑清理（`flush_claude_tombstones`）竞态、Claude 账号卡片并发刷新竞态、本地皮肤重复 ID 去重、用量同步状态机竞态、Windows 反斜杠路径正则匹配及残留的旧品牌错误提示。
+
+### Security
+
+- 完成 3 轮全项目双盲安全与质量审计并收口全部 P0/P1/P2 问题：Antigravity 全面切换至 CLI 委托登录与暂存机制，禁止 `status()` 静默导入本地凭据；本地账号存储读取失败时执行 Fail-Closed 隔离保护，防止损坏或不可读文件被静默覆盖。
+- 强化 MCP 深链导入与混合传输校验：递归限制嵌套深度并拦截宿主机环境变量/文件展开语法、跨传输字段走私、UNC 路径以及高危免确认字段（含 Gemini `trust` 与 Codex `default_tools_approval_mode`）。
+- 将 `usage_script` 的 QuickJS 执行隔离至 `spawn_blocking` 并增加针对本机代理自定义端口与 IPv4/IPv6/回环地址的自转发 SSRF 防护；将 SQL 备份导入预检迁移至内存数据库执行以消除临时目录明文凭据残留，并收紧 Unix 备份与账号配置目录 `0o700` 权限。
+- 修复 Windows 每用户 MSI 安装包（`per-user-main.wxs`）卸载时对 `%LOCALAPPDATA%\Programs\` 目录的通配符清理风险；升级 `ws` 至 `8.23.1`（修复 `GHSA-37g9-w4hg-h9qr`）及 `rustix` 至 `1.1.6`（修复 `RUSTSEC-2026-0486`）。
+
 ## [2.9.5] - 2026-11-25
 
 ### Fixed

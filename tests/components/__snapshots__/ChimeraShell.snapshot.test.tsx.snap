@@ -32,7 +32,7 @@ exports[`keeps the shell markup stable across views and the line editor > sideba
         class="v3-sidebar-version"
       >
         v
-        2.9.5
+        2.9.6
       </span>
     </span>
   </div>
@@ -588,7 +588,7 @@ exports[`keeps the shell markup stable across views and the line editor > sideba
         class="v3-sidebar-version"
       >
         v
-        2.9.5
+        2.9.6
       </span>
     </span>
   </div>
@@ -1141,7 +1141,7 @@ exports[`keeps the shell markup stable across views and the line editor > titleb
       class="v5-version"
     >
       v
-      2.9.5
+      2.9.6
     </span>
     <span
       class="v3-preview-chip"
@@ -1322,7 +1322,7 @@ exports[`keeps the shell markup stable across views and the line editor > titleb
       class="v5-version"
     >
       v
-      2.9.5
+      2.9.6
     </span>
     <span
       class="v3-preview-chip"
@@ -1533,7 +1533,7 @@ exports[`keeps the shell markup stable across views and the line editor > titleb
     CHIMERA++ 
     <small>
       v
-      2.9.5
+      2.9.6
     </small>
   </span>
   <div
