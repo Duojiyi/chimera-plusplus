@@ -490,14 +490,9 @@ impl Database {
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
         Self::validate_cc_switch_sql_export(sql_content)?;
 
-        // 在临时数据库执行导入，确保失败不会污染主库
-        let temp_file = NamedTempFile::new().map_err(|e| AppError::IoContext {
-            context: "创建临时数据库文件失败".to_string(),
-            source: e,
-        })?;
-        let temp_path = temp_file.path().to_path_buf();
+        // 在内存临时数据库执行导入，确保失败不会污染主库，且不在系统临时目录留下含凭据的 SQLite 日志文件
         let mut temp_conn =
-            Connection::open(&temp_path).map_err(|e| AppError::Database(e.to_string()))?;
+            Connection::open_in_memory().map_err(|e| AppError::Database(e.to_string()))?;
 
         // authorizer 只覆盖外部 SQL，执行完立刻摘掉：紧随其后的
         // `create_tables_on_conn` / `apply_schema_migrations_on_conn` 是本程序自己的
@@ -818,7 +813,7 @@ impl Database {
         }
         if reclaimed_rows > 0 {
             let conn = lock_conn!(self.conn);
-            if let Err(e) = conn.execute_batch("PRAGMA incremental_vacuum;") {
+            if let Err(e) = Self::incremental_vacuum_on_conn(&conn) {
                 log::warn!("Periodic incremental vacuum failed: {e}");
             }
         }
@@ -851,6 +846,8 @@ impl Database {
             .join("backups");
 
         fs::create_dir_all(&backup_dir).map_err(|e| AppError::io(&backup_dir, e))?;
+        #[cfg(unix)]
+        restrict_db_storage_permissions(&db_path);
 
         let backup_path = Self::unique_backup_path(&backup_dir, DB_BACKUP_PREFIX);
         let mut partial_name = backup_path.as_os_str().to_owned();
@@ -917,6 +914,8 @@ impl Database {
             .ok_or_else(|| AppError::Config("无效的数据库路径".to_string()))?
             .join("backups");
         fs::create_dir_all(&backup_dir).map_err(|e| AppError::io(&backup_dir, e))?;
+        #[cfg(unix)]
+        restrict_db_storage_permissions(&db_path);
         let backup_path = Self::unique_backup_path(&backup_dir, PRE_V17_BACKUP_PREFIX);
         self.write_pre_v17_downgrade_backup(&backup_path)?;
         Self::cleanup_pre_v17_backups(&backup_dir, 2);

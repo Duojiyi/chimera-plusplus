@@ -402,16 +402,29 @@ pub(crate) fn flush_claude_tombstones() {
     }
 }
 
+/// Executes `f` while holding `CLAUDE_SETTINGS_LOCK`. If `f` succeeds, advances
+/// `CLAUDE_LIVE_WRITES` and cancels any earlier scheduled tombstone sweeps for `path`.
+pub(crate) fn with_claude_settings_lock_and_invalidate<F, T>(
+    path: &Path,
+    f: F,
+) -> Result<T, AppError>
+where
+    F: FnOnce() -> Result<T, AppError>,
+{
+    let _guard = claude_settings_lock();
+    let result = f()?;
+    CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
+    Ok(result)
+}
+
 /// Writes Claude live `settings.json` while serialized with provider switches and
 /// tombstone sweeps, invalidating any earlier scheduled sweeps for `path`.
 pub(crate) fn write_claude_settings_coordinated(
     path: &Path,
     value: &Value,
 ) -> Result<(), AppError> {
-    let _guard = claude_settings_lock();
-    CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);
-    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
-    write_json_file(path, value)
+    with_claude_settings_lock_and_invalidate(path, || write_json_file(path, value))
 }
 
 #[cfg(test)]
@@ -420,13 +433,12 @@ pub(crate) fn claude_live_write_generation() -> u64 {
 }
 
 fn delete_claude_settings_coordinated(path: &Path) -> Result<(), AppError> {
-    let _guard = claude_settings_lock();
-    CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst);
-    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
-    if path.exists() {
-        delete_file(path)?;
-    }
-    Ok(())
+    with_claude_settings_lock_and_invalidate(path, || {
+        if path.exists() {
+            delete_file(path)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -509,6 +521,13 @@ fn preserve_claude_local_settings(target: Value, existing: Value) -> Result<Valu
 }
 
 pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppError> {
+    write_claude_provider_settings_with_writer(target, write_json_file)
+}
+
+fn write_claude_provider_settings_with_writer<W>(target: &Value, writer: W) -> Result<(), AppError>
+where
+    W: FnOnce(&Path, &Value) -> Result<(), AppError>,
+{
     let _guard = claude_settings_lock();
     let path = get_claude_settings_path();
     let existing = if path.exists() {
@@ -521,13 +540,14 @@ pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppEr
 
     // Carry forward any unswept tombstones for this path that the new target did not overwrite,
     // so rapid consecutive switches never leave orphaned `""` entries behind.
+    // Read without draining first so an I/O failure in `writer` leaves earlier sweeps intact.
     let target_env_keys: HashSet<String> = target
         .get("env")
         .and_then(Value::as_object)
         .map(|env| env.keys().cloned().collect())
         .unwrap_or_default();
     let carried: Vec<String> = {
-        let mut queue = claude_scheduled_sweeps();
+        let queue = claude_scheduled_sweeps();
         let mut keys = Vec::new();
         for (_, sweep) in queue.iter() {
             if sweep.path == path {
@@ -541,13 +561,13 @@ pub(crate) fn write_claude_provider_settings(target: &Value) -> Result<(), AppEr
                 }
             }
         }
-        queue.retain(|(_, sweep)| sweep.path != path);
         keys
     };
     tombstones.extend(carried);
 
+    writer(&path, &settings)?;
     let generation = CLAUDE_LIVE_WRITES.fetch_add(1, Ordering::SeqCst) + 1;
-    write_json_file(&path, &settings)?;
+    claude_scheduled_sweeps().retain(|(_, sweep)| sweep.path != path);
     if !tombstones.is_empty() {
         schedule_claude_tombstone_sweep(path, generation, tombstones);
     }
@@ -3793,6 +3813,43 @@ cwd = "/tmp"
         flush_claude_tombstones();
         let after_flush: Value = read_json_file(&path).expect("read after flush");
         assert_eq!(after_flush["env"], json!({}));
+
+        // 4. Failed write_claude_provider_settings must preserve earlier pending sweeps and generation.
+        write_json_file(
+            &path,
+            &json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-old"
+                }
+            }),
+        )
+        .expect("reseed for write error");
+        write_claude_provider_settings(&json!({ "env": {} })).expect("switch leaving tombstones");
+        let gen_before_err = claude_live_write_generation();
+        let sweeps_before_err = claude_scheduled_sweeps().len();
+        assert_eq!(sweeps_before_err, 1);
+
+        let err = write_claude_provider_settings_with_writer(&json!({ "env": {} }), |_, _| {
+            Err(AppError::Message("simulated disk error".to_string()))
+        });
+        assert!(err.is_err());
+        assert_eq!(claude_live_write_generation(), gen_before_err);
+        assert_eq!(claude_scheduled_sweeps().len(), 1);
+
+        // 5. Failed with_claude_settings_lock_and_invalidate preserves pending sweeps; success clears them.
+        let lock_err: Result<(), AppError> =
+            with_claude_settings_lock_and_invalidate(&path, || {
+                Err(AppError::Message("simulated restore failure".to_string()))
+            });
+        assert!(lock_err.is_err());
+        assert_eq!(claude_live_write_generation(), gen_before_err);
+        assert_eq!(claude_scheduled_sweeps().len(), 1);
+
+        // Pending sweep from step 4 is still valid and sweeps the unchanged file cleanly.
+        flush_claude_tombstones();
+        let after_err_flush: Value = read_json_file(&path).expect("read after err flush");
+        assert_eq!(after_err_flush["env"], json!({}));
 
         match original {
             Some(v) => std::env::set_var("CC_SWITCH_TEST_HOME", v),

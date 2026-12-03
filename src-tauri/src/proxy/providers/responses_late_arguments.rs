@@ -26,13 +26,13 @@
 //! 没有依据就不改，绝不凭空造值；真的改过字段才重新序列化，否则原样发出上游字节。顺序正常的流原样放行。
 //! 请求一个字节不改。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{Map, Value};
 
-use crate::proxy::sse::{strip_sse_field, SseBuffer};
+use crate::proxy::sse::{split_sse_lines, strip_sse_field, SseBuffer};
 
 const MAX_HELD_EVENTS: usize = 64;
 const MAX_HELD_BYTES: usize = 1024 * 1024;
@@ -53,7 +53,7 @@ impl Block {
     fn parse(raw: &str) -> Self {
         let mut event_name = None;
         let mut data_parts = Vec::new();
-        for line in raw.lines() {
+        for line in split_sse_lines(raw) {
             if let Some(event) = strip_sse_field(line, "event") {
                 event_name = Some(event.trim().to_string());
             }
@@ -202,6 +202,12 @@ struct Repair {
     /// 每个条目累积的参数增量。
     arguments: HashMap<String, String>,
     arguments_bytes: usize,
+    /// 已超出缓冲区上限的条目 id：丢弃其不完整前缀后，后续增量不能重新入表，
+    /// 避免尾段碎片被误当成完整 JSON 补进 `output_item.done`。
+    overflowed_arguments: HashSet<String>,
+    /// 当 `overflowed_arguments` 达到条目上限时，整轮响应降级为参数增量透传，
+    /// 直到 `response.completed` 重置。
+    arguments_degraded: bool,
     /// 每个条目在 `output_item.added` 里报出的身份，键是条目的 `id`。回填全靠结束事件里的 `id`
     /// （参数事件是顶层 `item_id`）与它相等：上游把 `id` 也吐空就整块不动，这是铁律二。空 `id`
     /// 因此不作为键——多个这种调用会共用同一格，互相串用身份。
@@ -239,6 +245,8 @@ impl Repair {
         Self {
             arguments: HashMap::new(),
             arguments_bytes: 0,
+            overflowed_arguments: HashSet::new(),
+            arguments_degraded: false,
             identity: HashMap::new(),
             held: Vec::new(),
             held_bytes: 0,
@@ -255,6 +263,19 @@ impl Repair {
             self.arguments_bytes = self
                 .arguments_bytes
                 .saturating_sub(item_id.len() + removed.len());
+        }
+    }
+
+    fn mark_overflowed_argument(&mut self, item_id: &str) {
+        if self.overflowed_arguments.contains(item_id) {
+            return;
+        }
+        if self.overflowed_arguments.len() < self.max_argument_entries {
+            self.overflowed_arguments.insert(item_id.to_string());
+        } else {
+            self.arguments.clear();
+            self.arguments_bytes = 0;
+            self.arguments_degraded = true;
         }
     }
 
@@ -279,27 +300,35 @@ impl Repair {
         }
 
         if let Some((item_id, delta)) = block.arguments_delta() {
-            if self.arguments.contains_key(&item_id) {
-                if self.arguments_bytes.saturating_add(delta.len()) <= self.max_argument_bytes {
-                    if let Some(buf) = self.arguments.get_mut(&item_id) {
-                        buf.push_str(delta);
-                        self.arguments_bytes = self.arguments_bytes.saturating_add(delta.len());
+            if !self.arguments_degraded && !self.overflowed_arguments.contains(&item_id) {
+                if self.arguments.contains_key(&item_id) {
+                    if self.arguments_bytes.saturating_add(delta.len()) <= self.max_argument_bytes {
+                        if let Some(buf) = self.arguments.get_mut(&item_id) {
+                            buf.push_str(delta);
+                            self.arguments_bytes = self.arguments_bytes.saturating_add(delta.len());
+                        }
+                    } else {
+                        // Drop the oversized partial buffer, taint the item_id so later
+                        // trailing fragments are never re-inserted, and degrade cleanly to
+                        // passthrough so we never patch truncated JSON into a held end event.
+                        self.remove_arguments(&item_id);
+                        self.mark_overflowed_argument(&item_id);
+                        out.extend(self.flush(None));
                     }
                 } else {
-                    // Drop the oversized partial buffer and degrade cleanly to passthrough
-                    // so we never patch truncated JSON into a held end event.
-                    self.remove_arguments(&item_id);
-                    out.extend(self.flush(None));
-                }
-            } else {
-                let added_bytes = item_id.len().saturating_add(delta.len());
-                if self.arguments.len() < self.max_argument_entries
-                    && self.arguments_bytes.saturating_add(added_bytes) <= self.max_argument_bytes
-                {
-                    self.arguments.insert(item_id, delta.to_string());
-                    self.arguments_bytes = self.arguments_bytes.saturating_add(added_bytes);
-                } else if !self.held.is_empty() {
-                    out.extend(self.flush(None));
+                    let added_bytes = item_id.len().saturating_add(delta.len());
+                    if self.arguments.len() < self.max_argument_entries
+                        && self.arguments_bytes.saturating_add(added_bytes)
+                            <= self.max_argument_bytes
+                    {
+                        self.arguments.insert(item_id, delta.to_string());
+                        self.arguments_bytes = self.arguments_bytes.saturating_add(added_bytes);
+                    } else {
+                        self.mark_overflowed_argument(&item_id);
+                        if !self.held.is_empty() {
+                            out.extend(self.flush(None));
+                        }
+                    }
                 }
             }
             // 增量一律照发，不触发放行：并行调用时几个条目的结束事件可能都先到，各自的增量
@@ -330,9 +359,12 @@ impl Repair {
         if is_completed {
             self.arguments.clear();
             self.arguments_bytes = 0;
+            self.overflowed_arguments.clear();
+            self.arguments_degraded = false;
             self.identity.clear();
         } else if let Some(item_id) = completed_item_id {
             self.remove_arguments(&item_id);
+            self.overflowed_arguments.remove(&item_id);
         }
         out
     }
@@ -1120,5 +1152,145 @@ data: {"type": "response.completed", "response": {"output": [{"type": "function_
             "degraded held block must not contain truncated arguments: {first_text}"
         );
         assert!(repair.arguments.is_empty() && repair.arguments_bytes == 0);
+    }
+
+    #[test]
+    fn overflowed_arguments_never_reinsert_trailing_delta_fragments() {
+        let mk_done = |id: &str| {
+            sse(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": id,
+                    "call_id": format!("call_{id}"),
+                    "name": "write_file",
+                    "arguments": ""
+                }
+            }))
+        };
+        let full_args = r#"{"content":"0123456789abcdef0123456789abcdef"}"#;
+
+        // 1. Delta 1 fills budget, delta 2 overflows, delta 3 is a small tail fragment ("\"}").
+        // Delta 3 must NOT be buffered and must NOT corrupt output_item.done when response.completed
+        // carries the intact full arguments.
+        let mut repair = Repair::with_limits(4, 4096, 4, 24, 4);
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "delta": r#"{"content":"0123"#
+        })));
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "delta": "456789abcdef0123456789abcdef"
+        })));
+        assert!(repair.arguments.is_empty());
+        assert!(repair.overflowed_arguments.contains("fc_1"));
+
+        // Trailing closing fragment arrives after overflow: must be ignored.
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "delta": "\"}"
+        })));
+        assert!(
+            repair.arguments.is_empty(),
+            "post-overflow trailing fragment must not be re-inserted into arguments map"
+        );
+
+        // Empty output_item.done followed by response.completed must use completed_arguments,
+        // never the truncated "\"}" fragment.
+        assert!(repair.push(&mk_done("fc_1")).is_empty());
+        let completed_out = repair.push(&sse(json!({
+            "type": "response.completed",
+            "response": {
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_fc_1",
+                    "name": "write_file",
+                    "arguments": full_args
+                }]
+            }
+        })));
+        assert_eq!(completed_out.len(), 2);
+        let done_text = std::str::from_utf8(&completed_out[0]).unwrap();
+        let done_json: Value = serde_json::from_str(
+            done_text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(done_json["item"]["arguments"], full_args);
+        assert!(repair.overflowed_arguments.is_empty());
+        assert!(!repair.arguments_degraded);
+
+        // 2. First delta itself exceeds max_argument_bytes: later small fragment must also be ignored
+        // and empty output_item.done without completed fallback stays empty (not corrupted).
+        let mut repair = Repair::with_limits(4, 4096, 1, 16, 4);
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_2",
+            "delta": r#"{"huge":"0123456789abcdef"#
+        })));
+        let _ = repair.push(&sse(json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_2",
+            "delta": "\"}"
+        })));
+        assert!(repair.arguments.is_empty());
+        assert!(repair.push(&mk_done("fc_2")).is_empty());
+        let flushed = repair.push(&sse(json!({
+            "type": "response.completed",
+            "response": { "output": [] }
+        })));
+        let done_text = std::str::from_utf8(&flushed[0]).unwrap();
+        assert!(
+            done_text.contains("\"arguments\":\"\""),
+            "must not patch trailing fragment into empty output_item.done: {done_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_arguments_repair_stream_handles_bare_cr_sse_lines() {
+        let raw_stream = concat!(
+            "event: response.output_item.done\r",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_cr\",\"call_id\":\"call_cr\",\"name\":\"exec_command\",\"arguments\":\"\"}}\r\r",
+            "event: response.function_call_arguments.delta\r",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_cr\",\"delta\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}\r\r",
+            "event: response.completed\r",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\r\r"
+        );
+        let upstream = futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+            raw_stream.as_bytes(),
+        ))]);
+        let chunks: Vec<_> = create_late_arguments_repair_stream(upstream)
+            .collect()
+            .await;
+        let merged = chunks
+            .into_iter()
+            .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap())
+            .collect::<String>();
+        let events: Vec<Value> = merged
+            .split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| {
+                let data = split_sse_lines(block)
+                    .into_iter()
+                    .find_map(|line| strip_sse_field(line, "data"))
+                    .unwrap();
+                serde_json::from_str(data).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            types(&events),
+            vec![
+                "response.function_call_arguments.delta",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        assert_eq!(events[1]["item"]["arguments"], "{\"cmd\":\"pwd\"}");
     }
 }

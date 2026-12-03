@@ -1022,7 +1022,7 @@ fn unrecognized_format() -> AppError {
     AppError::localized(
         "codebuddy.account.unrecognized",
         "CodeBuddy 的登录文件格式认不出（可能由 WorkBuddy 加密托管），已原样暂存，没有改动它",
-        "CodeBuddy's sign-in file is in a format CC Switch does not recognize (it may be encrypted by WorkBuddy). It was backed up as-is and left untouched.",
+        "CodeBuddy's sign-in file is in a format Chimera++ does not recognize (it may be encrypted by WorkBuddy). It was backed up as-is and left untouched.",
     )
 }
 

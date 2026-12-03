@@ -2,7 +2,7 @@
 //!
 //! Adapted from farion1231/cc-switch 0e49c881 (MIT).
 
-use crate::proxy::sse::{strip_sse_field, SseBuffer};
+use crate::proxy::sse::{split_sse_lines, strip_sse_field, SseBuffer};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -387,8 +387,8 @@ struct NativeCompactionState {
 impl NativeCompactionState {
     fn handle_block(&mut self, block: &str) -> Vec<Bytes> {
         let passthrough = || vec![Bytes::from(format!("{block}\n\n"))];
-        let data = block
-            .lines()
+        let data = split_sse_lines(block)
+            .into_iter()
             .filter_map(|line| strip_sse_field(line, "data"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -493,9 +493,9 @@ mod tests {
         output
             .split("\n\n")
             .filter_map(|block| {
-                block
-                    .lines()
-                    .find_map(|line| line.strip_prefix("data: "))
+                split_sse_lines(block)
+                    .into_iter()
+                    .find_map(|line| strip_sse_field(line, "data"))
                     .and_then(|data| serde_json::from_str(data).ok())
             })
             .collect()
@@ -586,6 +586,24 @@ mod tests {
             decode_compaction_summary(events[2]["item"]["encrypted_content"].as_str().unwrap())
                 .as_deref(),
             Some("summary text")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_stream_handles_bare_cr_sse_lines() {
+        let events = run_native(concat!(
+            "event: response.output_item.done\r",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"bare cr summary\"}]}}\r\r",
+            "event: response.completed\r",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cr\",\"status\":\"completed\",\"output\":[{\"type\":\"message\"}]}}\r\r"
+        ))
+        .await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["item"]["type"], "compaction");
+        assert_eq!(
+            decode_compaction_summary(events[1]["item"]["encrypted_content"].as_str().unwrap())
+                .as_deref(),
+            Some("bare cr summary")
         );
     }
 

@@ -2043,6 +2043,11 @@ async fn handle_codex_responses_namespace_restore(
     }
 
     if response.is_sse() {
+        if get_content_encoding(response.headers()).is_some() {
+            return process_response(response, ctx, state, &CODEX_PARSER_CONFIG, connection_guard)
+                .await;
+        }
+
         let mut response_headers = response.headers().clone();
         strip_hop_by_hop_response_headers(&mut response_headers);
         response_headers.remove(http::header::CONTENT_LENGTH);
@@ -5159,6 +5164,53 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
         let resp = super::handle_codex_late_arguments_repair(upstream, &ctx, &state, None)
             .await
             .expect("compressed SSE passthrough");
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let out = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(out, gzip_bytes);
+    }
+
+    #[tokio::test]
+    async fn codex_responses_namespace_restore_bypasses_compressed_sse_streams() {
+        use crate::database::Database;
+        use crate::proxy::handler_context::tests::usage_context;
+        use crate::proxy::hyper_client::ProxyResponse;
+        use crate::proxy::response_processor::tests::build_state;
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use bytes::Bytes;
+        use std::sync::Arc;
+
+        let db = Arc::new(Database::memory().unwrap());
+        let state = build_state(db.clone());
+        let ctx = usage_context(&db, "codex", false).await;
+
+        let gzip_bytes = Bytes::from_static(&[0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let upstream = ProxyResponse::buffered(StatusCode::OK, headers, gzip_bytes.clone());
+
+        let resp = super::handle_codex_responses_namespace_restore(
+            upstream,
+            &ctx,
+            &state,
+            None,
+            Default::default(),
+        )
+        .await
+        .expect("compressed SSE passthrough");
         assert_eq!(
             resp.headers()
                 .get(http::header::CONTENT_ENCODING)

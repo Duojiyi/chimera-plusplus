@@ -115,116 +115,8 @@ use tauri::RunEvent;
 use tauri::{Emitter, Manager};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
-// Cache only E_INVALIDARG for our fixed, well-formed attribute/value pairs:
-// older Windows versions do not implement every DWM attribute. Other failures
-// (including transient composition/handle errors) must remain visible/retryable.
-#[cfg(any(target_os = "windows", test))]
-fn apply_supported_dwm_attribute(
-    unsupported: &std::sync::Mutex<bool>,
-    name: &str,
-    apply: impl FnOnce() -> i32,
-) {
-    let mut unsupported = unsupported.lock().unwrap_or_else(|e| e.into_inner());
-    if *unsupported {
-        return;
-    }
-    let result = apply();
-    if result == -2147024809 {
-        *unsupported = true;
-        log::debug!("Windows DWM 属性不受支持，停止重试 {name}: HRESULT={result}");
-    } else if result < 0 {
-        log::warn!("Windows DWM {name}失败: HRESULT={result}");
-    }
-}
-
 #[cfg(target_os = "windows")]
-fn apply_windows_rounded_corners(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    };
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-
-    let Ok(hwnd) = window.hwnd() else {
-        log::warn!("无法取得主窗口句柄，未应用 Windows 圆角");
-        return;
-    };
-    let preference = DWMWCP_ROUND;
-    static CORNER_UNSUPPORTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    apply_supported_dwm_attribute(&CORNER_UNSUPPORTED, "圆角设置", || unsafe {
-        DwmSetWindowAttribute(
-            hwnd.0 as _,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&preference as *const i32).cast(),
-            std::mem::size_of_val(&preference) as u32,
-        )
-    });
-
-    // A transparent borderless window otherwise keeps DWM's non-client drop
-    // shadow even when Tauri's `shadow` option is disabled. The window region
-    // below owns the visible rounded outline, so non-client rendering is not
-    // needed and would only add a dark halo outside the app surface.
-    let nc_rendering_policy = DWMNCRP_DISABLED;
-    static NC_UNSUPPORTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    apply_supported_dwm_attribute(&NC_UNSUPPORTED, "关闭非客户区渲染", || unsafe {
-        DwmSetWindowAttribute(
-            hwnd.0 as _,
-            DWMWA_NCRENDERING_POLICY as u32,
-            (&nc_rendering_policy as *const i32).cast(),
-            std::mem::size_of_val(&nc_rendering_policy) as u32,
-        )
-    });
-
-    let border_color = DWMWA_COLOR_NONE;
-    static BORDER_UNSUPPORTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    apply_supported_dwm_attribute(&BORDER_UNSUPPORTED, "关闭强调边框", || unsafe {
-        DwmSetWindowAttribute(
-            hwnd.0 as _,
-            DWMWA_BORDER_COLOR as u32,
-            (&border_color as *const u32).cast(),
-            std::mem::size_of_val(&border_color) as u32,
-        )
-    });
-
-    // Let Tauri keep the native resize/minimize/maximize capabilities.
-    // A maximized window must fill its work area without rounded clipping.
-    if window.is_maximized().unwrap_or(false) {
-        unsafe { SetWindowRgn(hwnd.0 as _, std::ptr::null_mut(), 1) };
-        return;
-    }
-
-    // Windows 10 and some borderless/transparent window configurations ignore
-    // DWMWA_WINDOW_CORNER_PREFERENCE. A real window region keeps the portable
-    // build rounded on those systems as well, and is recalculated on resize.
-    let Ok(size) = window.outer_size() else {
-        log::warn!("无法取得主窗口尺寸，未应用 Windows 兼容圆角");
-        return;
-    };
-    let scale_factor = window.scale_factor().unwrap_or(1.0);
-    let diameter = (32.0 * scale_factor).round().max(1.0) as i32;
-    // GDI excludes the right/bottom bounds. Keep the region aligned with the
-    // actual viewport; adding a pixel shifts the bottom/right corner arcs.
-    let region = unsafe {
-        CreateRoundRectRgn(
-            0,
-            0,
-            size.width as i32,
-            size.height as i32,
-            diameter,
-            diameter,
-        )
-    };
-    if region.is_null() {
-        log::warn!("创建 Windows 兼容圆角区域失败");
-        return;
-    }
-
-    // SetWindowRgn owns the region after success; only delete it on failure.
-    if unsafe { SetWindowRgn(hwnd.0 as _, region, 1) } == 0 {
-        unsafe { DeleteObject(region as _) };
-        log::warn!("应用 Windows 兼容圆角区域失败");
-    }
-}
+use window_fit::apply_windows_rounded_corners;
 
 #[cfg(target_os = "windows")]
 fn set_windows_app_user_model_id(app: &tauri::AppHandle) {
@@ -2311,6 +2203,7 @@ pub fn run() {
                 ExitRequestAction::DeferToTauriRestart => {
                     codex_accounts::login::shutdown();
                     claude_accounts::code::browser_login::cleanup_on_exit();
+                    services::provider::flush_claude_tombstones();
                     log::info!("收到重启请求 (code={code:?})，交由 Tauri 默认重启流程 re-exec");
                     return;
                 }
@@ -2892,6 +2785,7 @@ pub fn destroy_single_instance_lock(app_handle: &tauri::AppHandle) {
 /// `run_item_main_thread` 代理，跨线程安全（见 `remove_tray_icon_before_exit`）。
 pub fn restart_process(app_handle: &tauri::AppHandle) -> ! {
     codex_accounts::login::shutdown();
+    services::provider::flush_claude_tombstones();
     remove_tray_icon_before_exit(app_handle);
     destroy_single_instance_lock(app_handle);
     tauri::process::restart(&app_handle.env());
@@ -3130,7 +3024,7 @@ mod tests {",
 
 #[cfg(test)]
 mod dwm_attribute_tests {
-    use super::apply_supported_dwm_attribute;
+    use super::window_fit::apply_supported_dwm_attribute;
     use std::sync::Mutex;
 
     #[test]

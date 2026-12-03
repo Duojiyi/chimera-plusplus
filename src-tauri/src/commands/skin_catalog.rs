@@ -237,24 +237,90 @@ async fn fetch_catalog() -> Result<Vec<CatalogSkin>, String> {
     parse_catalog(&text)
 }
 
+fn catalog_skin_from_local_theme(
+    theme: codex_theme_engine::theme::ThemeSummary,
+    active: Option<&str>,
+) -> CatalogSkin {
+    let applied = active == Some(theme.id.as_str());
+    let name = if theme.name.trim().is_empty() {
+        theme.id.clone()
+    } else {
+        theme.name
+    };
+    let version = theme
+        .meta
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("0.0.0")
+        .to_string();
+    CatalogSkin {
+        id: theme.id,
+        name,
+        description: theme.description,
+        version,
+        author: theme.meta.author.unwrap_or_default(),
+        appearance: theme.meta.appearance,
+        license: theme.meta.license,
+        category: None,
+        codex_verified: theme.meta.codex_verified,
+        bytes: 0,
+        sha256: String::new(),
+        pack: String::new(),
+        preview: String::new(),
+        installed: true,
+        applied,
+        platform_supported: cfg!(target_os = "windows"),
+    }
+}
+
+fn merge_catalog_with_local_themes(
+    catalog_result: Result<Vec<CatalogSkin>, String>,
+    local_themes: Vec<codex_theme_engine::theme::ThemeSummary>,
+    active: Option<&str>,
+) -> Result<Vec<CatalogSkin>, String> {
+    let mut skins = match catalog_result {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            if local_themes.is_empty() {
+                return Err(error);
+            }
+            log::warn!("皮肤目录拉取失败，回退显示本地已安装皮肤: {error}");
+            Vec::new()
+        }
+    };
+
+    let local_ids: std::collections::HashSet<&str> =
+        local_themes.iter().map(|theme| theme.id.as_str()).collect();
+    let mut catalog_ids = std::collections::HashSet::with_capacity(skins.len());
+    for skin in &mut skins {
+        skin.installed = local_ids.contains(skin.id.as_str());
+        skin.applied = active == Some(skin.id.as_str());
+        skin.platform_supported = cfg!(target_os = "windows");
+        catalog_ids.insert(skin.id.clone());
+    }
+
+    for theme in local_themes {
+        if !catalog_ids.contains(&theme.id) {
+            skins.push(catalog_skin_from_local_theme(theme, active));
+        }
+    }
+
+    Ok(skins)
+}
+
 /// Fetch the online skin marketplace and annotate local installation state.
 #[tauri::command]
 pub async fn list_skin_catalog() -> Result<Vec<CatalogSkin>, String> {
     let root = themes_root();
     let active = active_id();
-    // 先经应用内客户端抓取目录，再在阻塞线程上枚举本地主题。
-    let mut catalog = fetch_catalog().await?;
+    // 先经应用内客户端抓取目录，再在阻塞线程上枚举本地主题并与在线目录合并。
+    // 若离线或镜像不可达但本地已有皮肤，则返回本地已安装皮肤以便继续查看与应用。
+    let catalog_result = fetch_catalog().await;
     tauri::async_runtime::spawn_blocking(move || {
-        let installed = codex_theme_engine::theme::list_themes(&root)
-            .into_iter()
-            .map(|theme| theme.id)
-            .collect::<std::collections::HashSet<_>>();
-        for skin in &mut catalog {
-            skin.installed = installed.contains(&skin.id);
-            skin.applied = active.as_deref() == Some(skin.id.as_str());
-            skin.platform_supported = cfg!(target_os = "windows");
-        }
-        Ok(catalog)
+        let local_themes = codex_theme_engine::theme::list_themes(&root);
+        merge_catalog_with_local_themes(catalog_result, local_themes, active.as_deref())
     })
     .await
     .map_err(|error| format!("读取皮肤目录的任务被中断：{error}"))?
@@ -625,5 +691,105 @@ mod tests {
             );
         }
         assert!(!source.contains("detect_managed_codex("));
+    }
+
+    #[test]
+    fn merge_catalog_includes_custom_local_skins_and_falls_back_offline() {
+        use codex_theme_engine::theme::{ThemeMeta, ThemeSummary};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let catalog_skin = super::CatalogSkin {
+            id: "aurora".to_string(),
+            name: "Aurora".to_string(),
+            description: "Online skin".to_string(),
+            version: "1.0.0".to_string(),
+            author: "Catalog".to_string(),
+            appearance: Some("dark".to_string()),
+            license: Some("MIT".to_string()),
+            category: Some("minimal".to_string()),
+            codex_verified: Some("0.157".to_string()),
+            bytes: 1024,
+            sha256: "a".repeat(64),
+            pack: "packs/aurora.codexskin".to_string(),
+            preview: "previews/aurora.png".to_string(),
+            installed: false,
+            applied: false,
+            platform_supported: true,
+        };
+        let local_catalog_theme = ThemeSummary {
+            id: "aurora".to_string(),
+            name: "Aurora Local".to_string(),
+            description: "Local copy".to_string(),
+            dir: PathBuf::from("/tmp/aurora"),
+            has_native_theme: true,
+            colors: BTreeMap::new(),
+            preview: None,
+            meta: ThemeMeta {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        };
+        let local_custom_theme = ThemeSummary {
+            id: "my-custom-skin".to_string(),
+            name: "My Custom Skin".to_string(),
+            description: "Imported locally".to_string(),
+            dir: PathBuf::from("/tmp/my-custom-skin"),
+            has_native_theme: false,
+            colors: BTreeMap::new(),
+            preview: None,
+            meta: ThemeMeta {
+                version: Some("2.1.0".to_string()),
+                author: Some("Local Author".to_string()),
+                appearance: Some("light".to_string()),
+                license: Some("MIT".to_string()),
+                ..Default::default()
+            },
+        };
+
+        // 1. Online catalog + custom local skin: catalog skin marked installed, custom skin appended.
+        let merged = super::merge_catalog_with_local_themes(
+            Ok(vec![catalog_skin.clone()]),
+            vec![local_catalog_theme.clone(), local_custom_theme.clone()],
+            Some("my-custom-skin"),
+        )
+        .expect("merged list");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "aurora");
+        assert!(merged[0].installed);
+        assert!(!merged[0].applied);
+        assert_eq!(merged[0].preview, "previews/aurora.png");
+        assert_eq!(merged[1].id, "my-custom-skin");
+        assert_eq!(merged[1].name, "My Custom Skin");
+        assert_eq!(merged[1].version, "2.1.0");
+        assert_eq!(merged[1].author, "Local Author");
+        assert_eq!(merged[1].preview, "");
+        assert!(merged[1].installed);
+        assert!(merged[1].applied);
+
+        // 2. Offline catalog failure with local themes installed returns the local skins instead of erroring.
+        let offline = super::merge_catalog_with_local_themes(
+            Err("无法读取皮肤目录：网络不可用".to_string()),
+            vec![local_catalog_theme, local_custom_theme],
+            Some("aurora"),
+        )
+        .expect("offline fallback returns installed themes");
+        assert_eq!(offline.len(), 2);
+        assert_eq!(offline[0].id, "aurora");
+        assert!(offline[0].installed);
+        assert!(offline[0].applied);
+        assert_eq!(offline[0].preview, "");
+        assert_eq!(offline[1].id, "my-custom-skin");
+        assert!(offline[1].installed);
+        assert!(!offline[1].applied);
+
+        // 3. Offline catalog failure with no local skins propagates the fetch error.
+        let err = super::merge_catalog_with_local_themes(
+            Err("无法读取皮肤目录：网络不可用".to_string()),
+            Vec::new(),
+            None,
+        )
+        .expect_err("offline with no local themes must return fetch error");
+        assert!(err.contains("网络不可用"), "{err}");
     }
 }

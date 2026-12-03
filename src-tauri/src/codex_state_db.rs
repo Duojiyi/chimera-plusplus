@@ -76,7 +76,7 @@ pub(crate) fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<Pa
     // Codex lets SQLite state move away from CODEX_HOME; config takes precedence.
     if let Some(sqlite_home) = sqlite_home_from_codex_config(config_dir, config_text) {
         push_unique_path(&mut homes, sqlite_home);
-    } else if let Some(sqlite_home) = sqlite_home_from_env() {
+    } else if let Some(sqlite_home) = sqlite_home_from_env(config_dir) {
         push_unique_path(&mut homes, sqlite_home);
     }
     homes
@@ -189,13 +189,18 @@ pub(crate) fn log_dir_from_codex_config(config_dir: &Path, config_text: &str) ->
     })
 }
 
-fn sqlite_home_from_env() -> Option<PathBuf> {
+fn sqlite_home_from_env(config_dir: &Path) -> Option<PathBuf> {
     let raw = std::env::var(CODEX_SQLITE_HOME_ENV).ok()?;
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    Some(resolve_user_path(raw))
+    let path = resolve_user_path(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    })
 }
 
 fn resolve_user_path(raw: &str) -> PathBuf {
@@ -296,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn runtime_db_homes_include_log_dir_without_affecting_state_db_paths() {
         let temp = tempdir().expect("tempdir");
         let sqlite_home = temp.path().join("sqlite-home");
@@ -356,6 +362,44 @@ mod tests {
                     .join("nested/sqlite")
                     .join(CODEX_STATE_DB_FILENAME),
             ]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn relative_env_sqlite_home_resolves_against_config_dir() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var(CODEX_SQLITE_HOME_ENV, prev),
+                    None => std::env::remove_var(CODEX_SQLITE_HOME_ENV),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os(CODEX_SQLITE_HOME_ENV));
+
+        let temp = tempdir().expect("tempdir");
+        std::env::set_var(CODEX_SQLITE_HOME_ENV, "env-sqlite/db");
+        assert_eq!(
+            codex_sqlite_homes(temp.path(), ""),
+            vec![temp.path().to_path_buf(), temp.path().join("env-sqlite/db")]
+        );
+        assert_eq!(
+            codex_state_db_paths(temp.path(), ""),
+            vec![
+                temp.path().join(CODEX_STATE_DB_FILENAME),
+                temp.path()
+                    .join("env-sqlite/db")
+                    .join(CODEX_STATE_DB_FILENAME),
+            ]
+        );
+
+        let abs = temp.path().join("abs-sqlite");
+        std::env::set_var(CODEX_SQLITE_HOME_ENV, &abs);
+        assert_eq!(
+            codex_sqlite_homes(temp.path(), ""),
+            vec![temp.path().to_path_buf(), abs]
         );
     }
 }

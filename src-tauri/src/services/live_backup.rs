@@ -541,28 +541,53 @@ pub fn restore_backup(
         None
     };
 
-    let codex_config_path = crate::codex_config::get_codex_config_path();
-    let mut changeset = Changeset::new();
-    for (target, bytes) in planned {
-        let snapshot = FileSnapshot::read(&target).map_err(AppError::from)?;
-        if *app == AppType::Codex && target == codex_config_path {
-            let absent = bytes.is_none();
-            let bytes = keep_user_codex_model(snapshot.contents(), bytes.unwrap_or_default())?;
-            if absent && bytes.is_empty() {
-                changeset.delete(snapshot).map_err(AppError::from)?;
-            } else {
-                crate::codex_live_write::plan_restored_config(&mut changeset, snapshot, &bytes)?;
+    let (pre_restore, applied) = if *app == AppType::Claude {
+        let claude_settings_path = crate::config::get_claude_settings_path();
+        super::provider::with_claude_settings_lock_and_invalidate(&claude_settings_path, || {
+            let mut changeset = Changeset::new();
+            for (target, bytes) in planned {
+                let snapshot = FileSnapshot::read(&target).map_err(AppError::from)?;
+                if let Some(bytes) = bytes {
+                    changeset.write(snapshot, bytes).map_err(AppError::from)?;
+                } else {
+                    changeset.delete(snapshot).map_err(AppError::from)?;
+                }
             }
-        } else if let Some(bytes) = bytes {
-            changeset.write(snapshot, bytes).map_err(AppError::from)?;
-        } else {
-            changeset.delete(snapshot).map_err(AppError::from)?;
+            // Finish every validation before creating a backup, whose retention pass
+            // can remove old history even when the restore itself would be rejected.
+            let pre_restore = create_backup(&state.db, app, LiveBackupReason::PreRestore)?;
+            let applied = changeset.commit().map_err(AppError::from)?;
+            Ok((pre_restore, applied))
+        })?
+    } else {
+        let codex_config_path = crate::codex_config::get_codex_config_path();
+        let mut changeset = Changeset::new();
+        for (target, bytes) in planned {
+            let snapshot = FileSnapshot::read(&target).map_err(AppError::from)?;
+            if *app == AppType::Codex && target == codex_config_path {
+                let absent = bytes.is_none();
+                let bytes = keep_user_codex_model(snapshot.contents(), bytes.unwrap_or_default())?;
+                if absent && bytes.is_empty() {
+                    changeset.delete(snapshot).map_err(AppError::from)?;
+                } else {
+                    crate::codex_live_write::plan_restored_config(
+                        &mut changeset,
+                        snapshot,
+                        &bytes,
+                    )?;
+                }
+            } else if let Some(bytes) = bytes {
+                changeset.write(snapshot, bytes).map_err(AppError::from)?;
+            } else {
+                changeset.delete(snapshot).map_err(AppError::from)?;
+            }
         }
-    }
-    // Finish every validation before creating a backup, whose retention pass
-    // can remove old history even when the restore itself would be rejected.
-    let pre_restore = create_backup(&state.db, app, LiveBackupReason::PreRestore)?;
-    let applied = changeset.commit().map_err(AppError::from)?;
+        // Finish every validation before creating a backup, whose retention pass
+        // can remove old history even when the restore itself would be rejected.
+        let pre_restore = create_backup(&state.db, app, LiveBackupReason::PreRestore)?;
+        let applied = changeset.commit().map_err(AppError::from)?;
+        (pre_restore, applied)
+    };
 
     if let Some((before, next)) = prompt_reconciliation {
         if let Err(error) = state.db.commit_codex_prompts(&before, &next, true) {
@@ -1202,5 +1227,54 @@ model_instructions_file = "chimera/instructions/also-missing.md"
                 assert!(!files.is_empty(), "{app:?} declares no live files");
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn claude_restore_backup_coordinates_with_claude_settings_lock_and_cancels_tombstones() {
+        let _home = TempHome::new();
+        super::super::provider::flush_claude_tombstones();
+        let state = state();
+        let settings_path = crate::config::get_claude_settings_path();
+
+        // Back up a Claude settings file that intentionally has an empty-string value
+        // on a hot-unsettable env key so a stale tombstone sweep would strip it if not cancelled.
+        write(
+            &settings_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://restored.example","ANTHROPIC_AUTH_TOKEN":""}}"#,
+        );
+        let backup = create_backup(&state.db, &AppType::Claude, LiveBackupReason::Manual)
+            .unwrap()
+            .unwrap();
+
+        // Simulate switching away from a populated third-party provider to an empty env,
+        // leaving "" tombstones and queuing a tombstone sweep for ANTHROPIC_AUTH_TOKEN.
+        write(
+            &settings_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://other.example","ANTHROPIC_AUTH_TOKEN":"sk-live"}}"#,
+        );
+        super::super::provider::write_claude_provider_settings(&serde_json::json!({ "env": {} }))
+            .expect("switch to empty env");
+
+        let gen_before = super::super::provider::claude_live_write_generation();
+        restore_backup(&state, &AppType::Claude, &backup.id).expect("restore claude backup");
+        let gen_after = super::super::provider::claude_live_write_generation();
+        assert!(
+            gen_after > gen_before,
+            "Claude restore_backup must bump CLAUDE_LIVE_WRITES"
+        );
+
+        // Flushing any remaining tombstone sweeps must not alter the restored settings.
+        super::super::provider::flush_claude_tombstones();
+        let live: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            live["env"]["ANTHROPIC_BASE_URL"],
+            "https://restored.example"
+        );
+        assert_eq!(
+            live["env"]["ANTHROPIC_AUTH_TOKEN"], "",
+            "restore_backup must cancel earlier tombstone sweeps so restored keys stay intact"
+        );
     }
 }

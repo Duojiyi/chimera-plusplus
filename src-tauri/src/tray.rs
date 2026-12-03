@@ -47,16 +47,16 @@ const TIER_LABEL_GROUPS: &[(&str, &[&str])] = &[
     ("h", H_TIER_NAMES),
     ("w", W_TIER_NAMES),
     ("m", M_TIER_NAMES),
-    ("月总", KIMI_MONTHLY_TOTAL_TIER_NAMES),
-    ("月编", KIMI_MONTHLY_CODE_TIER_NAMES),
+    ("mt", KIMI_MONTHLY_TOTAL_TIER_NAMES),
+    ("mc", KIMI_MONTHLY_CODE_TIER_NAMES),
     ("p", GEMINI_PRO_TIER_NAMES),
     ("f", GEMINI_FLASH_TIER_NAMES),
     ("l", GEMINI_FLASH_LITE_TIER_NAMES),
-    ("G5时", AGY_GEMINI_FIVE_HOUR_TIER_NAMES),
-    ("G周", AGY_GEMINI_WEEKLY_TIER_NAMES),
-    ("Argon周", AGY_GEMINI_ARGON_WEEKLY_TIER_NAMES),
-    ("三方5时", AGY_THIRD_PARTY_FIVE_HOUR_TIER_NAMES),
-    ("三方周", AGY_THIRD_PARTY_WEEKLY_TIER_NAMES),
+    ("g5h", AGY_GEMINI_FIVE_HOUR_TIER_NAMES),
+    ("gw", AGY_GEMINI_WEEKLY_TIER_NAMES),
+    ("aw", AGY_GEMINI_ARGON_WEEKLY_TIER_NAMES),
+    ("3p5h", AGY_THIRD_PARTY_FIVE_HOUR_TIER_NAMES),
+    ("3pw", AGY_THIRD_PARTY_WEEKLY_TIER_NAMES),
 ];
 
 /// 每个 app 分区的子菜单句柄，用于 usage 更新时就地改 label 而非整菜单重建。
@@ -1780,7 +1780,7 @@ mod tests {
             agy_summary.starts_with("\u{1F534}"),
             "expected red emoji in {agy_summary}"
         );
-        for expected in ["G5时12%", "G周34%", "Argon周56%", "三方5时72%", "三方周91%"] {
+        for expected in ["g5h12%", "gw34%", "aw56%", "3p5h72%", "3pw91%"] {
             assert!(
                 agy_summary.contains(expected),
                 "expected {expected} in {agy_summary}"
@@ -1804,12 +1804,12 @@ mod tests {
             "expected orange emoji in {kimi_summary}"
         );
         assert!(
-            kimi_summary.contains("月总42%"),
-            "expected 月总42% in {kimi_summary}"
+            kimi_summary.contains("mt42%"),
+            "expected mt42% in {kimi_summary}"
         );
         assert!(
-            kimi_summary.contains("月编75%"),
-            "expected 月编75% in {kimi_summary}"
+            kimi_summary.contains("mc75%"),
+            "expected mc75% in {kimi_summary}"
         );
         assert!(
             !kimi_summary.contains("kimi_monthly_"),

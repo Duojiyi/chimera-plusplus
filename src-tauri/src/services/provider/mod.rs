@@ -41,7 +41,8 @@ pub(crate) use live::{
     sync_current_provider_for_app_to_live, write_live_with_common_config, LiveSnapshot,
 };
 pub(crate) use live::{
-    flush_claude_tombstones, sanitize_claude_settings_for_live, write_claude_provider_settings,
+    flush_claude_tombstones, sanitize_claude_settings_for_live,
+    with_claude_settings_lock_and_invalidate, write_claude_provider_settings,
     write_claude_settings_coordinated,
 };
 

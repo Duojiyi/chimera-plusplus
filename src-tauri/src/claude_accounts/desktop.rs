@@ -179,10 +179,27 @@ fn sweep_deleted(root: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 == 0o700 {
+        return;
+    }
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+        log::warn!("收紧账号目录权限失败 {}: {error}", path.display());
+    }
+}
+
 pub(crate) fn create_in(root: &Path, name: &str) -> Result<DesktopProfileDto, AppError> {
     let name = normalize_account_name(name)?;
     let _guard = PROFILES_LOCK.lock()?;
     fs::create_dir_all(root).map_err(|error| AppError::io(root, error))?;
+    #[cfg(unix)]
+    restrict_dir_permissions(root);
     sweep_deleted(root);
     if list_in(root)?.len() >= MAX_PROFILES {
         return Err(AppError::InvalidInput(format!(
@@ -194,13 +211,18 @@ pub(crate) fn create_in(root: &Path, name: &str) -> Result<DesktopProfileDto, Ap
         let dir = profile_dir(root, &id)?;
         match fs::create_dir(&dir) {
             Ok(()) => {
+                #[cfg(unix)]
+                restrict_dir_permissions(&dir);
                 let record = ProfileRecord {
                     name,
                     created_at: chrono::Utc::now().to_rfc3339(),
                 };
-                let populated = fs::create_dir(dir.join(USER_DATA_DIR))
+                let user_data = dir.join(USER_DATA_DIR);
+                let populated = fs::create_dir(&user_data)
                     .map_err(|error| AppError::io(&dir, error))
                     .and_then(|()| {
+                        #[cfg(unix)]
+                        restrict_dir_permissions(&user_data);
                         crate::config::write_json_file(&dir.join(PROFILE_FILE), &record)
                     });
                 if let Err(error) = populated {
@@ -760,5 +782,28 @@ mod tests {
                 .contains("未检测到")
         );
         assert!(launch_in(&root, "missing", Some(&exe), None, || false, |_| Ok(())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_profile_directories_are_restricted_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().join(PROFILES_DIR);
+        let profile = create_in(&root, "私密号").unwrap();
+        let dir = root.join(&profile.id);
+        let user_data = dir.join(USER_DATA_DIR);
+
+        for path in [&root, &dir, &user_data] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0o700 on {}, got {:o}",
+                path.display(),
+                mode
+            );
+        }
     }
 }
