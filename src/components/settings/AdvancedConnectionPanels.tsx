@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { settingsApi } from "@/lib/api/settings";
 import { GlobalProxySettings } from "@/components/settings/GlobalProxySettings";
 import { useGlobalProxyUrl } from "@/hooks/useGlobalProxy";
 import { AutoFailoverConfigPanel } from "@/components/proxy/AutoFailoverConfigPanel";
@@ -20,7 +22,61 @@ export function OutboundProxyPanel() {
   return (
     <>
       <GlobalProxySettings />
+      <CodexUpdateProxyPreference />
     </>
+  );
+}
+
+function CodexUpdateProxyPreference() {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const key = ["codexUpdateNetworkPreference"] as const;
+  const preference = useQuery({
+    queryKey: key,
+    queryFn: async () =>
+      (await settingsApi.get()).codexAllowDirectFallback ?? false,
+    retry: false,
+  });
+  const save = useMutation({
+    mutationFn: (enabled: boolean) =>
+      settingsApi.patchPreferences({ codexAllowDirectFallback: enabled }),
+    onSuccess: (updated) => {
+      client.setQueryData(key, updated.codexAllowDirectFallback ?? false);
+    },
+  });
+  if (preference.isLoading) return null;
+  if (preference.isError)
+    return (
+      <div role="alert" className="text-sm">
+        {t("settings.codexUpdateProxyLoadError")}{" "}
+        <button type="button" onClick={() => void preference.refetch()}>
+          {t("common.refresh")}
+        </button>
+      </div>
+    );
+  return (
+    <div className="space-y-2 rounded-lg border p-3 text-sm">
+      <label className="flex items-start gap-2">
+        <input
+          type="checkbox"
+          className="mt-1"
+          checked={preference.data ?? false}
+          disabled={save.isPending || preference.isFetching}
+          aria-describedby="codex-update-direct-fallback-hint"
+          onChange={(event) => save.mutate(event.currentTarget.checked)}
+        />
+        {t("settings.codexUpdateDirectFallback")}
+      </label>
+      <p
+        id="codex-update-direct-fallback-hint"
+        className="text-muted-foreground"
+      >
+        {t("settings.codexUpdateDirectFallbackHint")}
+      </p>
+      {save.isError && (
+        <p role="alert">{t("settings.codexUpdateProxySaveError")}</p>
+      )}
+    </div>
   );
 }
 

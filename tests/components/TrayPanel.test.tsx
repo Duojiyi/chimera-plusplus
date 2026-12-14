@@ -114,6 +114,56 @@ describe("TrayPanel", () => {
     await waitFor(() => expect(spare).toHaveAttribute("aria-current", "true"));
   });
 
+  it("does not claim success when the route has a warning, even after losing focus", async () => {
+    const warning = "当前 Codex 配置档会覆盖线路设置，请检查实际路由。";
+    let selected = "first";
+    commands.mockImplementation(async (command) => {
+      if (command === "get_tray_panel") return snapshot(selected);
+      if (command === "switch_tray_line") {
+        selected = "next";
+        return warning;
+      }
+      throw new Error(`Unexpected command ${command}`);
+    });
+    render(<TrayPanel />);
+    const line = await screen.findByRole("button", { name: /备用线路/ });
+    await userEvent.click(line);
+    expect(await screen.findByText(warning)).toHaveClass("is-warning");
+    expect(screen.queryByText(/已切换/)).not.toBeInTheDocument();
+    act(() => window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(line).toHaveAttribute("aria-current", "true"));
+    expect(screen.getByRole("status")).toHaveTextContent(warning);
+    expect(screen.getByRole("status")).toHaveAttribute("tabindex", "0");
+  });
+
+  it("allows the close button during a slow switch without duplicating the action", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    commands.mockImplementation(async (command) => {
+      if (command === "get_tray_panel") return snapshot("first");
+      if (command === "switch_tray_line") return pending;
+      if (command === "tray_panel_action") return;
+      throw new Error(`Unexpected command ${command}`);
+    });
+    render(<TrayPanel />);
+    const line = await screen.findByRole("button", { name: /备用线路/ });
+    await userEvent.click(line);
+    expect(line).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "关闭面板" }));
+    expect(commands).toHaveBeenCalledWith("tray_panel_action", {
+      action: "hide",
+    });
+    expect(
+      commands.mock.calls.filter(([name]) => name === "switch_tray_line"),
+    ).toHaveLength(1);
+    await act(async () => {
+      finish();
+      await pending;
+    });
+  });
+
   it("refreshes routes when a tray project finishes applying after the menu closes", async () => {
     let current = "first";
     commands.mockImplementation(async (command) => {

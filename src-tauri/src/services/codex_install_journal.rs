@@ -41,6 +41,9 @@ pub struct InstallJournalEntry {
     /// 破坏性窗口内引擎报告的备份目录（崩溃恢复线索）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    /// Exact managed program root whose engine transition wrote the backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root: Option<String>,
 }
 
 impl InstallJournalEntry {
@@ -62,13 +65,20 @@ impl InstallJournal {
     }
 
     pub fn load(&self) -> Vec<InstallJournalEntry> {
-        let Ok(content) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
-        };
-        serde_json::from_str(&content).unwrap_or_else(|error| {
-            log::warn!("[InstallJournal] 日志文件解析失败，按空日志处理: {error}");
+        self.load_for_write().unwrap_or_else(|error| {
+            log::warn!("[InstallJournal] 无法读取日志，只读视图暂不展示记录: {error}");
             Vec::new()
         })
+    }
+
+    fn load_for_write(&self) -> Result<Vec<InstallJournalEntry>, AppError> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(AppError::io(&self.path, error)),
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Config(format!("无法解析 Codex 安装日志: {error}")))
     }
 
     fn save(&self, entries: &[InstallJournalEntry]) -> Result<(), AppError> {
@@ -96,7 +106,7 @@ impl InstallJournal {
         sha256: Option<&str>,
     ) -> Result<String, AppError> {
         let id = uuid::Uuid::new_v4().to_string();
-        let mut entries = self.load();
+        let mut entries = self.load_for_write()?;
         entries.push(InstallJournalEntry {
             id: id.clone(),
             started_at: Self::now(),
@@ -108,6 +118,7 @@ impl InstallJournal {
             state: "started".to_string(),
             detail: None,
             backup_path: None,
+            target_root: None,
         });
         if entries.len() > MAX_ENTRIES {
             let excess = entries.len() - MAX_ENTRIES;
@@ -123,12 +134,15 @@ impl InstallJournal {
         id: &str,
         apply: impl FnOnce(&mut InstallJournalEntry),
     ) -> Result<(), AppError> {
-        let mut entries = self.load();
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
-            apply(entry);
-            self.save(&entries)?;
-        }
-        Ok(())
+        let mut entries = self.load_for_write()?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| {
+                AppError::Config("Codex 安装日志已缺少当前事务，无法安全记录恢复信息".into())
+            })?;
+        apply(entry);
+        self.save(&entries)
     }
 
     /// 结束一次事务：`completed` / `failed` / `rolled_back`。
@@ -143,7 +157,7 @@ impl InstallJournal {
     /// 启动时调用：把上次进程生命周期内未完结的条目标记为 `interrupted`，
     /// 返回被标记的条目供日志/UI 使用。
     pub fn mark_interrupted(&self) -> Result<Vec<InstallJournalEntry>, AppError> {
-        let mut entries = self.load();
+        let mut entries = self.load_for_write()?;
         let mut interrupted = Vec::new();
         for entry in entries.iter_mut() {
             if entry.is_in_flight() {
@@ -162,6 +176,7 @@ impl InstallJournal {
     pub fn pending_recovery(&self) -> Vec<InstallJournalEntry> {
         self.load()
             .into_iter()
+            .rev()
             .filter(|entry| entry.state == "interrupted")
             .collect()
     }
@@ -233,6 +248,7 @@ mod tests {
 
         let pending = journal.pending_recovery();
         assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, moving);
 
         journal.acknowledge(&started).unwrap();
         assert_eq!(journal.pending_recovery().len(), 1);
@@ -256,14 +272,35 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_journal_degrades_to_empty() {
+    fn journal_cannot_update_a_missing_or_unreadable_transaction() {
         let (dir, journal) = journal();
-        std::fs::write(dir.path().join(JOURNAL_FILENAME), "not json").unwrap();
-        assert!(journal.load().is_empty());
-        // 仍可正常写入新条目
-        journal
-            .begin("v", "portable", "mirror:latest", None)
+        let id = journal
+            .begin("26.1", "portable", "mirror:latest", None)
             .unwrap();
-        assert_eq!(journal.load().len(), 1);
+        let path = dir.path().join(JOURNAL_FILENAME);
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(journal
+            .update(&id, |_| panic!("unreadable record used"))
+            .is_err());
+        assert!(journal
+            .begin("26.2", "portable", "mirror:latest", None)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+        std::fs::remove_file(&path).unwrap();
+        assert!(journal
+            .update(&id, |_| panic!("missing record used"))
+            .is_err());
+    }
+
+    #[test]
+    fn corrupt_journal_is_hidden_from_read_only_views_but_not_overwritten() {
+        let (dir, journal) = journal();
+        let path = dir.path().join(JOURNAL_FILENAME);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(journal.load().is_empty());
+        assert!(journal
+            .begin("v", "portable", "mirror:latest", None)
+            .is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
     }
 }

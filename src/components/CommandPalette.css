@@ -158,6 +158,7 @@
   line-height: 20px;
 }
 .command-palette-empty {
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 32px 16px;
   color: var(--text-3);

@@ -22,6 +22,9 @@ fn merge_settings_for_save(
         .max(incoming.settings_migration_version);
     // This device-local path is changed by the Codex runtime folder selector.
     incoming.codex_external_portable_root = existing.codex_external_portable_root.clone();
+    // A stale settings form may not change opt-in proxy fallback.
+    incoming.codex_allow_direct_fallback = existing.codex_allow_direct_fallback;
+    incoming.codex_portable_root = existing.codex_portable_root.clone();
     match (&mut incoming.webdav_sync, &existing.webdav_sync) {
         // incoming 没有 webdav → 保留现有
         (None, _) => {
@@ -119,6 +122,7 @@ pub struct PreferencesPatch {
     codex_update_source: Option<String>,
     codex_install_mode: Option<String>,
     check_codex_updates_on_start: Option<bool>,
+    codex_allow_direct_fallback: Option<bool>,
     check_provider_status_on_start: Option<bool>,
     show_provider_balance: Option<bool>,
     minimize_to_tray_on_close: Option<bool>,
@@ -142,6 +146,9 @@ impl PreferencesPatch {
         }
         if let Some(value) = self.check_codex_updates_on_start {
             settings.check_codex_updates_on_start = value;
+        }
+        if let Some(value) = self.codex_allow_direct_fallback {
+            settings.codex_allow_direct_fallback = value;
         }
         if let Some(value) = self.check_provider_status_on_start {
             settings.check_provider_status_on_start = value;
@@ -227,8 +234,47 @@ impl ConfigDirectoryPatch {
 }
 
 #[tauri::command]
-pub async fn patch_config_directory(app: String, path: Option<String>) -> Result<bool, String> {
+pub async fn patch_config_directory(
+    state: tauri::State<'_, crate::store::AppState>,
+    app: String,
+    path: Option<String>,
+) -> Result<bool, String> {
     let patch = ConfigDirectoryPatch::new(&app, path)?;
+    if app == "codex" {
+        let guards =
+            super::codex_runtime::lock_codex_data_change(&state, patch.path.as_deref()).await?;
+        if crate::settings::get_settings().codex_config_dir == patch.path {
+            return Ok(true);
+        }
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _guards = guards;
+            let _operation = if cfg!(windows) {
+                let guard = super::codex_runtime::acquire_operation_lock("codex_data_directory")?;
+                let configured = crate::settings::get_settings().codex_portable_root;
+                let root =
+                    super::codex_runtime::portable_root_for_selection(configured.as_deref())?;
+                super::codex_runtime::validate_codex_data_path(&root, patch.path.as_deref())?;
+                if let Some(external) = crate::settings::get_settings().codex_external_portable_root
+                {
+                    super::codex_runtime::validate_codex_data_path(
+                        std::path::Path::new(&external),
+                        patch.path.as_deref(),
+                    )?;
+                }
+                if super::codex_runtime::codex_desktop_is_running()? {
+                    return Err("请完全关闭 Codex 后再切换数据目录。".into());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            crate::settings::mutate_settings(|current| patch.apply(current))
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| "保存 Codex 数据目录时任务中断".to_string())?;
+    }
     crate::settings::mutate_settings(|current| patch.apply(current)).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -461,8 +507,16 @@ fn bounded_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Str
     // 被占用的文件改为下次开机时替换。旧版本更新器不带此参数，由 MSI 模板自身的
     // REBOOT 属性兜底（wix/per-user-main.wxs）。
     // Adapted from farion1231/cc-switch 1ef08d5e
+    // UpdaterExt installs a default hook that clears Tauri's resource table
+    // (including the single-instance mutex and tray) and hides the windows
+    // BEFORE ShellExecuteW, which can still fail. Replace it, don't chain it.
+    // Our Windows install path already performs reversible cleanup. On
+    // successful handoff, the plugin immediately exits and Windows closes
+    // the non-inheritable mutex handle before the installed app relaunches.
     #[cfg(target_os = "windows")]
-    let builder = builder.installer_arg(WINDOWS_UPDATE_INSTALLER_ARG);
+    let builder = builder
+        .installer_arg(WINDOWS_UPDATE_INSTALLER_ARG)
+        .on_before_exit(|| {});
     builder
         .timeout(UPDATE_CHECK_TIMEOUT)
         .configure_client(|client| {
@@ -700,8 +754,9 @@ pub async fn install_update_and_restart(
         // 因此清理只能放在 install 前执行，且必须显式移除托盘图标。
         crate::save_window_state_before_exit(&app);
         crate::cleanup_before_exit(&app).await;
+        // Keep the single-instance resource alive through all fallible steps,
+        // including installer extraction and shell dispatch (see bounded_updater).
         crate::remove_tray_icon_before_exit(&app);
-        crate::destroy_single_instance_lock(&app);
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         // With REBOOT=ReallySuppress a file in use is replaced only at the
         // next Windows restart while the installer relaunches the old app;
@@ -942,7 +997,6 @@ mod update_tests {
             "save_window_state_before_exit(",
             "cleanup_before_exit(",
             "remove_tray_icon_before_exit(",
-            "destroy_single_instance_lock(",
             ".install(bytes)",
             "restart_process(",
         ] {
@@ -957,6 +1011,39 @@ mod update_tests {
         assert!(refusal.contains("return Err(message);"));
         assert!(body.contains("UPDATE_DOWNLOAD_TIMEOUT"));
         assert!(body.contains("bounded_updater(&app)?"));
+    }
+
+    #[test]
+    fn windows_update_does_not_release_single_instance_before_fallible_shell_dispatch() {
+        // Both routes must stay disabled: the explicit unlock and the
+        // updater plugin's default before-exit resource-table cleanup.
+        let source = include_str!("settings.rs");
+        let builder = source
+            .split("fn bounded_updater(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("bounded_updater body");
+        assert!(builder.contains(".on_before_exit(|| {})"));
+        let install = source
+            .split("pub async fn install_update_and_restart(")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(not(target_os = \"windows\"))]").next())
+            .expect("Windows installation path");
+        assert!(install.contains("bounded_updater(&app)?"));
+        assert!(!install.contains("destroy_single_instance_lock("));
+        assert!(!install.contains(".cleanup_before_exit("));
+        let recovery = install
+            .split("update.install(bytes).map_err(")
+            .nth(1)
+            .expect("installer error recovery");
+        for required in [
+            "clear_pending_update()",
+            "resume_after_failed_shutdown()",
+            "take_window_on_next_start(&app)",
+            "tray.set_visible(true)",
+        ] {
+            assert!(recovery.contains(required), "missing recovery: {required}");
+        }
     }
 
     #[test]
@@ -998,18 +1085,41 @@ pub async fn set_app_config_dir_override(
     app: AppHandle,
     path: Option<String>,
 ) -> Result<bool, String> {
-    // Chimera++'s own data must not live inside Codex's data directory.
-    if let Some(raw) = path.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = if cfg!(windows) {
+            Some(super::codex_runtime::acquire_operation_lock(
+                "app_data_directory",
+            )?)
+        } else {
+            None
+        };
+        let raw = path.as_deref().map(str::trim).filter(|raw| !raw.is_empty());
+        let candidate = raw.map(crate::app_store::resolve_path).unwrap_or_else(|| {
+            crate::config::get_home_dir().join(crate::product_policy::PRODUCT_DATA_DIR)
+        });
         let codex_home = crate::codex_config::get_codex_config_dir();
         let codex_canonical = codex_home.canonicalize().unwrap_or(codex_home);
-        let candidate = std::path::PathBuf::from(raw);
         let candidate = candidate.canonicalize().unwrap_or(candidate);
+        if cfg!(windows) {
+            let settings = crate::settings::get_settings();
+            let managed = super::codex_runtime::portable_root_for_selection(
+                settings.codex_portable_root.as_deref(),
+            )?;
+            let unchanged_default = raw.is_none()
+                && settings.codex_portable_root.is_none()
+                && crate::app_store::saved_app_config_dir_override(&app).is_none();
+            if !unchanged_default {
+                super::codex_runtime::ensure_separate_codex_paths(&managed, &candidate)?;
+            }
+        }
         if candidate.starts_with(&codex_canonical) {
             return Err("应用数据目录不能放在 Codex 数据目录里。".to_string());
         }
-    }
-    crate::app_store::set_app_config_dir_to_store(&app, path.as_deref())?;
-    Ok(true)
+        crate::app_store::set_app_config_dir_to_store(&app, raw).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "保存应用数据目录时任务中断".to_string())?
 }
 
 /// 设置开机自启
@@ -1030,6 +1140,16 @@ mod tests {
         CodexThirdPartyHistoryProviderBucketMigration, LocalMigrations, S3SyncSettings,
         VisibleAppsCodexOnlyMigration, WebDavSyncSettings,
     };
+
+    #[test]
+    fn stale_full_save_cannot_reset_managed_portable_directory() {
+        let existing = AppSettings {
+            codex_portable_root: Some("D:/Apps/Codex".into()),
+            ..Default::default()
+        };
+        let merged = merge_settings_for_save(AppSettings::default(), &existing);
+        assert_eq!(merged.codex_portable_root, existing.codex_portable_root);
+    }
 
     // In-memory isolation: no HOME changes, settings store, or filesystem writes.
     #[test]
@@ -1197,6 +1317,23 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn codex_direct_fallback_is_opt_in_and_survives_an_unrelated_save() {
+        let mut current = AppSettings::default();
+        let stale = current.clone();
+        assert!(!current.codex_allow_direct_fallback);
+        let opt_in: super::PreferencesPatch =
+            serde_json::from_value(serde_json::json!({ "codexAllowDirectFallback": true }))
+                .unwrap();
+        opt_in.apply(&mut current);
+        assert!(merge_settings_for_save(stale, &current).codex_allow_direct_fallback);
+        let opt_out: super::PreferencesPatch =
+            serde_json::from_value(serde_json::json!({ "codexAllowDirectFallback": false }))
+                .unwrap();
+        opt_out.apply(&mut current);
+        assert!(!current.codex_allow_direct_fallback);
     }
 
     #[test]

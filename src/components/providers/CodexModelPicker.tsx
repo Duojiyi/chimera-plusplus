@@ -116,6 +116,7 @@ export function CodexModelPicker({
 
   // ↑↓ walk the visible models; ↑ from the first one returns to the search.
   const onListKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const buttons = Array.from(
       dialogRef.current?.querySelectorAll<HTMLButtonElement>(
@@ -262,7 +263,12 @@ export function CodexModelPicker({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") event.preventDefault();
+                if (
+                  event.key === "Enter" &&
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229
+                )
+                  event.preventDefault();
               }}
             />
           </label>

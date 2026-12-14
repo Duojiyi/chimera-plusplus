@@ -271,9 +271,14 @@ pub(crate) fn detect_codex_external_portable(
 
 /// Resolve the effective managed portable root. A configured path is never
 /// silently replaced: invalid settings are returned to the caller as an error.
+#[cfg(windows)]
 pub fn resolve_codex_portable_root() -> Result<PathBuf, String> {
-    if let Some(configured) = get_settings().codex_portable_root {
-        return validate_codex_portable_root(&configured).map_err(|error| error.to_string());
+    resolve_codex_portable_root_for(get_settings().codex_portable_root.as_deref())
+}
+
+pub(crate) fn resolve_codex_portable_root_for(configured: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(configured) = configured {
+        return validate_codex_portable_root(configured).map_err(|error| error.to_string());
     }
 
     if let Ok(executable) = std::env::current_exe() {
@@ -779,6 +784,9 @@ pub struct AppSettings {
     /// The backend itself never performs the network request implicitly.
     #[serde(default = "default_true")]
     pub check_codex_updates_on_start: bool,
+    /// Allow a direct retry only if an automatically detected local proxy is offline.
+    #[serde(default)]
+    pub codex_allow_direct_fallback: bool,
     /// Whether the frontend validates the active provider after startup.
     #[serde(default = "default_true")]
     pub check_provider_status_on_start: bool,
@@ -912,6 +920,7 @@ impl Default for AppSettings {
             codex_portable_root: None,
             codex_external_portable_root: None,
             check_codex_updates_on_start: true,
+            codex_allow_direct_fallback: false,
             check_provider_status_on_start: true,
             gemini_config_dir: None,
             grok_config_dir: None,

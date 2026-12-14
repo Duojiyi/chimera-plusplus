@@ -62,6 +62,7 @@ const DialogContent = React.forwardRef<
       zIndex = "base",
       variant = "default",
       overlayClassName,
+      onEscapeKeyDown,
       ...props
     },
     ref,
@@ -92,6 +93,13 @@ const DialogContent = React.forwardRef<
             zIndexMap[zIndex],
             className,
           )}
+          onEscapeKeyDown={(event) => {
+            if (event.isComposing || event.keyCode === 229) {
+              event.preventDefault();
+              return;
+            }
+            onEscapeKeyDown?.(event);
+          }}
           onInteractOutside={(e) => {
             // 防止点击遮罩层关闭对话框
             e.preventDefault();

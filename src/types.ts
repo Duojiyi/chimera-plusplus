@@ -447,6 +447,8 @@ export interface Settings {
   codexPortableRoot?: string;
   /** Check the Codex release channel after Chimera++ starts. */
   checkCodexUpdatesOnStart?: boolean;
+  /** Allow direct update requests only when an automatic local proxy is offline. */
+  codexAllowDirectFallback?: boolean;
   /** Validate the active provider endpoint once after Chimera++ starts. */
   checkProviderStatusOnStart?: boolean;
   // 覆盖 Gemini 配置目录（可选）

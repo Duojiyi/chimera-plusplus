@@ -6,8 +6,96 @@ use super::{lock_conn, to_json_string, Database};
 use crate::app_config::MultiAppConfig;
 use crate::error::AppError;
 use rusqlite::{params, Connection};
+use std::path::Path;
 
 impl Database {
+    /// Import only on first boot. An existing database, including one from
+    /// an older release with an unknown migration history, always wins.
+    pub(crate) fn import_legacy_if_needed(db: &Path, json: &Path) -> Result<bool, AppError> {
+        if db.try_exists().map_err(|e| AppError::io(db, e))? {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(json) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(AppError::io(json, e)),
+            Ok(_) => {}
+        }
+        let config = MultiAppConfig::load_existing(json.to_path_buf(), false)?;
+        Self::publish_legacy(db, |tx| Self::migrate_from_json_tx(tx, &config))?;
+
+        // Never replace an earlier recovery copy. If the file system cannot
+        // hard-link, retaining both the live DB and original JSON is safe.
+        let archive = json.with_extension("json.migrated");
+        if let Err(e) = std::fs::hard_link(json, &archive).and_then(|_| std::fs::remove_file(json))
+        {
+            log::warn!("旧配置归档未完成，已保留原始配置: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Only a closed, complete database may appear under the production
+    /// filename. A failed migration leaves no DB marker to suppress retry.
+    fn publish_legacy(
+        db: &Path,
+        import: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let parent = db
+            .parent()
+            .ok_or_else(|| AppError::Database("数据库路径无效".into()))?;
+        let stage = tempfile::Builder::new()
+            .prefix(".chimera-import-")
+            .tempfile_in(parent)
+            .map_err(|e| AppError::io(parent, e))?
+            .into_temp_path();
+        let mut conn = Connection::open(&stage).map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL;",
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::create_tables_on_conn(&conn)?;
+        Self::apply_schema_migrations_on_conn(&conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        import(&tx)?;
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        conn.close()
+            .map_err(|(_, e)| AppError::Database(e.to_string()))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stage)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| AppError::io(&stage, e))?;
+
+        // A detached journal/WAL may still belong to another DB. Attaching
+        // it to the new database on first open is not safe.
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut name = db.as_os_str().to_owned();
+            name.push(suffix);
+            let path = Path::new(&name);
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AppError::io(path, e)),
+                Ok(_) => {
+                    return Err(AppError::Database(format!(
+                        "存在待恢复的数据库文件: {}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+        stage
+            .persist_noclobber(db)
+            .map_err(|e| AppError::io(db, e.error))?;
+        #[cfg(unix)]
+        if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            // Publication succeeded; never delete or overwrite it on retry.
+            log::warn!("无法同步数据库目录: {e}");
+            return Err(AppError::io(parent, e));
+        }
+        Ok(())
+    }
+
     /// 从 MultiAppConfig 迁移数据到数据库
     pub fn migrate_from_json(&self, config: &MultiAppConfig) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
@@ -245,5 +333,103 @@ impl Database {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod startup_migration_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_import_leaves_no_marker_and_retries_from_clean_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        let write = |tx: &rusqlite::Transaction<'_>| {
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('migration-test','success')",
+                [],
+            )
+            .unwrap();
+        };
+        let failed = Database::publish_legacy(&db, |tx| {
+            write(tx);
+            Err(AppError::Database("injected import failure".into()))
+        });
+        assert!(failed.is_err());
+        assert!(!db.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        Database::publish_legacy(&db, |tx| {
+            write(tx);
+            Ok(())
+        })
+        .unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='migration-test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "success");
+    }
+
+    #[test]
+    fn existing_or_concurrently_created_database_always_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        let json = dir.path().join("config.json");
+        std::fs::write(&json, b"not valid JSON").unwrap();
+        assert!(Database::import_legacy_if_needed(&db, &json).is_err());
+        assert!(!db.exists());
+        assert!(Database::publish_legacy(&db, |_| {
+            std::fs::write(&db, b"existing").unwrap();
+            Ok(())
+        })
+        .is_err());
+        assert!(!Database::import_legacy_if_needed(&db, &json).unwrap());
+        assert_eq!(std::fs::read(db).unwrap(), b"existing");
+        assert_eq!(std::fs::read(json).unwrap(), b"not valid JSON");
+    }
+
+    #[test]
+    fn importing_with_an_existing_archive_never_replaces_it_or_the_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        let json = dir.path().join("config.json");
+        let archive = dir.path().join("config.json.migrated");
+        let original = br#"{
+            "version":2,
+            "claude_common_config_snippet":"keep-me",
+            "skills":{"repos":[],"skills":{}},
+            "prompts":{"claude":{"prompts":{"p":{"id":"p","name":"test","content":"demo"}}}}
+        }"#;
+        std::fs::write(&json, original).unwrap();
+        std::fs::write(&archive, b"previous archive").unwrap();
+        assert!(Database::import_legacy_if_needed(&db, &json).unwrap());
+        assert_eq!(std::fs::read(&json).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), b"previous archive");
+        assert!(!Database::import_legacy_if_needed(&db, &json).unwrap());
+        let conn = Connection::open(db).unwrap();
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='common_config_claude'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "keep-me");
+    }
+
+    #[test]
+    fn orphaned_journal_blocks_fresh_db_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        let journal = dir.path().join("app.db-journal");
+        std::fs::write(&journal, b"keep").unwrap();
+        assert!(Database::publish_legacy(&db, |_| Ok(())).is_err());
+        assert!(!db.exists());
+        assert_eq!(std::fs::read(journal).unwrap(), b"keep");
     }
 }

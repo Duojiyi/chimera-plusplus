@@ -110,6 +110,87 @@ describe("runtime persisted preferences", () => {
     mocks.success.mockClear();
   });
 
+  it("offers separate managed program and data folders before a fresh portable install", async () => {
+    const onPortableRootChanged = vi.fn().mockResolvedValue(undefined);
+    const { props } = renderRuntime({
+      release,
+      runtime: {
+        ...runtime,
+        installed: false,
+        portableRoot: String.raw`C:\Programs\Codex`,
+      },
+      onPortableRootChanged,
+    });
+    expect(screen.getByText("Codex 桌面版")).toBeInTheDocument();
+    const install = await screen.findByRole("button", {
+      name: "下载并安装 免安装版",
+    });
+    fireEvent.click(install);
+    expect(props.onAction).not.toHaveBeenCalled();
+    const panel = within(screen.getByRole("dialog", { name: "安装与维护" }));
+    const program = String.raw`D:\软件\Codex`;
+    const data = String.raw`E:\数据\Codex`;
+    mocks.open.mockResolvedValueOnce(program);
+    fireEvent.click(panel.getByRole("button", { name: "浏览程序目录" }));
+    await waitFor(() =>
+      expect(panel.getByLabelText("程序目录")).toHaveValue(program),
+    );
+    expect(
+      panel.getByRole("button", { name: "下载并安装 免安装版" }),
+    ).toBeDisabled();
+    fireEvent.change(panel.getByLabelText("Codex 数据目录"), {
+      target: { value: data },
+    });
+    fireEvent.click(panel.getByRole("button", { name: "保存目录" }));
+    await waitFor(() => expect(onPortableRootChanged).toHaveBeenCalledOnce());
+    expect(mocks.invoke).toHaveBeenCalledWith("set_codex_portable_paths", {
+      program,
+      data,
+      expectedProgram: null,
+      expectedData: null,
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        panel.getByRole("button", { name: "下载并安装 免安装版" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(panel.getByRole("button", { name: "下载并安装 免安装版" }));
+    expect(props.onAction).toHaveBeenCalledWith("update", {
+      source: "mirror",
+      installMode: "portable",
+    });
+  });
+
+  it("does not apply a rejected path pair or discard the editable draft", async () => {
+    const program = String.raw`D:\Apps\Codex`;
+    mocks.get.mockResolvedValueOnce({ ...initial, codexPortableRoot: program });
+    mocks.invoke.mockImplementation(async (command) => {
+      if (command === "set_codex_portable_paths")
+        throw new Error("目录不能重叠");
+      return [];
+    });
+    const onPortableRootChanged = vi.fn();
+    renderRuntime({
+      onPortableRootChanged,
+      runtime: { ...runtime, installMode: "portable" },
+    });
+    await openPreferences();
+    expect(screen.getByLabelText("程序目录")).toBeDisabled();
+    const input = screen.getByLabelText("Codex 数据目录");
+    fireEvent.change(input, { target: { value: program } });
+    fireEvent.click(screen.getByRole("button", { name: "保存目录" }));
+    await waitFor(() =>
+      expect(screen.getByText("目录不能重叠")).toBeInTheDocument(),
+    );
+    expect(input).toHaveValue(program);
+    expect(onPortableRootChanged).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "撤销更改" }));
+    expect(input).toHaveValue("");
+    expect(screen.getByLabelText("程序目录")).toHaveValue(program);
+    expect(screen.queryByText("目录不能重叠")).not.toBeInTheDocument();
+  });
+
   it("ignores cancellation and refreshes status after saving an external folder", async () => {
     const onPortableRootChanged = vi.fn().mockResolvedValue(undefined);
     renderRuntime({ onPortableRootChanged });

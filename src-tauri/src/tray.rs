@@ -589,9 +589,34 @@ pub fn handle_provider_tray_event(app: &tauri::AppHandle, event_id: &str) -> boo
             let provider_id = suffix.to_string();
             let app_type = section.app_type.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = switch_tray_provider(&app_handle, app_type, provider_id).await {
-                    log::error!("切换{}供应商失败: {e}", section.log_name);
-                }
+                let message = match switch_tray_provider(&app_handle, app_type, provider_id).await {
+                    Ok(None) => return,
+                    Ok(Some(warning)) => warning,
+                    Err(e) => {
+                        log::error!("切换{}供应商失败: {e}", section.log_name);
+                        // A native check item toggles before its handler runs.
+                        // Rebuild from actual state instead of leaving a false tick.
+                        refresh_tray_menu(&app_handle);
+                        let language = tray_language(&crate::settings::get_settings());
+                        match language {
+                            "en" => {
+                                "Could not switch routes. Check the selection in the main window."
+                            }
+                            "ja" => {
+                                "接続先を切り替えられませんでした。メイン画面で確認してください。"
+                            }
+                            "zh-TW" => "切換線路失敗，請在主介面確認目前的線路。",
+                            _ => "切换线路失败，请在主界面确认当前线路。",
+                        }
+                        .to_string()
+                    }
+                };
+                app_handle
+                    .dialog()
+                    .message(message)
+                    .title("Chimera++")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
             });
             return true;
         }
@@ -683,12 +708,58 @@ async fn handle_auto_click(app: &tauri::AppHandle, app_type: &AppType) -> Result
     Ok(())
 }
 
+/// Never expose the profile/provider identifiers after a warning code in
+/// a tray pop-up. Native menus and the Windows flyout use the same receipt.
+fn tray_switch_warning(warnings: &[String], language: &str) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for warning in warnings {
+        let code = warning.split(':').next().unwrap_or_default();
+        let message = match (language, code) {
+            ("en", "active_profile_overrides_routing") => {
+                "The active Codex profile overrides the route. Check the effective route."
+            }
+            ("ja", "active_profile_overrides_routing") => {
+                "現在の Codex プロファイルが設定を上書きします。実際の接続先を確認してください。"
+            }
+            ("zh-TW", "active_profile_overrides_routing") => {
+                "目前的 Codex 設定檔會覆寫線路設定，請確認實際線路。"
+            }
+            (_, "active_profile_overrides_routing") => {
+                "当前 Codex 配置档会覆盖线路设置，请检查实际路由。"
+            }
+            ("en", "backfill_failed" | "backfill_skipped") => {
+                "Local changes to the previous route may not have been saved."
+            }
+            ("ja", "backfill_failed" | "backfill_skipped") => {
+                "以前の接続先への変更が保存されなかった可能性があります。"
+            }
+            ("zh-TW", "backfill_failed" | "backfill_skipped") => "上一條線路的本機修改可能未儲存。",
+            (_, "backfill_failed" | "backfill_skipped") => "上一线路的本地修改可能未保存。",
+            ("en", "common_config_sync_failed") => "Shared configuration changes were not saved.",
+            ("ja", "common_config_sync_failed") => "共有設定の変更を保存できませんでした。",
+            ("zh-TW", "common_config_sync_failed") => "未能儲存共用設定的修改。",
+            (_, "common_config_sync_failed") => "未能保存共享配置的修改。",
+            ("en", _) => "Route switch warning. Check the configuration in the main window.",
+            ("ja", _) => "接続先の切り替えに警告があります。メイン画面で設定を確認してください。",
+            ("zh-TW", _) => "線路切換有警告，請在主介面確認設定。",
+            _ => "线路切换有警告，请在主界面检查配置。",
+        };
+        if !lines.contains(&message) {
+            lines.push(message);
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 /// Switch an explicit tray selection and notify both renderers after commit.
 pub(crate) async fn switch_tray_provider(
     app: &tauri::AppHandle,
     app_type: AppType,
     provider_id: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let visible = crate::settings::get_settings()
         .visible_apps
         .unwrap_or_default();
@@ -700,8 +771,9 @@ pub(crate) async fn switch_tray_provider(
         return Err("此工具无法从托盘切换".into());
     }
     let state = app.try_state::<AppState>().ok_or("应用状态不可用")?;
-    crate::commands::switch_tray_provider_state(&state, app_type.clone(), provider_id.clone())
-        .await?;
+    let result =
+        crate::commands::switch_tray_provider_state(&state, app_type.clone(), provider_id.clone())
+            .await?;
     let app_name = app_type.as_str();
     let (proxy_enabled, auto_failover_enabled) = state.db.get_proxy_flags_sync(app_name);
     let event = serde_json::json!({
@@ -717,7 +789,10 @@ pub(crate) async fn switch_tray_provider(
         log::error!("发射 provider-switched 事件失败: {error}");
     }
     refresh_tray_menu(app);
-    Ok(())
+    Ok(tray_switch_warning(
+        &result.warnings,
+        tray_language(&crate::settings::get_settings()),
+    ))
 }
 
 pub fn visible_profile_scopes(
@@ -1289,6 +1364,27 @@ fn quit_unless_runtime_busy(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tray_switch_receipt_deduplicates_and_never_echoes_identifiers() {
+        use super::tray_switch_warning;
+
+        assert_eq!(tray_switch_warning(&[], "zh"), None);
+        let warnings = [
+            "active_profile_overrides_routing:private-id".to_owned(),
+            "backfill_failed:private-id".to_owned(),
+            "backfill_skipped:other-id".to_owned(),
+            "common_config_sync_failed:private-id".to_owned(),
+            "future_warning:private-id".to_owned(),
+        ];
+        for locale in ["zh", "zh-TW", "ja", "en"] {
+            let message = tray_switch_warning(&warnings, locale).unwrap();
+            assert_eq!(message.lines().count(), 4);
+            assert!(!message.contains("private-id"));
+            assert!(!message.contains("other-id"));
+            assert!(!message.contains("future_warning"));
+        }
+    }
+
     use super::{format_script_summary, format_subscription_summary, TRAY_ID, TRAY_SECTIONS};
     use crate::app_config::AppType;
     use crate::provider::{UsageData, UsageResult};

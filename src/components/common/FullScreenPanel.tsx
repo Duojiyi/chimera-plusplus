@@ -89,7 +89,11 @@ export const FullScreenPanel: React.FC<FullScreenPanelProps> = ({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         // 子组件（例如 Radix 的 Select/Dialog/Dropdown）如果已经消费了 ESC，就不要再关闭整个面板
-        if (event.defaultPrevented) {
+        if (
+          event.defaultPrevented ||
+          event.isComposing ||
+          event.keyCode === 229
+        ) {
           return;
         }
 

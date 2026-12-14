@@ -6,7 +6,7 @@
    ============================================================ */
 
 .command-palette-backdrop {
-  padding-top: 140px;
+  padding-top: clamp(16px, 15vh, 140px);
   background: rgba(17, 19, 24, 0.24);
   -webkit-backdrop-filter: blur(10px) saturate(130%);
   backdrop-filter: blur(10px) saturate(130%);

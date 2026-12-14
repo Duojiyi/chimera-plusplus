@@ -372,6 +372,7 @@ export type RuntimeStatus = {
   version?: string | null;
   installMode?: string | null;
   installPath?: string | null;
+  portableRoot?: string;
   externalPortableRoot?: string | null;
   portablePathError?: string | null;
   canRepair: boolean;
@@ -1070,6 +1071,8 @@ export default function ChimeraApp({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat)
+        return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         // Never stack the palette over a confirmation or another dialog.
@@ -2740,6 +2743,8 @@ export default function ChimeraApp({
       return result;
     } catch (error) {
       if (checkSeq !== runtimeCheckSeqRef.current) return null;
+      // A previous response must not say “up to date” when this check failed.
+      setRelease(null);
       if (announce) {
         setRuntimeReceipt(runtimeFailureReceipt("check", error, preferences));
       }
@@ -4900,6 +4905,8 @@ export function ProviderEditor({
     const onKey = (event: KeyboardEvent) => {
       if (
         event.key !== "Escape" ||
+        event.isComposing ||
+        event.keyCode === 229 ||
         event.defaultPrevented ||
         escapeDisabled ||
         savingProvider ||

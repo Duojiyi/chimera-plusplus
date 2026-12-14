@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 
 const FOCUSABLE_SELECTOR =
-  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  'button, [href], input, select, textarea, summary, [contenteditable="true"], [tabindex]';
 
 /**
  * Open dialogs, bottom to top. Every enabled `useDialogFocus` instance
@@ -57,23 +57,40 @@ export function useDialogFocus<T extends HTMLElement>(
     dialogStack.push(token);
     const isVisibleFocusable = (element: HTMLElement, hasLayout: boolean) => {
       if (
-        element.hidden ||
-        element.closest("[hidden], [aria-hidden='true']") !== null ||
+        element.matches(':disabled, input[type="hidden"]') ||
+        element.closest("[hidden], [inert], [aria-hidden='true']") !== null ||
         element.style.display === "none" ||
         element.style.visibility === "hidden"
       ) {
         return false;
       }
-      return !hasLayout || element.offsetParent !== null;
+      // Fixed-position dialogs have no offsetParent even when visible. A
+      // closed disclosure can only expose its own summary to keyboard users.
+      const closed = element.closest("details:not([open])");
+      if (
+        closed &&
+        !closed.querySelector(":scope > summary")?.contains(element)
+      ) {
+        return false;
+      }
+      return (
+        !hasLayout ||
+        (element.getClientRects().length > 0 &&
+          getComputedStyle(element).visibility === "visible")
+      );
     };
     const getVisibleFocusable = () => {
-      const hasLayout = dialog.offsetParent !== null;
+      const hasLayout = dialog.getClientRects().length > 0;
       return Array.from(
         dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter((element) => isVisibleFocusable(element, hasLayout));
+      ).filter(
+        (element) =>
+          element.tabIndex >= 0 && isVisibleFocusable(element, hasLayout),
+      );
     };
     const focusFirst = () => {
-      const hasLayout = dialog.offsetParent !== null;
+      if (!isTopmostDialog(token) || !dialog.isConnected) return;
+      const hasLayout = dialog.getClientRects().length > 0;
       const preferred = dialog.querySelector<HTMLElement>("[data-autofocus]");
       const visiblePreferred =
         preferred && isVisibleFocusable(preferred, hasLayout)
@@ -84,7 +101,15 @@ export function useDialogFocus<T extends HTMLElement>(
     };
     const focusFrame = requestAnimationFrame(focusFirst);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!isTopmostDialog(token)) return;
+      // Let the IME or a child widget (e.g. Radix popover) consume Escape
+      // first. One press must not dismiss both the widget and its parent.
+      if (
+        !isTopmostDialog(token) ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
+      )
+        return;
       if (event.key === "Escape") {
         event.preventDefault();
         closeRef.current();
