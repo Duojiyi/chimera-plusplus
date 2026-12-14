@@ -95,7 +95,9 @@ pub async fn get_init_error() -> Result<Option<InitErrorPayload>, String> {
 pub struct ToolVersion {
     name: String,
     version: Option<String>,
-    latest_version: Option<String>, // 新增字段：最新版本
+    latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_error: Option<UpdateCheckError>,
     error: Option<String>,
     /// 已定位到可执行文件、但 `--version` 报错退出（装了却跑不起来，如 Node 版本不达标）。
     /// 供前端区分"未安装"与"已安装·无法运行"，无需匹配 error 文案反推语义。
@@ -330,7 +332,9 @@ pub async fn run_tool_lifecycle_action(
             .collect::<Result<Vec<_>, _>>()?;
         let command_line =
             build_tool_lifecycle_command(&requested, action, wsl_shell_by_tool.as_ref())?;
-        run_tool_lifecycle_silently(&command_line, label)
+        let native_codex =
+            requested.as_slice() == ["codex"] && tool_env_type_and_wsl_distro("codex").1.is_none();
+        run_tool_lifecycle_silently(&command_line, label, native_codex)
     })
     .await
     .map_err(|e| format!("tool lifecycle task join error: {e}"))?
@@ -340,13 +344,17 @@ pub async fn run_tool_lifecycle_action(
 /// 不弹出可见终端窗口，等待命令退出后再返回结果。
 /// 失败时回传 stderr/stdout 末尾若干行，供前端 toast 提示。
 #[cfg(not(target_os = "windows"))]
-fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), String> {
+fn run_tool_lifecycle_silently(
+    command_line: &str,
+    _label: &str,
+    native_codex: bool,
+) -> Result<(), String> {
     // command_line 是 bash 风格脚本（含 `set -e` 与多行命令）；强制用 bash 执行，
     // 避免用户默认 shell 为 fish/zsh 时 `set -e` 等语义不一致。
     let mut command = posix_lifecycle_command(command_line, cli_execution_path());
     // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理。
     // Adapted from farion1231/cc-switch 54d0faae (MIT)
-    apply_global_proxy_env(&mut command);
+    apply_lifecycle_proxy(&mut command, native_codex)?;
     let output = bounded_command_output(command, TOOL_LIFECYCLE_TIMEOUT)
         .map_err(|e| format!("启动安装进程失败: {e}"))?;
     finish_lifecycle_output(&output)
@@ -403,14 +411,18 @@ fn windows_lifecycle_command(
 /// Windows 静默执行：command_line 是 .bat 内容（@echo off + call/wsl 行，CRLF 分隔），
 /// 写临时 .bat 后用 `cmd /D /V:OFF /S /C` 执行，`CREATE_NO_WINDOW` 抑制 console 窗口。
 #[cfg(target_os = "windows")]
-fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), String> {
+fn run_tool_lifecycle_silently(
+    command_line: &str,
+    _label: &str,
+    native_codex: bool,
+) -> Result<(), String> {
     let script = lifecycle_script(command_line)?;
     let bat_file = script.path().join("run.bat");
 
     let mut command = windows_lifecycle_command(&bat_file, &windows_cli_execution_path());
     // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理（WSL 里的安装不经这里）。
     // Adapted from farion1231/cc-switch 54d0faae (MIT)
-    apply_global_proxy_env(&mut command);
+    apply_lifecycle_proxy(&mut command, native_codex)?;
     let output = bounded_command_output(command, TOOL_LIFECYCLE_TIMEOUT);
     drop(script);
 
@@ -458,6 +470,42 @@ fn global_proxy_env(
         }
     }
     vars
+}
+
+/// Apply a route only to the selected native Codex installer. Never change
+/// parent settings, npmrc, another tool in a batch, or WSL proxy policy.
+fn apply_lifecycle_proxy(
+    cmd: &mut std::process::Command,
+    native_codex: bool,
+) -> Result<(), String> {
+    use crate::proxy::http_client::{codex_update_route, UpdateRoute};
+    if !native_codex {
+        apply_global_proxy_env(cmd);
+        return Ok(());
+    }
+    match codex_update_route()? {
+        UpdateRoute::Direct => {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+        UpdateRoute::System => {}
+        UpdateRoute::App(url) => {
+            let vars = global_proxy_env(&url, false, |key| std::env::var_os(key).is_some());
+            if vars.is_empty() {
+                return Err("当前安装工具不支持应用代理协议，请配置 HTTP(S) 代理后再试".into());
+            }
+            cmd.envs(vars);
+        }
+    }
+    Ok(())
 }
 
 /// 把设置里的全局代理交给生命周期安装/更新子进程；若当前进程已自行导出代理变量则不覆盖。
@@ -1020,11 +1068,18 @@ async fn get_single_tool_version_impl(
     // 2. 获取远程最新版本（npm 工具在本地领先 latest 时会按预发布通道补查，见
     //    fetch_npm_latest_for_tool / npm_prerelease_tags）
     let local = local_version.as_deref();
+    let mut update_error = None;
     let latest_version = match tool {
         "claude" => {
             fetch_npm_latest_for_tool(&client, "@anthropic-ai/claude-code", tool, local).await
         }
-        "codex" => fetch_npm_latest_for_tool(&client, "@openai/codex", tool, local).await,
+        "codex" => match fetch_codex_latest(local).await {
+            Ok(version) => Some(version),
+            Err(error) => {
+                update_error = Some(error);
+                None
+            }
+        },
         "gemini" => fetch_npm_latest_for_tool(&client, "@google/gemini-cli", tool, local).await,
         "grok" => fetch_npm_latest_for_tool(&client, "@xai-official/grok", tool, local).await,
         "opencode" => {
@@ -1047,6 +1102,7 @@ async fn get_single_tool_version_impl(
         name: tool.to_string(),
         version: local_version,
         latest_version,
+        update_error,
         error: local_error,
         installed_but_broken,
         env_type,
@@ -1157,6 +1213,84 @@ fn pick_latest_version(
         }
     }
     Some(best)
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum UpdateCheckError {
+    Proxy,
+    Network,
+    Timeout,
+    Registry,
+    Invalid,
+}
+
+impl From<reqwest::Error> for UpdateCheckError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Network
+        }
+    }
+}
+
+// Avoid the tens of MB in @openai/codex's full packument. Retain the
+// existing stable/preview selection logic; use a bounded version document
+// for registries without the dist-tags endpoint.
+fn codex_release_from_document(
+    bytes: &[u8],
+    tags: bool,
+    local: Option<&str>,
+) -> Result<String, UpdateCheckError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| UpdateCheckError::Invalid)?;
+    let version = if tags {
+        let map = value.as_object().ok_or(UpdateCheckError::Invalid)?;
+        pick_latest_version(map, npm_prerelease_tags("codex"), local)
+    } else {
+        value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+    version
+        .filter(|v| v.len() <= 128 && parse_semver(v).is_some() && !v.chars().any(char::is_control))
+        .ok_or(UpdateCheckError::Invalid)
+}
+
+async fn fetch_codex_latest(local: Option<&str>) -> Result<String, UpdateCheckError> {
+    const MAX_DOCUMENT: usize = 256 * 1024;
+    let client =
+        crate::proxy::http_client::get_for_codex_update().map_err(|_| UpdateCheckError::Proxy)?;
+    for (tags, url) in [
+        (
+            true,
+            "https://registry.npmjs.org/-/package/@openai%2Fcodex/dist-tags",
+        ),
+        (false, "https://registry.npmjs.org/@openai/codex/latest"),
+    ] {
+        let mut response = client
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        if tags && matches!(response.status().as_u16(), 404 | 405) {
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(UpdateCheckError::Registry);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_DOCUMENT.saturating_sub(bytes.len()) {
+                return Err(UpdateCheckError::Invalid);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return codex_release_from_document(&bytes, tags, local);
+    }
+    Err(UpdateCheckError::Registry)
 }
 
 /// 拉取 npm 包的完整 dist-tags(单次请求即含 latest/next/beta/...)。
@@ -4369,6 +4503,34 @@ mod tests {
         );
         // 无法解析返回 None（gemini 的 `false` 脏 tag）
         assert_eq!(compare_semver("false", "1.0.0"), None);
+    }
+
+    #[test]
+    fn codex_compact_registry_checks_distinguish_unavailable_from_current() {
+        let tags = br#"{"latest":"0.16.2","alpha":"0.19.0-alpha.1"}"#;
+        assert_eq!(
+            codex_release_from_document(tags, true, Some("0.18.0")).unwrap(),
+            "0.16.2"
+        );
+        assert_eq!(
+            codex_release_from_document(br#"{"version":"0.16.2"}"#, false, None).unwrap(),
+            "0.16.2"
+        );
+        for bytes in [
+            "{}",
+            "<html>blocked",
+            r#"{"latest":"not-version"}"#,
+            r#"{"latest":42}"#,
+        ] {
+            assert_eq!(
+                codex_release_from_document(bytes.as_bytes(), true, None),
+                Err(UpdateCheckError::Invalid)
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&UpdateCheckError::Network).unwrap(),
+            r#""network""#
+        );
     }
 
     #[test]

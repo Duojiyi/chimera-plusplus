@@ -3264,7 +3264,7 @@ async fn send_mirror_request(
     method: reqwest::Method,
     url: &str,
 ) -> Result<reqwest::Response, String> {
-    let client = crate::proxy::http_client::get_for_download()?;
+    let client = crate::proxy::http_client::get_for_codex_update()?;
     send_mirror_request_with(&client, method, url).await
 }
 
@@ -5461,7 +5461,7 @@ mod tests {
             .split("\n}\n")
             .next()
             .unwrap();
-        assert!(mirror.contains("crate::proxy::http_client::get_for_download()?;"));
+        assert!(mirror.contains("crate::proxy::http_client::get_for_codex_update()?;"));
         let catalog = skin
             .split("async fn fetch_catalog_text()")
             .nth(1)
