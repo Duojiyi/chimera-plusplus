@@ -372,7 +372,7 @@ fn update_route(
 }
 
 #[cfg(windows)]
-fn windows_update_proxy() -> Option<String> {
+fn windows_update_proxy() -> Option<(String, String)> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
@@ -382,12 +382,58 @@ fn windows_update_proxy() -> Option<String> {
         .is_ok_and(|url| !url.trim().is_empty())
     {
         // A PAC policy must veto a direct fallback, even with a stale env var.
-        return Some("pac-policy".to_owned());
+        return Some(("pac-policy".to_owned(), String::new()));
     }
     if key.get_value::<u32, _>("ProxyEnable").ok()? != 1 {
         return None;
     }
-    key.get_value("ProxyServer").ok()
+    let server = key.get_value("ProxyServer").unwrap_or_default();
+    let exclusions = match key.get_value("ProxyOverride") {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => "unknown-policy".to_owned(),
+    };
+    Some((server, exclusions))
+}
+
+/// npm does not read WinINET. Only bridge a single unambiguous manual
+/// HTTP(S) proxy, never guess how to translate WinINET exclusions or PAC.
+#[cfg(any(windows, test))]
+fn manual_proxy_for_cli(server: &str, exclusions: &str) -> Result<String, String> {
+    let unsupported = || {
+        "无法将 Windows 代理规则安全传递给 CLI 安装程序，请在安装环境显式配置 HTTPS_PROXY 或在终端使用已配置的包管理器更新。".to_owned()
+    };
+    let server = server.trim();
+    if !exclusions.trim().is_empty()
+        || server.is_empty()
+        || server == "pac-policy"
+        || server.contains([';', '=', '@', '?', '#', '\\'])
+        || server.chars().any(char::is_whitespace)
+    {
+        return Err(unsupported());
+    }
+    let raw = if server.contains("://") {
+        server.to_owned()
+    } else {
+        format!("http://{server}")
+    };
+    let url = url::Url::parse(&raw).map_err(|_| unsupported())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || url.path() != "/"
+        || url.port() == Some(0)
+        || proxy_points_to_loopback(&raw)
+    {
+        return Err(unsupported());
+    }
+    Ok(raw)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_cli_proxy() -> Result<Option<String>, String> {
+    windows_update_proxy()
+        .map(|(server, exclusions)| manual_proxy_for_cli(&server, &exclusions))
+        .transpose()
 }
 
 pub(crate) fn codex_update_route() -> Result<UpdateRoute, String> {
@@ -404,7 +450,14 @@ pub(crate) fn codex_update_route() -> Result<UpdateRoute, String> {
         }
     }
     #[cfg(windows)]
-    if let Some(system) = windows_update_proxy() {
+    if let Some((system, _)) = windows_update_proxy() {
+        if (system == "pac-policy" || system.trim().is_empty())
+            && !["HTTPS_PROXY", "ALL_PROXY"]
+                .iter()
+                .any(|key| env::var_os(key).is_some_and(|v| !v.is_empty()))
+        {
+            return Err("Windows 自动代理脚本或手动代理设置无法解析，请显式配置应用代理或 HTTPS_PROXY 后重试。".into());
+        }
         // The system may fill HTTPS_PROXY even when HTTP_PROXY is set.
         // A complex map must never authorize a direct fallback.
         if system.contains([';', '=']) {
@@ -787,6 +840,30 @@ mod tests {
 
     use super::*;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn windows_cli_bridge_only_accepts_simple_http_proxies() {
+        assert_eq!(
+            manual_proxy_for_cli("127.0.0.1:7890", "").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            manual_proxy_for_cli("https://edge.example:8080", "").unwrap(),
+            "https://edge.example:8080"
+        );
+        for raw in [
+            "",
+            "pac-policy",
+            "http=one:80;https=two:80",
+            "socks://localhost:1080",
+            "user:pass@host:80",
+            "http://host/path",
+        ] {
+            assert!(manual_proxy_for_cli(raw, "").is_err());
+        }
+        assert!(manual_proxy_for_cli("proxy:8080", "*.corp;<local>").is_err());
+        assert!(manual_proxy_for_cli(&format!("127.0.0.1:{}", get_proxy_port()), "").is_err());
+    }
 
     #[test]
     fn update_routes_only_bypass_one_refused_local_endpoint_with_consent() {

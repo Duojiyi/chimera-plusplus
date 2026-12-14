@@ -483,7 +483,19 @@ fn apply_lifecycle_proxy(
         apply_global_proxy_env(cmd);
         return Ok(());
     }
-    match codex_update_route()? {
+    let inherited = [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "npm_config_https_proxy",
+        "NPM_CONFIG_HTTPS_PROXY",
+        "npm_config_proxy",
+        "NPM_CONFIG_PROXY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let proxy = match codex_update_route()? {
         UpdateRoute::Direct => {
             for key in [
                 "HTTP_PROXY",
@@ -495,14 +507,30 @@ fn apply_lifecycle_proxy(
             ] {
                 cmd.env_remove(key);
             }
+            return Ok(());
         }
-        UpdateRoute::System => {}
-        UpdateRoute::App(url) => {
-            let vars = global_proxy_env(&url, false, |key| std::env::var_os(key).is_some());
-            if vars.is_empty() {
-                return Err("当前安装工具不支持应用代理协议，请配置 HTTP(S) 代理后再试".into());
+        _ if inherited => return Ok(()),
+        UpdateRoute::System => {
+            #[cfg(windows)]
+            {
+                crate::proxy::http_client::windows_cli_proxy()?
             }
-            cmd.envs(vars);
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }
+        UpdateRoute::App(url) => Some(url),
+    };
+    if let Some(url) = proxy {
+        let vars = global_proxy_env(&url, false, |key| std::env::var_os(key).is_some());
+        if vars.is_empty() {
+            return Err("当前安装工具不支持应用代理协议，请配置 HTTP(S) 代理后再试".into());
+        }
+        for (key, value) in vars {
+            if std::env::var_os(key).is_none_or(|v| v.is_empty()) {
+                cmd.env(key, value);
+            }
         }
     }
     Ok(())
