@@ -345,13 +345,14 @@ pub(crate) fn portable_root_for_selection(configured: Option<&str>) -> Result<Pa
     // The bundled path may be missing precisely because the engine was
     // interrupted between the two renames. Do not silently pick a new path
     // while the journal proves the bundled install has a recoverable backup.
-    if configured.is_none() && missing_install_root(&normal) {
+    if configured.is_none() {
         if let Some(bundled) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("Codex")))
         {
             if missing_install_root(&bundled)
-                && owned_portable_rollback(&InstallJournal::at(&runtime_root()), &bundled).is_some()
+                && interrupted_portable_rollback(&InstallJournal::at(&runtime_root()), &bundled)
+                    .is_some()
             {
                 return crate::settings::validate_portable_root_path(&bundled, false);
             }
@@ -454,6 +455,13 @@ fn owned_portable_rollback(journal: &InstallJournal, root: &Path) -> Option<Path
         .load()
         .iter()
         .rev()
+        .find_map(|entry| journal_backup_for_root(entry, root))
+}
+
+fn interrupted_portable_rollback(journal: &InstallJournal, root: &Path) -> Option<PathBuf> {
+    journal
+        .pending_recovery()
+        .iter()
         .find_map(|entry| journal_backup_for_root(entry, root))
 }
 
@@ -2666,10 +2674,11 @@ pub async fn get_codex_runtime_status() -> Result<CodexRuntimeStatus, String> {
         .map(|target| runtime_install(target.installed));
         let can_manage = external_root.is_none() && root.is_some();
         let rollback = root.filter(|_| can_manage).and_then(|root| {
-            let backup = owned_portable_rollback(&InstallJournal::at(&runtime_root()), root)?;
+            let journal = InstallJournal::at(&runtime_root());
             if installed.is_none() && missing_install_root(root) {
-                return Some(backup);
+                return interrupted_portable_rollback(&journal, root);
             }
+            let backup = owned_portable_rollback(&journal, root)?;
             // The existing engine chooses the newest sibling. Enable it only
             // when that is exactly the verified, root-owned journal backup.
             let engine_choice = latest_portable_rollback(root).ok().flatten()?;
@@ -3208,8 +3217,13 @@ pub async fn rollback_codex_runtime(confirm: bool) -> Result<CodexRuntimeOperati
         let _guard = acquire_operation_lock("codex_runtime_rollback")?;
         let portable_root = managed_root_for_maintenance()?;
         recover_interrupted_layout(&portable_root)?;
-        let backup = owned_portable_rollback(&InstallJournal::at(&runtime_root()), &portable_root)
-            .ok_or_else(|| "没有属于当前安装目录的有效回滚备份".to_string())?;
+        let journal = InstallJournal::at(&runtime_root());
+        let backup = if missing_install_root(&portable_root) {
+            interrupted_portable_rollback(&journal, &portable_root)
+        } else {
+            owned_portable_rollback(&journal, &portable_root)
+        }
+        .ok_or_else(|| "没有属于当前安装目录的有效回滚备份".to_string())?;
         match detect_managed_install(&portable_root) {
             Some(installed) => {
                 if maintenance_route(Some(&installed)) != MaintenanceRoute::Portable {
