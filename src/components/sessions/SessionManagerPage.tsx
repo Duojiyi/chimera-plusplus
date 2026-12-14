@@ -1628,7 +1628,15 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                           : "全部会话"}
                       </CardTitle>
                       <Badge variant="secondary" className="text-xs">
-                        {filteredSessions.length}
+                        {isLoading ? (
+                          <RefreshCw
+                            className="size-3 motion-safe:animate-spin"
+                            role="img"
+                            aria-label="正在统计会话"
+                          />
+                        ) : (
+                          filteredSessions.length
+                        )}
                       </Badge>
                     </div>
                     <div className="session-list-toolbar">

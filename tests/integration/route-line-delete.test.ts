@@ -77,8 +77,12 @@ describe("route manager confirmed deletion", () => {
     );
     expect(button).toContain("当前线路正在使用，请先切换到其他线路");
     expect(button).toContain("LoaderCircle");
-    expect(app).toContain(
-      "if (providerDeleteInFlightRef.current) return false;",
+    const handler = app.slice(
+      app.indexOf("  const deleteProvider ="),
+      app.indexOf("  const fetchModels ="),
+    );
+    expect(handler).toMatch(
+      /if \(providerDeleteInFlightRef\.current \|\| lineSwitchInFlight\.current\)\s*return false;/,
     );
   });
 

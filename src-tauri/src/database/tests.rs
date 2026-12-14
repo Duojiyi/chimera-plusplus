@@ -690,6 +690,62 @@ fn schema_create_tables_repairs_legacy_proxy_config_singleton_to_per_app() {
 }
 
 #[test]
+#[serial_test::serial]
+fn init_backs_up_v1_before_creating_proxy_tables() -> Result<(), AppError> {
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(home) => std::env::set_var("CC_SWITCH_TEST_HOME", home),
+                None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let _restore = RestoreHome(std::env::var_os("CC_SWITCH_TEST_HOME"));
+    std::env::set_var("CC_SWITCH_TEST_HOME", home.path());
+    let dir = get_app_config_dir();
+    assert!(dir.starts_with(home.path()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(crate::product_policy::PRODUCT_DATABASE_FILE);
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(V3_8_SCHEMA_V1_SQL)?;
+        Database::set_user_version(&conn, 1)?;
+        conn.execute_batch(
+            r#"INSERT INTO providers (id, app_type, name, settings_config, category)
+               VALUES ('old', 'codex', 'Old', '{"auth":{"token":"fixture-only"}}', 'official')"#,
+        )?;
+    }
+
+    let db = Database::init()?;
+    let conn = db.conn.lock().unwrap();
+    assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+    assert!(Database::table_exists(&conn, "proxy_live_backup")?);
+    let settings = |conn: &Connection| {
+        conn.query_row(
+            "SELECT settings_config FROM providers WHERE id = 'old'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert!(settings(&conn)?.contains("fixture-only"));
+    // Enabling incremental auto-vacuum can also create a normal backup
+    // after migration; only the downgrade backup must retain schema v1.
+    let backups: Vec<_> = Database::list_backups()?
+        .into_iter()
+        .filter(|entry| entry.filename.starts_with(backup::PRE_V17_BACKUP_PREFIX))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let saved = Connection::open(dir.join("backups").join(&backups[0].filename))?;
+    assert_eq!(Database::get_user_version(&saved)?, 1);
+    assert!(!Database::table_exists(&saved, "proxy_live_backup")?);
+    assert!(!settings(&saved)?.contains("fixture-only"));
+    Ok(())
+}
+
+#[test]
 fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
     let conn = Connection::open_in_memory().expect("open memory db");
     conn.execute("PRAGMA foreign_keys = ON;", [])

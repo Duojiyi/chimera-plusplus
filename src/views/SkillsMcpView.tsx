@@ -112,6 +112,9 @@ const enabledToolNames = (apps: Partial<Record<AppId, boolean | undefined>>) =>
 const installFolder = (directory: string) =>
   directory.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase() ?? "";
 
+const repoSkillName = (skill: DiscoverableSkill) =>
+  JSON.stringify([skill.repoOwner, skill.repoName, skill.name]);
+
 interface Confirmation {
   title: string;
   message: string;
@@ -165,6 +168,16 @@ export const SkillsMcpView: React.FC<{
   // null until the configured repositories have been read, so an empty read
   // can say so instead of leaving the panel silently blank.
   const [available, setAvailable] = useState<DiscoverableSkill[] | null>(null);
+  const ambiguousNames = React.useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const skill of available ?? []) {
+      const key = repoSkillName(skill);
+      if (seen.has(key)) duplicates.add(key);
+      seen.add(key);
+    }
+    return duplicates;
+  }, [available]);
   const [editing, setEditing] = useState<McpServer | "new" | null>(null);
   const [removing, setRemoving] = useState<McpServer | null>(null);
   // A Skill and an MCP may share an ID; the kind keeps their notes apart.
@@ -1480,16 +1493,32 @@ export const SkillsMcpView: React.FC<{
                       </p>
                     ))}
                   {available?.map((skill) => {
+                    const showPath = ambiguousNames.has(repoSkillName(skill));
+                    const label = showPath
+                      ? `${skill.name}（${skill.directory || "."}）`
+                      : skill.name;
                     const existing = installedByFolder.get(
                       installFolder(skill.directory),
                     );
                     const sameRepo =
                       existing?.repoOwner === skill.repoOwner &&
                       existing?.repoName === skill.repoName;
+                    // The backend reuses a repo + basename match, but stores
+                    // the full discovery key as the installation ID. Never
+                    // infer a path match from the basename or a legacy ID.
+                    const sameSource =
+                      existing?.id === skill.key &&
+                      skill.key ===
+                        `${skill.repoOwner}/${skill.repoName}:${skill.directory}`;
                     return (
                       <div key={skill.key} className="skills-install-result">
                         <span className="skills-install-name">
                           <strong title={skill.name}>{skill.name}</strong>
+                          {showPath && (
+                            <code className="text-xs [overflow-wrap:anywhere]">
+                              {skill.directory || "."}
+                            </code>
+                          )}
                           <small>
                             {skill.repoOwner}/{skill.repoName}
                             {skill.description ? ` · ${skill.description}` : ""}
@@ -1499,7 +1528,7 @@ export const SkillsMcpView: React.FC<{
                           <button
                             type="button"
                             className="v3-btn v3-btn-small"
-                            aria-label={`安装 ${skill.name}`}
+                            aria-label={`安装 ${label}`}
                             onClick={() =>
                               void run(() =>
                                 skillsApi.installUnified(skill, targetApp),
@@ -1516,6 +1545,10 @@ export const SkillsMcpView: React.FC<{
                               : "本地安装"}
                             ）
                           </span>
+                        ) : !sameSource ? (
+                          <span className="skills-install-state">
+                            安装目录冲突：无法确认已安装的是此路径的 Skill
+                          </span>
                         ) : existing.apps[targetApp] ? (
                           <span className="skills-install-state">
                             已安装并启用
@@ -1524,7 +1557,7 @@ export const SkillsMcpView: React.FC<{
                           <button
                             type="button"
                             className="v3-btn v3-btn-small"
-                            aria-label={`启用 ${skill.name} 到 ${targetName}`}
+                            aria-label={`启用 ${label} 到 ${targetName}`}
                             onClick={() =>
                               void run(() =>
                                 skillsApi.installUnified(skill, targetApp),

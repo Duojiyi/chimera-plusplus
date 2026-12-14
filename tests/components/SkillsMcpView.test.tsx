@@ -107,7 +107,9 @@ beforeEach(() => {
 });
 /** The MCP card; the Skills card beside it shows its own "n / m" count. */
 const openSkillScan = async () => {
-  const summary = await screen.findByText(/本机发现的 Skills/, { selector: "summary" });
+  const summary = await screen.findByText(/本机发现的 Skills/, {
+    selector: "summary",
+  });
   fireEvent.click(summary);
 };
 const mcpCard = () => screen.getByRole("region", { name: "MCP 服务" });
@@ -257,6 +259,95 @@ describe("connected Skills/MCP page", () => {
         .initialData.apps,
     ).toEqual(server.apps);
   });
+
+  it("distinguishes same-name skills by path only within one repository", async () => {
+    const row = (directory: string, repoName = "repo") => ({
+      key: directory,
+      name: "Review",
+      description: "Review code",
+      directory,
+      repoOwner: "team",
+      repoName,
+      repoBranch: "main",
+    });
+    const variant = row("bench/lean");
+    vi.mocked(skillsApi.discoverAvailable).mockResolvedValue([
+      row("skills/review"),
+      variant,
+      row("other/review", "other"),
+    ]);
+    vi.mocked(skillsApi.installUnified).mockResolvedValue(skill);
+    render(<SkillsMcpView initialApp="codex" />);
+    await screen.findByText("Real Skill");
+    fireEvent.click(screen.getByRole("button", { name: "安装" }));
+    fireEvent.click(screen.getByRole("button", { name: "读取已配置仓库" }));
+    expect(await screen.findByText("skills/review")).toBeVisible();
+    expect(screen.getByText("bench/lean")).toBeVisible();
+    expect(screen.queryByText("other/review")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "安装 Review" })).toBeEnabled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "安装 Review（bench/lean）" }),
+    );
+    await waitFor(() =>
+      expect(skillsApi.installUnified).toHaveBeenCalledWith(variant, "codex"),
+    );
+  });
+
+  it.each(["team/repo:a/review", "legacy-review"])(
+    "never enables a different repository path sharing the installed folder (%s)",
+    async (id) => {
+      const row = (directory: string) => ({
+        key: `team/repo:${directory}`,
+        name: "Review",
+        description: "Review code",
+        directory,
+        repoOwner: "team",
+        repoName: "repo",
+        repoBranch: "main",
+      });
+      const first = row("a/review");
+      const installed = {
+        ...skill,
+        id,
+        name: first.name,
+        directory: "review",
+        repoOwner: first.repoOwner,
+        repoName: first.repoName,
+        apps: { ...skill.apps, codex: true },
+      };
+      vi.mocked(skillsApi.getInstalled).mockResolvedValue([installed]);
+      vi.mocked(skillsApi.discoverAvailable).mockResolvedValue([
+        first,
+        row("b/review"),
+      ]);
+      vi.mocked(skillsApi.installUnified).mockResolvedValue(installed);
+      render(<SkillsMcpView initialApp="claude" />);
+      await screen.findByText("Review");
+      fireEvent.click(screen.getByRole("button", { name: "安装" }));
+      fireEvent.click(screen.getByRole("button", { name: "读取已配置仓库" }));
+      const drawer = within(screen.getByRole("dialog", { name: "安装 Skill" }));
+      await drawer.findByText("b/review");
+      const exact = id === first.key;
+      expect(drawer.getAllByText(/安装目录冲突/)).toHaveLength(exact ? 1 : 2);
+      expect(
+        drawer.queryAllByRole("button", { name: /^(启用|安装) Review/ }),
+      ).toHaveLength(exact ? 1 : 0);
+      expect(skillsApi.installUnified).not.toHaveBeenCalled();
+      if (exact) {
+        fireEvent.click(
+          drawer.getByRole("button", {
+            name: "启用 Review（a/review） 到 Claude Code",
+          }),
+        );
+        await waitFor(() =>
+          expect(skillsApi.installUnified).toHaveBeenCalledWith(
+            first,
+            "claude",
+          ),
+        );
+      }
+    },
+  );
 
   it("opens MCP details from a named button and reports the expanded state", async () => {
     vi.mocked(mcpApi.getAllServers).mockResolvedValue({

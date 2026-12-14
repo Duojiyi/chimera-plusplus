@@ -10,6 +10,20 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.7] - 2026-12-14
+
+### Fixed
+
+- 修复早期数据库在备份阶段因缺少后续版本才新增的表而无法升级。
+- 备份快照不再携带临时代理运行标志，而不改变当前代理的状态或放宽旧备份恢复校验。备份轮转不再按文件名宽泛前缀删除自定义备份。
+- Codex 线路切换显示后端警告；撤销失败可重试，托盘切换线路或原线路被删除后，旧撤销记录失效。
+- 吸收 CC Switch 的两项界面修复：技能安装列表区分同仓同名条目，并阻止对目录冲突条目误启用；会话数量首次加载时不显示虚假的 0。
+- Claude 配额倒计时回归测试兼容夏令时切换。
+
+### Security
+
+- 将 Rust 依赖 `serde_json` 锁定至 1.0.157，纳入 RustSec 公告 RUSTSEC-2026-0649 和 RUSTSEC-2026-0650 的修复。
+
 ## [2.9.6] - 2026-12-03
 
 ### Added

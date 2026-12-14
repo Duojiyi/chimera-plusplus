@@ -362,8 +362,8 @@ impl Database {
     /// state.db file itself). A `.db` file-copy backup is the separate,
     /// same-device, same-account mechanism for an exact local restore, and
     /// keeps provider rows full-fidelity, protected by file permissions
-    /// instead (see `Self::backup_database_file`); only the device-local
-    /// takeover Live backup is dropped from both.
+    /// instead (see `Self::backup_database_file`). Both omit the device-local
+    /// takeover Live backup and reset proxy runtime flags.
     pub fn export_sql_string(&self) -> Result<String, AppError> {
         let snapshot = self.snapshot_to_memory()?;
         Self::apply_export_classification(&snapshot)?;
@@ -384,6 +384,7 @@ impl Database {
     /// projection ledgers dropped. Table-level skips are the caller's
     /// `dump_sql` list.
     fn apply_export_classification(conn: &Connection) -> Result<(), AppError> {
+        Self::prepare_stopped_snapshot(conn)?;
         Self::redact_codex_provider_auth(conn)?;
         Self::redact_mcp_server_secrets(conn)?;
         for key in EXPORT_SKIP_SETTINGS {
@@ -862,7 +863,7 @@ impl Database {
         let write_result = (|| -> Result<(), AppError> {
             // Stage through an in-memory snapshot so the takeover Live backup
             // (MH-17) is dropped before any page reaches the backup file.
-            Self::strip_proxy_live_backup(snapshot)?;
+            Self::prepare_stopped_snapshot(snapshot)?;
             {
                 let mut dest_conn = Connection::open(&partial_path)
                     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -881,7 +882,12 @@ impl Database {
 
         #[cfg(unix)]
         restrict_db_storage_permissions(&db_path);
-        Self::cleanup_db_backups(&backup_dir)?;
+        Self::cleanup_generated_backups(
+            &backup_dir,
+            DB_BACKUP_PREFIX,
+            crate::settings::effective_backup_retain_count(),
+            &backup_path,
+        );
         Ok(Some(backup_path))
     }
 
@@ -918,40 +924,58 @@ impl Database {
         restrict_db_storage_permissions(&db_path);
         let backup_path = Self::unique_backup_path(&backup_dir, PRE_V17_BACKUP_PREFIX);
         self.write_pre_v17_downgrade_backup(&backup_path)?;
-        Self::cleanup_pre_v17_backups(&backup_dir, 2);
+        Self::cleanup_generated_backups(&backup_dir, PRE_V17_BACKUP_PREFIX, 2, &backup_path);
         #[cfg(unix)]
         restrict_db_storage_permissions(&db_path);
         Ok(Some(backup_path))
     }
 
-    fn cleanup_pre_v17_backups(dir: &Path, retain: usize) {
-        let entries = match fs::read_dir(dir) {
-            Ok(iter) => iter
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry.file_name().to_str().is_some_and(|name| {
-                        name.starts_with(PRE_V17_BACKUP_PREFIX) && name.ends_with(".db")
-                    })
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => return,
-        };
-        if entries.len() <= retain {
-            return;
-        }
-        let remove_count = entries.len().saturating_sub(retain);
-        let mut sorted = entries;
-        sorted.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
-        for entry in sorted.into_iter().take(remove_count) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-
     fn write_pre_v17_downgrade_backup(&self, target: &Path) -> Result<(), AppError> {
         // 1. Copy (in memory, so the live file is only read).
         let snapshot = self.snapshot_to_memory()?;
-        // 2. Redact.
-        Self::strip_proxy_live_backup(&snapshot)?;
+        // 2. Schema v1 predates proxy_live_backup. Only skip an absent
+        // object: reject views, unexpected columns or failed reads/writes.
+        Self::validate_backup_schema(&snapshot)?;
+        let has_live_backup: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE name = 'proxy_live_backup' COLLATE NOCASE)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_live_backup {
+            snapshot.prepare(
+                "SELECT app_type, original_config, backed_up_at FROM main.proxy_live_backup LIMIT 0",
+            )?;
+            Self::strip_proxy_live_backup(&snapshot)?;
+        }
+        // On restore, migrate_proxy_config_to_per_app reads takeover from
+        // these three settings, not the singleton's enabled column. Reset
+        // both representations on this private copy, without migrating it.
+        let singleton = Self::table_exists(&snapshot, "proxy_config")?
+            && !Self::has_column(&snapshot, "proxy_config", "app_type")?;
+        if singleton && Self::table_exists(&snapshot, "settings")? {
+            snapshot.execute(
+                "UPDATE OR ABORT main.settings SET value = '0'
+                 WHERE key IN ('proxy_takeover_claude', 'proxy_takeover_codex', 'proxy_takeover_gemini')
+                   AND value IN ('true', '1')",
+                [],
+            )?;
+        }
+        if Self::has_column(&snapshot, "proxy_config", "enabled")? {
+            if Self::has_column(&snapshot, "proxy_config", "proxy_enabled")? {
+                Self::clear_snapshot_proxy_flags(&snapshot)?;
+                if has_live_backup {
+                    Self::validate_stopped_proxy_state_on_conn(&snapshot)?;
+                }
+            } else if singleton {
+                snapshot.execute(
+                    "UPDATE OR ABORT main.proxy_config SET enabled = 0 WHERE enabled != 0",
+                    [],
+                )?;
+            }
+        }
+        // All versioned schemas (v1+) have providers.category; a missing
+        // column is not grounds to skip credential redaction.
         Self::redact_codex_provider_auth(&snapshot)?;
         // 3. VACUUM into a partial file next to the target (same volume), so
         //    the result has no free pages left from the redaction.
@@ -994,42 +1018,85 @@ impl Database {
             .map_err(|e| AppError::Database(format!("清理 Live 备份失败: {e}")))
     }
 
-    /// Only files `backup_database_file` itself generated take part in
-    /// rotation. A backup the user renamed, or any other `.db` placed in
-    /// `backups/`, is never auto-deleted (MH-8e).
-    fn is_rotated_db_backup(path: &Path) -> bool {
-        path.extension().is_some_and(|ext| ext == "db")
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(DB_BACKUP_PREFIX))
+    /// Only for outgoing, private snapshots of the current schema.
+    /// Never repair incoming snapshots or the live DB.
+    fn prepare_stopped_snapshot(conn: &Connection) -> Result<(), AppError> {
+        Self::strip_proxy_live_backup(conn)?;
+        Self::clear_snapshot_proxy_flags(conn)?;
+        Self::validate_stopped_proxy_state_on_conn(conn)
     }
 
-    /// 清理旧的数据库备份，保留最新的 N 个
-    fn cleanup_db_backups(dir: &Path) -> Result<(), AppError> {
-        let retain = crate::settings::effective_backup_retain_count();
-        let entries = match fs::read_dir(dir) {
-            Ok(iter) => iter
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| Self::is_rotated_db_backup(&entry.path()))
-                .collect::<Vec<_>>(),
-            Err(_) => return Ok(()),
+    fn clear_snapshot_proxy_flags(conn: &Connection) -> Result<(), AppError> {
+        conn.execute(
+            "UPDATE OR ABORT main.proxy_config SET enabled = 0, proxy_enabled = 0
+             WHERE enabled != 0 OR proxy_enabled != 0",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn is_rotated_db_backup(path: &Path) -> bool {
+        Self::is_generated_backup(path, DB_BACKUP_PREFIX)
+    }
+
+    /// Match unique_backup_path exactly, not arbitrary renamed backups
+    /// sharing its prefix. Never count directories or follow symlinks.
+    fn is_generated_backup(path: &Path, prefix: &str) -> bool {
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(prefix))
+            .and_then(|name| name.strip_suffix(".db"))
+        else {
+            return false;
         };
+        let timestamp = match id.rsplit_once('_') {
+            Some((stamp, suffix)) if stamp.contains('_') => {
+                if !suffix
+                    .parse::<i32>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == suffix)
+                {
+                    return false;
+                }
+                stamp
+            }
+            _ => id,
+        };
+        const FORMAT: &str = "%Y%m%d_%H%M%S";
+        timestamp.len() == 15
+            && chrono::NaiveDateTime::parse_from_str(timestamp, FORMAT)
+                .is_ok_and(|time| time.format(FORMAT).to_string() == timestamp)
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+    }
 
-        if entries.len() <= retain {
-            return Ok(());
+    /// Keep the newly published safety backup even when clocks moved
+    /// backwards or filesystem mtime resolution leaves several entries tied.
+    fn cleanup_generated_backups(dir: &Path, prefix: &str, retain: usize, published: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut others = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let path = entry.path();
+                path != published && Self::is_generated_backup(&path, prefix)
+            })
+            .collect::<Vec<_>>();
+        let remove_count = others.len().saturating_sub(retain.saturating_sub(1));
+        if remove_count == 0 {
+            return;
         }
-
-        let remove_count = entries.len().saturating_sub(retain);
-        let mut sorted = entries;
-        sorted.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
-
-        for entry in sorted.into_iter().take(remove_count) {
+        others.sort_by_key(|entry| {
+            (
+                entry.metadata().and_then(|m| m.modified()).ok(),
+                entry.file_name(),
+            )
+        });
+        for entry in others.into_iter().take(remove_count) {
             if let Err(err) = fs::remove_file(entry.path()) {
                 log::warn!("删除旧数据库备份失败 {}: {}", entry.path().display(), err);
             }
         }
-        Ok(())
     }
 
     /// 基础状态校验
@@ -1670,7 +1737,8 @@ mod tests {
             .filter(|line| !line.starts_with("-- 生成时间:"))
             .collect::<Vec<_>>()
             .join("\n");
-        let sql = source.export_sql_string()?;
+        // Simulate an unsafe legacy export without using today's normalizer.
+        let sql = Database::dump_sql(&source.snapshot_to_memory()?, super::EXPORT_SKIP_TABLES)?;
         let error = target.import_sql_string(&sql).unwrap_err();
         assert!(
             error.to_string().contains("数据库包含代理运行/接管状态"),
@@ -1713,7 +1781,8 @@ mod tests {
                 .filter(|line| !line.starts_with("-- 生成时间:"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let sql = remote.export_sql_string_for_sync()?;
+            // Legacy snapshots can still arrive through either sync transport.
+            let sql = Database::dump_sql(&remote.snapshot_to_memory()?, super::SYNC_SKIP_TABLES)?;
             let error = local.import_sql_string_for_sync(&sql).unwrap_err();
             assert!(
                 error.to_string().contains("数据库包含代理运行/接管状态"),
@@ -2807,6 +2876,27 @@ mod tests {
     }
 
     #[test]
+    fn rotation_keeps_just_published_backup_with_older_mtime(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for prefix in [super::DB_BACKUP_PREFIX, super::PRE_V17_BACKUP_PREFIX] {
+            let dir = tempfile::tempdir()?;
+            let published = dir.path().join(format!("{prefix}20260101_000000.db"));
+            let prior = dir.path().join(format!("{prefix}20260101_000001.db"));
+            std::fs::write(&prior, b"prior")?;
+            std::fs::write(&published, b"new")?;
+            std::fs::File::options()
+                .write(true)
+                .open(&published)?
+                .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+
+            Database::cleanup_generated_backups(dir.path(), prefix, 1, &published);
+            assert_eq!(std::fs::read(&published)?, b"new");
+            assert!(!prior.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[serial]
     fn backup_rotation_only_deletes_generated_db_backups() -> Result<(), AppError> {
         let old_test_home = std::env::var_os("CC_SWITCH_TEST_HOME");
@@ -2819,8 +2909,12 @@ mod tests {
             let dir = test_home.path().join("rotation-backups");
             std::fs::create_dir_all(&dir).unwrap();
             for name in [
+                "db_backup_keep.db",
+                "db_backup_20260230_000000.db",
+                "db_backup_20260101_000000_01.db",
+                "db_backup_20260101_000000_notes.db",
                 "db_backup_20260101_000000.db",
-                "db_backup_20260102_000000.db",
+                "db_backup_20260102_000000_2.db",
                 "pre_v17_20251231_000000.db",
                 "db_backup_20260103_000000.db",
                 "before-upgrade.db",
@@ -2832,7 +2926,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
 
-            Database::cleanup_db_backups(&dir)?;
+            Database::cleanup_generated_backups(
+                &dir,
+                super::DB_BACKUP_PREFIX,
+                1,
+                &dir.join("db_backup_20260103_000000.db"),
+            );
+            std::fs::write(dir.join("pre_v17_keep.db"), b"x").unwrap();
+            Database::cleanup_generated_backups(
+                &dir,
+                super::PRE_V17_BACKUP_PREFIX,
+                1,
+                &dir.join("pre_v17_20251231_000000.db"),
+            );
 
             let mut remaining = std::fs::read_dir(&dir)
                 .unwrap()
@@ -2843,10 +2949,15 @@ mod tests {
                 remaining,
                 [
                     "before-upgrade.db",
+                    "db_backup_20260101_000000_01.db",
+                    "db_backup_20260101_000000_notes.db",
                     "db_backup_20260103_000000.db",
+                    "db_backup_20260230_000000.db",
+                    "db_backup_keep.db",
                     "db_backup_notes.txt",
                     "other-tool.db",
                     "pre_v17_20251231_000000.db",
+                    "pre_v17_keep.db",
                 ],
                 "rotation must only prune its own db_backup_*.db snapshots"
             );
@@ -2887,6 +2998,7 @@ mod tests {
                     r#"INSERT INTO providers (id, app_type, name, settings_config, meta)
                        VALUES ('relay', 'codex', 'Relay',
                                '{"auth":{"OPENAI_API_KEY":"sk-relay-kept"}}', '{}');
+                       UPDATE proxy_config SET enabled = 1, proxy_enabled = 1, max_retries = 9;
                        INSERT INTO proxy_live_backup (app_type, original_config, backed_up_at)
                        VALUES ('codex',
                                '{"auth":{"tokens":{"access_token":"takeover-live-oauth"}},"config":""}',
@@ -2921,7 +3033,45 @@ mod tests {
                 "provider rows stay full-fidelity"
             );
 
+            drop(backup);
+
+            // A legacy file with active flags is still refused, not repaired.
+            let legacy_path = backup_path.with_file_name("legacy.db");
+            std::fs::copy(&backup_path, &legacy_path).unwrap();
+            let legacy = rusqlite::Connection::open(&legacy_path)?;
+            legacy.execute("UPDATE proxy_config SET proxy_enabled = 1", [])?;
+            drop(legacy);
+            let target = Database::memory()?;
+            let error = target.restore_from_backup("legacy.db").unwrap_err();
+            assert!(error.to_string().contains("数据库包含代理运行/接管状态"));
+            target.validate_stopped_proxy_state()?;
+
+            // Restore the file before SQL imports create safety backups
+            // that could rotate it away under a low retention setting.
+            let restored = Database::memory()?;
+            restored.restore_from_backup(backup_path.file_name().unwrap().to_str().unwrap())?;
+            let imported = Database::memory()?;
+            imported.import_sql_string(&exported)?;
+            let synced = Database::memory()?;
+            synced.import_sql_string_for_sync(&db.export_sql_string_for_sync()?)?;
+            for target in [&restored, &imported, &synced] {
+                target.validate_stopped_proxy_state()?;
+                let conn = crate::database::lock_conn!(target.conn);
+                let retries: i64 = conn.query_row(
+                    "SELECT max_retries FROM proxy_config WHERE app_type = 'codex'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(retries, 9);
+            }
+
             let conn = crate::database::lock_conn!(db.conn);
+            let running: bool = conn.query_row(
+                "SELECT enabled = 1 AND proxy_enabled = 1 FROM proxy_config WHERE app_type = 'codex'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(running);
             let local_rows: i64 =
                 conn.query_row("SELECT COUNT(*) FROM proxy_live_backup", [], |row| {
                     row.get(0)
@@ -2967,6 +3117,77 @@ mod tests {
     }
 
     #[test]
+    fn downgrade_backup_stops_legacy_takeover_before_per_app_migration() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            Database::set_user_version(&conn, 2)?;
+            conn.execute_batch(
+                "DROP TABLE proxy_config;
+                 CREATE TABLE proxy_config (id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL,
+                    listen_port INTEGER, max_retries INTEGER);
+                 INSERT INTO proxy_config VALUES (1, 1, 5012, 3);
+                 INSERT INTO settings (key, value) VALUES
+                    ('proxy_takeover_claude', 'true'), ('proxy_takeover_codex', '1'),
+                    ('proxy_takeover_gemini', 'true'), ('auto_failover_enabled_codex', '1');",
+            )?;
+        }
+
+        // The same unmodified schema still fails the incoming restore gate.
+        let legacy = db.snapshot_to_memory()?;
+        Database::create_tables_on_conn(&legacy)?;
+        assert!(Database::validate_stopped_proxy_state_on_conn(&legacy).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.db");
+        db.write_pre_v17_downgrade_backup(&path)?;
+        let saved = rusqlite::Connection::open(&path)?;
+        assert_eq!(Database::get_user_version(&saved)?, 2);
+        assert!(!Database::has_column(&saved, "proxy_config", "app_type")?);
+        let running = |conn: &rusqlite::Connection| {
+            conn.query_row("SELECT enabled FROM proxy_config WHERE id = 1", [], |row| {
+                row.get::<_, bool>(0)
+            })
+        };
+        assert!(!running(&saved)?);
+        Database::create_tables_on_conn(&saved)?;
+        Database::validate_stopped_proxy_state_on_conn(&saved)?;
+        let retained: bool = saved.query_row(
+            "SELECT auto_failover_enabled = 1 AND listen_port = 5012
+             FROM proxy_config WHERE app_type = 'codex'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(retained);
+        assert!(db.get_bool_flag("proxy_takeover_codex")?);
+        let conn = crate::database::lock_conn!(db.conn);
+        assert!(running(&conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_backup_rejects_invalid_redaction_schema() -> Result<(), AppError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.db");
+        for ddl in [
+            "CREATE VIEW proxy_live_backup AS SELECT 1 AS app_type",
+            "CREATE TABLE proxy_live_backup (unrelated TEXT)",
+            "CREATE INDEX proxy_live_backup ON providers(name)",
+            "ALTER TABLE providers RENAME COLUMN category TO missing_category",
+        ] {
+            let db = Database::memory()?;
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                conn.execute_batch("DROP TABLE proxy_live_backup")?;
+                conn.execute_batch(ddl)?;
+            }
+            assert!(db.write_pre_v17_downgrade_backup(&path).is_err(), "{ddl}");
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[serial]
     fn pre_v17_backup_is_token_free_unrotated_and_restores_as_the_downgrade_path(
     ) -> Result<(), AppError> {
@@ -2989,6 +3210,7 @@ mod tests {
                 // Pre-migration state as 2.7.x left it.
                 let conn = crate::database::lock_conn!(db.conn);
                 Database::set_user_version(&conn, 16)?;
+                conn.execute("UPDATE proxy_config SET enabled = 1, proxy_enabled = 1", [])?;
             }
 
             let path = db.backup_pre_v17_database_file()?.expect("backup created");
@@ -3021,6 +3243,7 @@ mod tests {
             // 2.7.x (schema 16) can open it as-is.
             let backup = rusqlite::Connection::open(&path)?;
             assert_eq!(Database::get_user_version(&backup)?, 16);
+            Database::validate_stopped_proxy_state_on_conn(&backup)?;
             drop(backup);
 
             // Restoring it brings the rows back and migrates them again.
@@ -3028,6 +3251,7 @@ mod tests {
                 let conn = crate::database::lock_conn!(db.conn);
                 conn.execute("DELETE FROM providers WHERE id = 'relay'", [])?;
                 conn.execute("DELETE FROM proxy_live_backup", [])?;
+                conn.execute("UPDATE proxy_config SET enabled = 0, proxy_enabled = 0", [])?;
             }
             db.restore_from_backup(&name)?;
             let conn = crate::database::lock_conn!(db.conn);

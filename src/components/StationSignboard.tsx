@@ -267,11 +267,15 @@ export const StationSignboard: React.FC<StationSignboardProps> = ({
       : measured
         ? "地址可达"
         : "未测速";
-  const handleUndoClick = () => {
+  const handleUndoClick = async () => {
     if (sample || undoing) return;
     if (undoReceipt) {
       setUndoing(true);
-      undoReceipt.onUndo();
+      try {
+        await undoReceipt.onUndo();
+      } finally {
+        setUndoing(false);
+      }
     }
   };
 

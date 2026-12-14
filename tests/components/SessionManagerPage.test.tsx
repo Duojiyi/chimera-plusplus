@@ -370,6 +370,27 @@ describe("SessionManagerPage", () => {
     }
   });
 
+  it("does not report a zero count or an empty history while loading", async () => {
+    let resolve!: (rows: SessionListEntry[]) => void;
+    const pending = new Promise<SessionListEntry[]>((done) => {
+      resolve = done;
+    });
+    const list = vi.spyOn(sessionsApi, "list").mockReturnValueOnce(pending);
+    try {
+      renderPage();
+      expect(
+        await screen.findByRole("img", { name: "正在统计会话" }),
+      ).toBeVisible();
+      expect(screen.queryByText("0")).not.toBeInTheDocument();
+      expect(screen.queryByText("还没有会话记录")).not.toBeInTheDocument();
+      resolve([]);
+      expect(await screen.findByText("还没有会话记录")).toBeVisible();
+      expect(screen.queryByLabelText("正在统计会话")).not.toBeInTheDocument();
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   it("shows a list read failure with a retry instead of an empty list", async () => {
     const list = vi
       .spyOn(sessionsApi, "list")

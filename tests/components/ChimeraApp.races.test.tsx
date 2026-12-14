@@ -634,6 +634,78 @@ describe("release capability navigation", () => {
 });
 
 describe("provider switch receipt", () => {
+  async function switchToBeta() {
+    mount();
+    const button = await screen.findByRole("button", { name: "切换到Beta" });
+    mocks.getCurrent.mockResolvedValue("Beta");
+    fireEvent.click(button);
+    return screen.findByRole("button", { name: "撤销" });
+  }
+
+  it("shows both profile and backfill warnings without claiming success", async () => {
+    mocks.toast.success.mockClear();
+    mocks.switchProvider.mockResolvedValueOnce({
+      warnings: [
+        "active_profile_overrides_routing:dev",
+        "backfill_failed:Alpha",
+      ],
+      routingChanged: false,
+    });
+    await switchToBeta();
+    expect(mocks.toast.warning).toHaveBeenCalledWith("线路配置已写入，请检查", {
+      description: expect.stringMatching(/profile.*上一线路/),
+    });
+    expect(mocks.toast.success).not.toHaveBeenCalledWith(
+      "已应用到 Codex",
+      expect.anything(),
+    );
+  });
+
+  it("enables retry after a failed undo without creating a new receipt", async () => {
+    const undo = await switchToBeta();
+    mocks.switchProvider.mockRejectedValueOnce(new Error("switch rejected"));
+    fireEvent.click(undo);
+    await waitFor(() => expect(undo).toBeEnabled());
+    mocks.getCurrent.mockResolvedValue("Alpha");
+    fireEvent.click(undo);
+    await waitFor(() => expect(undo).not.toBeInTheDocument());
+    expect(mocks.switchProvider.mock.calls).toEqual([
+      ["Beta", "codex"],
+      ["Alpha", "codex"],
+      ["Alpha", "codex"],
+    ]);
+  });
+
+  it("blocks same-tick undo while the tray selection is still loading", async () => {
+    const undo = await switchToBeta();
+    const pending = deferred<{ id: string; source: string }>();
+    mocks.getResolution.mockReturnValueOnce(pending.promise);
+    act(() => {
+      emit("codex", "Alpha");
+      fireEvent.click(undo);
+    });
+    expect(mocks.switchProvider).toHaveBeenCalledTimes(1);
+    expect(undo).not.toBeInTheDocument();
+    await act(async () => {
+      pending.resolve({ id: "Alpha", source: "stored" });
+    });
+    expect(
+      await screen.findByRole("button", { name: /^Alpha，.*当前线路/ }),
+    ).toBeVisible();
+  });
+
+  it.each(["tray", "delete"])(
+    "invalidates stale undo after %s",
+    async (action) => {
+      const undo = await switchToBeta();
+      if (action === "tray") mocks.getCurrent.mockResolvedValue("Alpha");
+      else mocks.getAll.mockResolvedValue({ Beta: provider("Beta") });
+      emit();
+      await waitFor(() => expect(undo).not.toBeInTheDocument());
+      expect(mocks.switchProvider).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("does not issue a success receipt when switching fails", async () => {
     mocks.switchProvider.mockRejectedValueOnce(new Error("switch rejected"));
     mount();
