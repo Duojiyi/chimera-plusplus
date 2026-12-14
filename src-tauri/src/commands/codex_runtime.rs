@@ -2338,20 +2338,38 @@ fn install_runtime_release_with_observer(
     {
         return Err("安装计划中的包名或大小不合法".to_string());
     }
-    std::fs::create_dir_all(staging_root).map_err(|error| format!("创建暂存目录失败: {error}"))?;
-    let package_path = staging_root.join(format!("{}.Msix", plan.package_moniker));
-    let result = (|| {
-        // Same proxy and TLS stack as the update check: the app proxy when
-        // one is set, otherwise the system proxy. The download client also
-        // refuses any non-HTTPS redirect hop. This runs on the blocking
-        // thread that holds the runtime operation lock, so the runtime lock
-        // also covers the download.
+    // All callers hold the cross-process runtime lock. Never trust a cache
+    // hit, even under the right digest name: verify the bytes and signature
+    // again before installing. Keep only the active digest across runs.
+    let package_path =
+        crate::services::bounded_download::codex_cache_path(staging_root, &plan.sha256)?;
+    let started = Instant::now();
+    let cached = match std::fs::symlink_metadata(&package_path) {
+        Ok(meta) if meta.is_file() => {
+            if verify_staged_runtime_package(plan, &package_path).is_ok() {
+                on_progress(plan.size_bytes);
+                true
+            } else {
+                std::fs::remove_file(&package_path)
+                    .map_err(|error| format!("无法清理无效的 Codex 缓存：{error}"))?;
+                false
+            }
+        }
+        Ok(_) => return Err("Codex 缓存路径不是普通文件，已拒绝安装".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("读取 Codex 下载缓存失败：{error}")),
+    };
+    if !cached {
+        // Same proxy and HTTPS-only redirect policy as the update check.
         crate::services::bounded_download::download_to_file_blocking(
-            crate::proxy::http_client::get_for_download()?,
+            crate::proxy::http_client::get_for_codex_update()?,
             plan.package_url.clone(),
             package_path.clone(),
             plan.size_bytes,
-            crate::services::bounded_download::DownloadOptions::default(),
+            crate::services::bounded_download::DownloadOptions {
+                resume_verified_package: true,
+                ..Default::default()
+            },
             on_progress,
         )
         .map_err(|error| {
@@ -2360,7 +2378,20 @@ fn install_runtime_release_with_observer(
                 crate::proxy::http_client::describe_network_mode()
             )
         })?;
-        verify_staged_runtime_package(plan, &package_path)?;
+        if let Err(error) = verify_staged_runtime_package(plan, &package_path) {
+            // Corrupt prefixes or inconsistent server responses cannot enter
+            // the validated cache. The next attempt starts from byte zero.
+            let _ = std::fs::remove_file(&package_path);
+            return Err(error);
+        }
+    }
+    log::info!(
+        "[codex-install] 下载及验证完成 cached={cached} bytes={} elapsed_ms={}",
+        plan.size_bytes,
+        started.elapsed().as_millis()
+    );
+    let install_started = Instant::now();
+    let result = (|| {
         let mut notes = Vec::new();
         if install_mode == InstallMode::Standard {
             let capability = codex_win_engine::probe_capabilities();
@@ -2432,7 +2463,12 @@ fn install_runtime_release_with_observer(
             notes,
         })
     })();
-    let _ = std::fs::remove_file(&package_path);
+    log::info!(
+        "[codex-install] 安装结束 mode={} success={} elapsed_ms={}",
+        mode_label(install_mode),
+        result.is_ok(),
+        install_started.elapsed().as_millis()
+    );
     result
 }
 
@@ -2440,8 +2476,8 @@ fn verify_staged_runtime_package(
     plan: &WindowsReleasePlan,
     package_path: &Path,
 ) -> Result<(), String> {
-    let size = package_path
-        .metadata()
+    let size = crate::security_limits::open_limited_regular_file(package_path, plan.size_bytes)
+        .and_then(|file| file.metadata())
         .map_err(|error| format!("读取安装包信息失败: {error}"))?
         .len();
     let digest = codex_win_engine::sha256_file(package_path)
@@ -5443,7 +5479,7 @@ mod tests {
             .next()
             .unwrap();
         assert!(install.contains("bounded_download::download_to_file_blocking("));
-        assert!(install.contains("crate::proxy::http_client::get_for_download()?,"));
+        assert!(install.contains("crate::proxy::http_client::get_for_codex_update()?,"));
         assert!(install.contains("describe_network_mode()"));
         let skin = include_str!("skin_catalog.rs")
             .split("mod tests {")

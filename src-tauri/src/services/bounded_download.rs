@@ -1,18 +1,12 @@
 //! Bounded, proxy-consistent streaming downloads for large payloads.
 //!
-//! The Codex package and skin packages used to be fetched by the pinned
-//! engine's curl while update checks and catalogs went through the shared
-//! reqwest client, and the two disagreed about proxies: without an app proxy
-//! the package download was forced direct and skin downloads ignored the app
-//! proxy entirely. Users behind a system proxy could see "Codex X available"
-//! and then fail to download it. Payload downloads now use the client the
-//! caller passes in (production passes `proxy::http_client::get()`), so checks
-//! and downloads share one proxy and TLS stack. Production passes
-//! `proxy::http_client::get_for_download()`, the shared proxy settings with a
-//! redirect policy that refuses any non-HTTPS hop.
+//! The caller supplies a client with the same proxy and HTTPS-only redirect
+//! policy as its release lookup: `get_for_codex_update()` for Codex or
+//! `get_for_download()` for skins.
 //!
 //! Bytes land in `<dest>.part` and are renamed into place only after exactly
-//! the expected size arrived; every failure removes the partial file.
+//! the expected size arrived. Only the content-addressed, verified Codex MSIX
+//! opts in to keeping partial bytes on transport failures; skins never resume.
 //! Integrity checks (SHA-256, signatures) stay with the caller.
 
 use std::io::Write;
@@ -35,7 +29,7 @@ pub struct DownloadOptions {
     /// Longest silence tolerated while waiting for the response headers or
     /// for the next body chunk.
     pub stall_timeout: Duration,
-    /// Extra attempts after a transport failure; each restarts from zero.
+    /// Extra attempts after a transport failure or rejected resume.
     pub max_retries: u32,
     /// Base delay before a retry, multiplied by the retry number.
     pub retry_delay: Duration,
@@ -51,6 +45,9 @@ pub struct DownloadOptions {
     /// (`http_client::get_for_download`), since only the first and final URL
     /// are visible here.
     pub require_https: bool,
+    /// Only for an exclusive, content-addressed path whose caller verifies
+    /// the complete SHA-256 and publisher signature before any use.
+    pub resume_verified_package: bool,
 }
 
 impl Default for DownloadOptions {
@@ -63,6 +60,7 @@ impl Default for DownloadOptions {
             progress_step: 512 * 1024,
             progress_interval: Duration::from_millis(200),
             require_https: true,
+            resume_verified_package: false,
         }
     }
 }
@@ -82,6 +80,8 @@ pub enum DownloadError {
     HttpStatus(reqwest::StatusCode),
     /// The declared `Content-Length` differs from the expected size.
     DeclaredSize { expected: u64, declared: u64 },
+    /// The server rejected a range or returned an ambiguous tail.
+    InvalidRange,
     /// More bytes arrived than expected.
     TooLarge { expected: u64 },
     /// The body ended before the expected size was reached.
@@ -136,6 +136,7 @@ impl std::fmt::Display for DownloadError {
                 f,
                 "服务器声明的文件大小（{declared} 字节）与预期的 {expected} 字节不符，已拒绝下载"
             ),
+            Self::InvalidRange => f.write_str("服务器未返回有效的续传数据，已放弃该断点"),
             Self::TooLarge { expected } => {
                 write!(f, "收到的数据超过预期的 {expected} 字节，已中止下载")
             }
@@ -245,15 +246,134 @@ fn publish(part: &Path, dest: &Path) -> Result<(), DownloadError> {
     Err(DownloadError::Io(format!("保存下载文件失败：{first}")))
 }
 
+/// Wangnov/Codex-App-Manager's persistent download cache is the design
+/// reference. Unlike a URL cache, we key by the complete expected digest:
+/// redirects and signed download URLs are ephemeral and never written here.
+/// Called under the Codex runtime operation lock. Retain just one package;
+/// no wildcard deletion, directory traversal or removal of unrelated files.
+pub(crate) fn codex_cache_path(root: &Path, sha256: &str) -> Result<PathBuf, String> {
+    const PREFIX: &str = "chimera-msix-v1-";
+    let valid_key = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    if !valid_key(sha256) {
+        return Err("Codex 安装计划缺少有效的 SHA-256".to_string());
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("创建下载缓存目录失败：{e}"))?;
+    let key = sha256.to_ascii_lowercase();
+    let dest = root.join(format!("{PREFIX}{key}.Msix"));
+    let entries = crate::security_limits::read_dir_without_links(root)
+        .map_err(|e| format!("无法安全读取下载缓存目录：{e}"))?;
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PREFIX))
+            .and_then(|n| {
+                n.strip_suffix(".Msix")
+                    .or_else(|| n.strip_suffix(".Msix.part"))
+            })
+            .filter(|id| valid_key(id))
+        else {
+            continue;
+        };
+        if !id.eq_ignore_ascii_case(&key) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            std::fs::remove_file(entry.path()).map_err(|e| format!("清理旧版下载缓存失败：{e}"))?;
+        }
+    }
+    Ok(dest)
+}
+
+/// Never append directly to a pre-existing file: even a regular file can
+/// be a hard link. On a valid 206, copy only the bounded prefix into a new
+/// private file, then atomically replace the partial before writing the tail.
+/// Normal cold downloads and a server's full 200 fallback do not copy data.
+async fn open_partial(part: &Path, offset: u64) -> Result<std::fs::File, DownloadError> {
+    if offset == 0 {
+        discard_partial(part);
+        return std::fs::File::create_new(part)
+            .map_err(|e| DownloadError::Io(format!("无法创建临时下载文件：{e}")));
+    }
+    let path = part.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        use std::io::Read;
+        let source = crate::security_limits::open_limited_regular_file(&path, offset)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("下载目录无效"))?;
+        let mut fresh = tempfile::NamedTempFile::new_in(parent)?;
+        if std::io::copy(&mut source.take(offset), fresh.as_file_mut())? != offset {
+            return Err(std::io::Error::other("下载断点已变化"));
+        }
+        fresh.persist(path).map_err(|error| error.error)
+    })
+    .await
+    .map_err(|_| DownloadError::Io("准备下载断点时任务中断".to_string()))?
+    .map_err(|e| DownloadError::Io(format!("准备下载断点失败：{e}")))
+}
+
+fn resume_offset(part: &Path, expected: u64) -> u64 {
+    crate::security_limits::open_limited_regular_file(part, expected.saturating_sub(1))
+        .and_then(|file| file.metadata())
+        .map_or(0, |meta| meta.len())
+}
+
+/// Range is sent for a suffix extending to EOF. Accept exactly that segment
+/// of the pinned identity representation, never a multipart/encoded stream.
+fn response_offset(
+    response: &reqwest::Response,
+    requested: u64,
+    expected: u64,
+) -> Result<u64, DownloadError> {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE};
+    let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && requested > 0 {
+        return Err(DownloadError::InvalidRange);
+    }
+    if !status.is_success() {
+        return Err(DownloadError::HttpStatus(status));
+    }
+    let headers = response.headers();
+    if headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(DownloadError::InvalidRange);
+    }
+    match status {
+        reqwest::StatusCode::OK if !headers.contains_key(CONTENT_RANGE) => Ok(0),
+        reqwest::StatusCode::PARTIAL_CONTENT if requested > 0 && requested < expected => {
+            let range = format!("bytes {requested}-{}/{expected}", expected - 1);
+            let mut values = headers.get_all(CONTENT_RANGE).iter();
+            if values
+                .next()
+                .is_some_and(|v| v.as_bytes() == range.as_bytes())
+                && values.next().is_none()
+                && !headers.get_all(CONTENT_TYPE).iter().any(|v| {
+                    v.to_str()
+                        .is_ok_and(|s| s.to_ascii_lowercase().starts_with("multipart/"))
+                })
+                && response
+                    .content_length()
+                    .is_none_or(|size| size == expected - requested)
+            {
+                Ok(requested)
+            } else {
+                Err(DownloadError::InvalidRange)
+            }
+        }
+        _ => Err(DownloadError::InvalidRange),
+    }
+}
+
 /// Progress callback shared with the task that runs the download.
 pub type ProgressCallback = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
 /// Stream `url` into `dest`, accepting exactly `expected_size` bytes.
 ///
 /// Writes go to `<dest>.part`, which is renamed to `dest` only after the
-/// full size arrived and is removed on every failure. Transport failures and
-/// stalls are retried from a clean start up to `options.max_retries` times;
-/// HTTP errors and size violations are not.
+/// full size arrived. Only the signed MSIX can resume a partial; ordinary
+/// downloads restart cleanly on every retry. HTTP errors (except a rejected
+/// range) and overflows are not retried.
 ///
 /// File writes are synchronous buffered writes, as in the rest of the
 /// download code; they are short compared with the network waits.
@@ -278,6 +398,7 @@ pub async fn download_to_file(
     let part = partial_path(dest);
     log::info!("[download] 开始下载 host={host} bytes={expected_size}");
     let mut retries = 0_u32;
+    let elapsed = Instant::now();
     loop {
         let started = Instant::now();
         let attempt =
@@ -286,12 +407,24 @@ pub async fn download_to_file(
             break;
         };
         // The attempt has returned, so its file handle is closed already.
-        discard_partial(&part);
+        let interrupted = error.is_retryable()
+            || (options.resume_verified_package
+                && matches!(error, DownloadError::SizeMismatch { .. }));
+        let keep = options.resume_verified_package && interrupted;
+        if !keep {
+            discard_partial(&part);
+        }
         let budget_left = started.elapsed() < options.total_timeout;
-        if error.is_retryable() && budget_left && retries < options.max_retries {
+        let reset_range =
+            options.resume_verified_package && matches!(error, DownloadError::InvalidRange);
+        if (interrupted || reset_range) && budget_left && retries < options.max_retries {
             retries += 1;
             log::warn!("[download] host={host} 第 {retries} 次重试，上次失败：{error}");
-            on_progress(0);
+            on_progress(if keep {
+                resume_offset(&part, expected_size)
+            } else {
+                0
+            });
             tokio::time::sleep(options.retry_delay.saturating_mul(retries)).await;
             continue;
         }
@@ -309,7 +442,10 @@ pub async fn download_to_file(
         discard_partial(&part);
         return Err(error);
     }
-    log::info!("[download] 下载完成 host={host} bytes={expected_size} retries={retries}");
+    log::info!(
+        "[download] 下载完成 host={host} bytes={expected_size} retries={retries} elapsed_ms={}",
+        elapsed.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -321,11 +457,20 @@ async fn download_attempt(
     options: &DownloadOptions,
     on_progress: &(dyn Fn(u64) + Sync),
 ) -> Result<(), DownloadError> {
-    let request = client
+    let requested = if options.resume_verified_package {
+        resume_offset(part, expected)
+    } else {
+        0
+    };
+    let mut request = client
         .get(url.clone())
         .header(reqwest::header::USER_AGENT, DOWNLOAD_USER_AGENT)
-        .timeout(options.total_timeout)
-        .send();
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .timeout(options.total_timeout);
+    if requested > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={requested}-"));
+    }
+    let request = request.send();
     let mut response = match tokio::time::timeout(options.stall_timeout, request).await {
         Err(_) => return Err(DownloadError::Stalled(options.stall_timeout)),
         Ok(Err(error)) => return Err(DownloadError::transport(&error)),
@@ -334,23 +479,26 @@ async fn download_attempt(
     if options.require_https && response.url().scheme() != "https" {
         return Err(DownloadError::InsecureUrl);
     }
-    let status = response.status();
-    if !status.is_success() {
-        return Err(DownloadError::HttpStatus(status));
-    }
+    let offset = response_offset(&response, requested, expected)?;
     // Reject a wrong declared size before creating any file.
     if let Some(declared) = response.content_length() {
-        if declared != expected {
-            return Err(DownloadError::DeclaredSize { expected, declared });
+        if declared != expected - offset {
+            return Err(DownloadError::DeclaredSize {
+                expected: expected - offset,
+                declared,
+            });
         }
     }
 
-    let file = std::fs::File::create(part)
-        .map_err(|error| DownloadError::Io(format!("无法创建临时下载文件：{error}")))?;
+    let file = open_partial(part, offset).await?;
+    if requested > 0 {
+        log::info!("[download] 续传 requested={requested} accepted={offset}");
+        on_progress(offset);
+    }
     let mut writer = std::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
     let step = options.progress_step.max(1);
-    let mut received: u64 = 0;
-    let mut reported: u64 = 0;
+    let mut received = offset;
+    let mut reported = offset;
     let mut reported_at = Instant::now();
     loop {
         let chunk = match tokio::time::timeout(options.stall_timeout, response.chunk()).await {
@@ -436,6 +584,7 @@ mod tests {
     struct TestServer {
         url: String,
         connections: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
     }
 
     /// A raw HTTP/1.1 server on 127.0.0.1 that answers one connection per
@@ -446,13 +595,16 @@ mod tests {
         let address = listener.local_addr().expect("listener address");
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = connections.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
         std::thread::spawn(move || {
             for reply in replies {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
                 accepted.fetch_add(1, Ordering::SeqCst);
-                read_request_head(&mut stream);
+                let head = read_request_head(&mut stream);
+                recorded.lock().unwrap().push(head);
                 match reply {
                     Reply::Hangup => {}
                     Reply::Send(bytes) => {
@@ -470,10 +622,11 @@ mod tests {
         TestServer {
             url: format!("http://{address}/payload.bin"),
             connections,
+            requests,
         }
     }
 
-    fn read_request_head(stream: &mut TcpStream) {
+    fn read_request_head(stream: &mut TcpStream) -> String {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
@@ -483,6 +636,7 @@ mod tests {
                 Ok(read) => request.extend_from_slice(&buffer[..read]),
             }
         }
+        String::from_utf8_lossy(&request).to_ascii_lowercase()
     }
 
     fn http_response(status: &str, content_length: Option<usize>, body: &[u8]) -> Vec<u8> {
@@ -520,7 +674,165 @@ mod tests {
             progress_step: 256,
             progress_interval: Duration::ZERO,
             require_https: false,
+            resume_verified_package: false,
         }
+    }
+
+    fn resumable_options() -> DownloadOptions {
+        DownloadOptions {
+            resume_verified_package: true,
+            ..test_options()
+        }
+    }
+
+    fn range_response(headers: &str, body: &str) -> Reply {
+        Reply::Send(
+            format!("HTTP/1.1 206 Partial Content\r\nconnection: close\r\n{headers}\r\n\r\n{body}")
+                .into_bytes(),
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupted_msix_resumes_with_a_validated_suffix_on_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = codex_cache_path(dir.path(), &"a".repeat(64)).unwrap();
+        let server = serve(vec![
+            Reply::Send(http_response("200 OK", None, b"abc")),
+            range_response("Content-Range: bytes 3-5/6\r\nContent-Length: 3", "def"),
+        ]);
+        let client = loopback_client();
+        let opts = resumable_options();
+        let first = download_to_file(&client, &server.url, &dest, 6, &opts, &|_| {}).await;
+        assert!(matches!(
+            first,
+            Err(DownloadError::SizeMismatch { actual: 3, .. })
+        ));
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(partial_path(&dest)).unwrap(), b"abc");
+        let progress = Mutex::new(Vec::new());
+        download_to_file(&client, &server.url, &dest, 6, &opts, &|n| {
+            progress.lock().unwrap().push(n)
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        assert!(!partial_path(&dest).exists());
+        assert_eq!(*progress.lock().unwrap(), [3, 6]);
+        let requests = server.requests.lock().unwrap();
+        assert!(!requests[0].contains("range:"));
+        assert!(requests[1].contains("\r\nrange: bytes=3-\r\n"));
+        assert!(requests[1].contains("\r\naccept-encoding: identity\r\n"));
+    }
+
+    #[tokio::test]
+    async fn ignores_a_stale_prefix_if_server_returns_full_body_or_rejects_range() {
+        for rejected in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("payload.Msix");
+            std::fs::write(partial_path(&dest), b"wrong").unwrap();
+            let mut replies = Vec::new();
+            if rejected {
+                replies.push(Reply::Send(http_response(
+                    "416 Range Not Satisfiable",
+                    Some(0),
+                    b"",
+                )));
+            }
+            replies.push(Reply::Send(http_response("200 OK", Some(6), b"abcdef")));
+            let server = serve(replies);
+            let opts = DownloadOptions {
+                max_retries: 1,
+                ..resumable_options()
+            };
+            download_to_file(&loopback_client(), &server.url, &dest, 6, &opts, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+            let requests = server.requests.lock().unwrap();
+            assert!(requests[0].contains("range: bytes=5-"));
+            if rejected {
+                assert_eq!(requests.len(), 2);
+                assert!(!requests[1].contains("range:"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_or_ambiguous_partial_responses_before_publication() {
+        for header in [
+            "Content-Range: bytes 2-5/6",
+            "Content-Range: bytes 3-4/6",
+            "Content-Range: bytes 3-5/7",
+            "Content-Range: bytes 3-5/*",
+            "Content-Range: bytes 3-5/6\r\nContent-Length: 2",
+            "Content-Range: bytes 3-5/6\r\nContent-Range: bytes 3-5/6",
+            "Content-Range: bytes 3-5/6\r\nContent-Encoding: gzip",
+            "Content-Range: bytes 3-5/6\r\nContent-Type: multipart/byteranges",
+            "Content-Length: 3",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("payload.Msix");
+            std::fs::write(partial_path(&dest), b"abc").unwrap();
+            let server = serve(vec![range_response(header, "def")]);
+            let outcome = download_to_file(
+                &loopback_client(),
+                &server.url,
+                &dest,
+                6,
+                &resumable_options(),
+                &|_| {},
+            )
+            .await;
+            assert!(
+                matches!(outcome, Err(DownloadError::InvalidRange)),
+                "{header}: {outcome:?}"
+            );
+            assert_nothing_left(&dest);
+        }
+    }
+
+    #[tokio::test]
+    async fn never_writes_through_an_existing_hard_link_while_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("payload.Msix");
+        let other = dir.path().join("keep.bin");
+        std::fs::write(&other, b"abc").unwrap();
+        std::fs::hard_link(&other, partial_path(&dest)).unwrap();
+        let server = serve(vec![range_response("Content-Range: bytes 3-5/6", "def")]);
+        download_to_file(
+            &loopback_client(),
+            &server.url,
+            &dest,
+            6,
+            &resumable_options(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        assert_eq!(std::fs::read(&other).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn msix_cache_uses_pinned_digest_and_prunes_only_its_own_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for key in ["", "../bad", &"x".repeat(64)] {
+            assert!(codex_cache_path(dir.path(), key).is_err());
+        }
+        let old = codex_cache_path(dir.path(), &"a".repeat(64)).unwrap();
+        let custom = dir.path().join("chimera-msix-v1-personal.Msix");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(partial_path(&old), b"old partial").unwrap();
+        std::fs::write(&custom, b"keep").unwrap();
+        let active = codex_cache_path(dir.path(), &"B".repeat(64)).unwrap();
+        assert_nothing_left(&old);
+        std::fs::write(partial_path(&active), b"active").unwrap();
+        assert_eq!(
+            codex_cache_path(dir.path(), &"b".repeat(64)).unwrap(),
+            active
+        );
+        assert_eq!(std::fs::read(partial_path(&active)).unwrap(), b"active");
+        assert_eq!(std::fs::read(custom).unwrap(), b"keep");
     }
 
     fn assert_nothing_left(dest: &Path) {
