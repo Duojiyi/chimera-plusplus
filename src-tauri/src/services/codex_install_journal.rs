@@ -293,14 +293,14 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_journal_degrades_to_empty() {
+    fn corrupt_journal_is_hidden_from_read_only_views_but_not_overwritten() {
         let (dir, journal) = journal();
-        std::fs::write(dir.path().join(JOURNAL_FILENAME), "not json").unwrap();
+        let path = dir.path().join(JOURNAL_FILENAME);
+        std::fs::write(&path, "not json").unwrap();
         assert!(journal.load().is_empty());
-        // 仍可正常写入新条目
-        journal
+        assert!(journal
             .begin("v", "portable", "mirror:latest", None)
-            .unwrap();
-        assert_eq!(journal.load().len(), 1);
+            .is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
     }
 }

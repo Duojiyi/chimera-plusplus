@@ -483,19 +483,19 @@ fn apply_lifecycle_proxy(
         apply_global_proxy_env(cmd);
         return Ok(());
     }
-    let inherited = [
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
+    let nonempty = |key: &&str| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    let npm_proxy = [
         "npm_config_https_proxy",
         "NPM_CONFIG_HTTPS_PROXY",
         "npm_config_proxy",
         "NPM_CONFIG_PROXY",
     ]
     .iter()
-    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
-    let proxy = match codex_update_route()? {
+    .any(nonempty);
+    let system_env = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .any(nonempty);
+    let (proxy, explicit_app) = match codex_update_route()? {
         UpdateRoute::Direct => {
             for key in [
                 "HTTP_PROXY",
@@ -509,18 +509,20 @@ fn apply_lifecycle_proxy(
             }
             return Ok(());
         }
-        _ if inherited => return Ok(()),
+        // Package-manager-specific overrides remain its user's policy.
+        _ if npm_proxy => return Ok(()),
+        UpdateRoute::System if system_env => return Ok(()),
         UpdateRoute::System => {
             #[cfg(windows)]
             {
-                crate::proxy::http_client::windows_cli_proxy()?
+                (crate::proxy::http_client::windows_cli_proxy()?, false)
             }
             #[cfg(not(windows))]
             {
-                None
+                (None, false)
             }
         }
-        UpdateRoute::App(url) => Some(url),
+        UpdateRoute::App(url) => (Some(url), true),
     };
     if let Some(url) = proxy {
         let vars = global_proxy_env(&url, false, |key| std::env::var_os(key).is_some());
@@ -528,7 +530,7 @@ fn apply_lifecycle_proxy(
             return Err("当前安装工具不支持应用代理协议，请配置 HTTP(S) 代理后再试".into());
         }
         for (key, value) in vars {
-            if std::env::var_os(key).is_none_or(|v| v.is_empty()) {
+            if explicit_app || std::env::var_os(key).is_none_or(|v| v.is_empty()) {
                 cmd.env(key, value);
             }
         }
