@@ -779,6 +779,9 @@ pub struct AppSettings {
     /// The backend itself never performs the network request implicitly.
     #[serde(default = "default_true")]
     pub check_codex_updates_on_start: bool,
+    /// Allow a direct retry only if an automatically detected local proxy is offline.
+    #[serde(default)]
+    pub codex_allow_direct_fallback: bool,
     /// Whether the frontend validates the active provider after startup.
     #[serde(default = "default_true")]
     pub check_provider_status_on_start: bool,
@@ -912,6 +915,7 @@ impl Default for AppSettings {
             codex_portable_root: None,
             codex_external_portable_root: None,
             check_codex_updates_on_start: true,
+            codex_allow_direct_fallback: false,
             check_provider_status_on_start: true,
             gemini_config_dir: None,
             grok_config_dir: None,

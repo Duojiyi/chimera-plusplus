@@ -373,20 +373,13 @@ fn managed_root_for_maintenance() -> Result<PathBuf, String> {
 /// so the destructive swap only ever runs against a directory that is either
 /// absent, empty, or already a genuine Codex install.
 fn ensure_portable_root_safe_for_install(portable_root: &Path) -> Result<(), String> {
-    // Best-effort hygiene, not part of the safety contract below: every past
-    // rollback leaves its replaced install (`Codex.replaced-*`) behind
-    // forever (nothing in this codebase or the pinned engine ever deletes
-    // it — the engine only auto-deletes the *other* backup prefix,
-    // `Codex.rollback-*`, and only right after a successful install/update).
-    // Left unchecked this is an unbounded, invisible-to-the-user leak of a
-    // full Codex install (hundreds of MB) per rollback. Keep at most the
-    // single newest spare copy — that is also the one `rollback_codex_runtime`
-    // would act on — and clean up the rest before starting a new install.
-    sweep_stale_portable_backups(portable_root);
-
-    let exists = portable_root.is_dir();
-    if !exists {
-        return Ok(());
+    // Merely validating a destination must not touch its siblings. Older
+    // recovery artifacts have no durable proof that they belong to this root.
+    match std::fs::symlink_metadata(portable_root) {
+        Ok(entry) if entry.is_dir() && !entry.file_type().is_symlink() => {}
+        Ok(_) => return Err("Codex 免安装目标必须是目录".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("无法检查 Codex 免安装目录：{error}")),
     }
     let is_empty = std::fs::read_dir(portable_root)
         .map_err(|error| format!("无法读取 Codex portable root：{error}"))?
@@ -404,80 +397,6 @@ fn ensure_portable_root_safe_for_install(portable_root: &Path) -> Result<(), Str
          或指向一个已有的 Codex 便携版安装目录。",
         portable_root.display()
     ))
-}
-
-/// Keep at most the single newest `Codex.rollback-*` sibling and the single
-/// newest `Codex.replaced-*` sibling of `portable_root`, deleting older ones
-/// of each prefix.
-///
-/// The two prefixes must be swept as SEPARATE pools, never compared against
-/// each other by mtime: the pinned engine's `latest_portable_rollback` (the
-/// function `rollback_codex_runtime` and the crash-recovery banner act on)
-/// matches only `Codex.rollback-*` — `Codex.replaced-*` (left behind when a
-/// user rolls back) is restorable by no code path at all, only useful for
-/// manual recovery. A pooled newest-by-mtime sweep would, after a
-/// "roll back to v1, then a later update crashes" sequence, delete the
-/// journal-referenced `rollback-*` (older extraction mtime) in favor of an
-/// unrestorable `replaced-*` — destroying the exact crash-recovery backup
-/// this install flow depends on, before the new download even starts.
-///
-/// Within one prefix, older entries genuinely are unreachable: the engine
-/// deletes its `rollback-*` after each successful install, so survivors are
-/// crash artifacts, and both the engine's restore and our recovery arm pick
-/// the newest by mtime. Best-effort: read/delete failures are logged and
-/// otherwise ignored — opportunistic hygiene, not a correctness requirement
-/// of the caller.
-fn sweep_stale_portable_backups(portable_root: &Path) {
-    let Some(parent) = portable_root.parent() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    let mut rollback_backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    let mut replaced_backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let pool = if name.starts_with("Codex.rollback-") {
-            &mut rollback_backups
-        } else if name.starts_with("Codex.replaced-") {
-            &mut replaced_backups
-        } else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() || file_type.is_symlink() {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        pool.push((modified, entry.path()));
-    }
-    for backups in [&mut rollback_backups, &mut replaced_backups] {
-        if backups.len() <= 1 {
-            continue;
-        }
-        backups.sort_by_key(|(modified, _)| *modified);
-        // Keep the last (newest) entry of this prefix; remove the rest.
-        for (_, path) in &backups[..backups.len() - 1] {
-            if let Err(error) = std::fs::remove_dir_all(path) {
-                log::warn!(
-                    "[portable-backup-sweep] 清理旧回滚备份 {} 失败: {error}",
-                    path.display()
-                );
-            } else {
-                log::info!(
-                    "[portable-backup-sweep] 已清理旧回滚备份 {}",
-                    path.display()
-                );
-            }
-        }
-    }
 }
 
 fn process_install_mode(source: &str) -> String {
@@ -4891,43 +4810,30 @@ mod tests {
         assert!(root.join("thesis.docx").exists());
     }
 
-    // ── Stale portable-backup sweep ──────────────────────────────────────
-
     #[test]
-    fn backup_sweep_never_trades_a_rollback_backup_for_a_newer_replaced_one() {
-        // `latest_portable_rollback` (the engine fn crash recovery and the
-        // rollback command act on) matches ONLY `Codex.rollback-*`;
-        // `Codex.replaced-*` is restorable by no code path. The sweep must
-        // therefore prune the two prefixes as separate pools — a pooled
-        // newest-by-mtime sweep would delete the only restorable backup
-        // whenever an (unrestorable) replaced-* happens to be newer, which
-        // is exactly the "rolled back earlier, later update crashed" state
-        // crash recovery exists for.
+    fn portable_validation_never_deletes_unowned_siblings() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let portable_root = dir.path().join("Codex");
-
-        let mkdir_ordered = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::create_dir(&path).expect("create backup dir");
-            // Distinct mtimes: directory mtime is its creation time and NTFS
-            // resolution is far finer than this sleep.
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            path
-        };
-        let rollback_old = mkdir_ordered("Codex.rollback-20260101-000000");
-        let rollback_new = mkdir_ordered("Codex.rollback-20260201-000000");
-        let replaced_old = mkdir_ordered("Codex.replaced-20260301-000000");
-        let replaced_new = mkdir_ordered("Codex.replaced-20260401-000000");
-
-        super::sweep_stale_portable_backups(&portable_root);
-
-        assert!(
-            rollback_new.exists(),
-            "newest rollback-* must survive even though every replaced-* has a newer mtime"
-        );
-        assert!(replaced_new.exists(), "newest replaced-* must survive");
-        assert!(!rollback_old.exists(), "older rollback-* should be pruned");
-        assert!(!replaced_old.exists(), "older replaced-* should be pruned");
+        let portable_root = dir.path().join("New-Codex");
+        let siblings = [
+            dir.path().join("Codex.rollback-20260101-000000"),
+            dir.path().join("Codex.rollback-manual"),
+            dir.path().join("Codex.replaced-old"),
+            dir.path().join("Codex.replaced-user-data"),
+        ];
+        for path in &siblings {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("notes.txt"), "keep").unwrap();
+        }
+        super::ensure_portable_root_safe_for_install(&portable_root).unwrap();
+        std::fs::create_dir(&portable_root).unwrap();
+        std::fs::write(portable_root.join("unrelated.txt"), "do not replace").unwrap();
+        assert!(super::ensure_portable_root_safe_for_install(&portable_root).is_err());
+        for path in siblings {
+            assert_eq!(
+                std::fs::read_to_string(path.join("notes.txt")).unwrap(),
+                "keep"
+            );
+        }
     }
 
     // ── Engine error wording ─────────────────────────────────────────────

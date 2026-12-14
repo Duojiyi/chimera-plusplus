@@ -22,6 +22,8 @@ fn merge_settings_for_save(
         .max(incoming.settings_migration_version);
     // This device-local path is changed by the Codex runtime folder selector.
     incoming.codex_external_portable_root = existing.codex_external_portable_root.clone();
+    // A stale settings form may not change opt-in proxy fallback.
+    incoming.codex_allow_direct_fallback = existing.codex_allow_direct_fallback;
     match (&mut incoming.webdav_sync, &existing.webdav_sync) {
         // incoming 没有 webdav → 保留现有
         (None, _) => {
@@ -119,6 +121,7 @@ pub struct PreferencesPatch {
     codex_update_source: Option<String>,
     codex_install_mode: Option<String>,
     check_codex_updates_on_start: Option<bool>,
+    codex_allow_direct_fallback: Option<bool>,
     check_provider_status_on_start: Option<bool>,
     show_provider_balance: Option<bool>,
     minimize_to_tray_on_close: Option<bool>,
@@ -142,6 +145,9 @@ impl PreferencesPatch {
         }
         if let Some(value) = self.check_codex_updates_on_start {
             settings.check_codex_updates_on_start = value;
+        }
+        if let Some(value) = self.codex_allow_direct_fallback {
+            settings.codex_allow_direct_fallback = value;
         }
         if let Some(value) = self.check_provider_status_on_start {
             settings.check_provider_status_on_start = value;
@@ -1197,6 +1203,23 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn codex_direct_fallback_is_opt_in_and_survives_an_unrelated_save() {
+        let mut current = AppSettings::default();
+        let stale = current.clone();
+        assert!(!current.codex_allow_direct_fallback);
+        let opt_in: super::PreferencesPatch =
+            serde_json::from_value(serde_json::json!({ "codexAllowDirectFallback": true }))
+                .unwrap();
+        opt_in.apply(&mut current);
+        assert!(merge_settings_for_save(stale, &current).codex_allow_direct_fallback);
+        let opt_out: super::PreferencesPatch =
+            serde_json::from_value(serde_json::json!({ "codexAllowDirectFallback": false }))
+                .unwrap();
+        opt_out.apply(&mut current);
+        assert!(!current.codex_allow_direct_fallback);
     }
 
     #[test]

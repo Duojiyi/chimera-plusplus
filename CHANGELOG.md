@@ -10,6 +10,12 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.8] - 2026-12-14
+
+### Fixed
+
+- Codex CLI 检测不到远程版本时，不再把已安装的本地版本显示为已确认就绪。
+
 ## [2.9.7] - 2026-12-14
 
 ### Fixed

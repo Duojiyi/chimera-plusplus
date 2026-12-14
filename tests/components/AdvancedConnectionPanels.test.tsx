@@ -43,6 +43,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(invoke).mockImplementation(async (command) => {
     if (command === "get_global_proxy_url") return null;
+    if (command === "get_settings") return { codexAllowDirectFallback: false };
     if (command === "get_proxy_status") return { running: false };
     if (command === "get_proxy_takeover_status")
       return { codex: false, claude: false, gemini: false };
@@ -51,7 +52,7 @@ beforeEach(() => {
     return undefined;
   });
 });
-it("reads global proxy only on mount; tests and saves through real command adapters only on click", async () => {
+it("only reads proxy preferences on mount; tests and saves through real command adapters only on click", async () => {
   mount(<OutboundProxyPanel />);
   const input = await screen.findByPlaceholderText(
     "http://127.0.0.1:7890 / socks5://127.0.0.1:1080",
@@ -59,7 +60,9 @@ it("reads global proxy only on mount; tests and saves through real command adapt
   expect(
     vi
       .mocked(invoke)
-      .mock.calls.every(([command]) => command === "get_global_proxy_url"),
+      .mock.calls.every(([command]) =>
+        ["get_global_proxy_url", "get_settings"].includes(command),
+      ),
   ).toBe(true);
   fireEvent.change(input, { target: { value: "socks5://127.0.0.1:1080" } });
   fireEvent.click(screen.getByTitle("settings.globalProxy.test"));
@@ -76,6 +79,30 @@ it("reads global proxy only on mount; tests and saves through real command adapt
   );
   expect(invoke).not.toHaveBeenCalledWith("start_proxy_server");
 });
+it("requires an explicit opt-in before saving direct Codex updates", async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "get_global_proxy_url") return null;
+    if (command === "get_settings") return {};
+    if (command === "patch_preferences")
+      return { codexAllowDirectFallback: true };
+    return undefined;
+  });
+  mount(<OutboundProxyPanel />);
+  const optIn = await screen.findByRole("checkbox", {
+    name: "settings.codexUpdateDirectFallback",
+  });
+  expect(optIn).not.toBeChecked();
+  expect(invoke).not.toHaveBeenCalledWith(
+    "patch_preferences",
+    expect.anything(),
+  );
+  fireEvent.click(optIn);
+  await waitFor(() => expect(optIn).toBeChecked());
+  expect(invoke).toHaveBeenCalledWith("patch_preferences", {
+    patch: { codexAllowDirectFallback: true },
+  });
+});
+
 it("does not render editable global settings after a read error", async () => {
   vi.mocked(invoke).mockRejectedValue(new Error("failed"));
   mount(<OutboundProxyPanel />);

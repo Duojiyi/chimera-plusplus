@@ -54,6 +54,7 @@ interface ToolVersion {
   name: string;
   version: string | null;
   latest_version: string | null;
+  update_error?: string | null;
   error: string | null;
   // 后端已定位到可执行文件但 --version 报错（装了却跑不起来）。直接读此字段，
   // 不要靠匹配 error 文案反推——避免前端与后端字符串硬耦合。
@@ -1060,6 +1061,9 @@ export function AboutSection({
               (isLoadingTools && !toolVersionByName.has(toolName));
             const detectionFailed =
               failedTools[toolName] || (!tool && !isToolVersionLoading);
+            const remoteVersionUnknown = Boolean(
+              tool?.version && !tool.latest_version,
+            );
             const isOutdated = isUpdateAvailable(
               tool?.version,
               tool?.latest_version,
@@ -1123,8 +1127,16 @@ export function AboutSection({
                       <span className="mt-1 shrink-0 rounded-full border border-yellow-500/20 bg-yellow-500/10 px-1.5 py-0.5 text-[10px] text-yellow-600 dark:text-yellow-400">
                         {t("settings.updateAvailableShort")}
                       </span>
+                    ) : remoteVersionUnknown ? (
+                      <AlertCircle
+                        className="mt-1 h-4 w-4 shrink-0 text-yellow-500"
+                        aria-hidden="true"
+                      />
                     ) : (
-                      <CheckCircle2 className="mt-1 h-4 w-4 shrink-0 text-green-500" />
+                      <CheckCircle2
+                        className="mt-1 h-4 w-4 shrink-0 text-green-500"
+                        aria-hidden="true"
+                      />
                     )
                   ) : (
                     <AlertCircle className="mt-1 h-4 w-4 shrink-0 text-yellow-500" />
@@ -1277,6 +1289,14 @@ export function AboutSection({
                         ? t("settings.toolInstall")
                         : t("settings.toolUpdate")}
                     </Button>
+                  ) : remoteVersionUnknown ? (
+                    <span className="text-xs text-yellow-700 dark:text-yellow-400">
+                      {t(
+                        tool?.update_error === "proxy"
+                          ? "settings.toolUpdateProxyUnavailable"
+                          : "settings.toolUpdateCheckUnavailable",
+                      )}
+                    </span>
                   ) : (
                     <span className="text-xs text-muted-foreground">
                       {t("settings.toolReady")}

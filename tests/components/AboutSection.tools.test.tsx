@@ -91,6 +91,23 @@ async function mount(tools?: readonly ToolName[]) {
 }
 
 describe("shared tool lifecycle management", () => {
+  it("does not show ready when Codex is installed but its update proxy is unavailable", async () => {
+    mocks.getToolVersions.mockResolvedValue([
+      {
+        ...version("codex", "2.0.0"),
+        latest_version: null,
+        update_error: "proxy",
+      },
+    ]);
+    await mount(["codex"]);
+    expect(
+      await screen.findByText("settings.toolUpdateProxyUnavailable"),
+    ).toBeVisible();
+    expect(screen.queryByText("settings.toolReady")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "settings.toolInstall" }),
+    ).not.toBeInTheDocument();
+  });
   it("shows one status line and skeleton cards, then reveals each card as its result arrives", async () => {
     const pending = new Map<string, (rows: unknown[]) => void>();
     mocks.getToolVersions.mockImplementation(
