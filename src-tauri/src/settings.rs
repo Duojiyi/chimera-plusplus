@@ -271,6 +271,7 @@ pub(crate) fn detect_codex_external_portable(
 
 /// Resolve the effective managed portable root. A configured path is never
 /// silently replaced: invalid settings are returned to the caller as an error.
+#[cfg(windows)]
 pub fn resolve_codex_portable_root() -> Result<PathBuf, String> {
     resolve_codex_portable_root_for(get_settings().codex_portable_root.as_deref())
 }
