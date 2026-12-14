@@ -6,7 +6,7 @@ use super::{
     resolve_existing_ancestor, runtime_root,
 };
 use crate::settings;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Match provider transactions' lock order. The caller moves these owned
 /// guards into its blocking worker so cancellation cannot release them early.
@@ -148,7 +148,7 @@ pub(super) fn save_paths(
     data: Option<String>,
     expected_program: Option<String>,
     expected_data: Option<String>,
-    next_app_dir: Option<PathBuf>,
+    app: &tauri::AppHandle,
 ) -> Result<(), String> {
     require_windows()?;
     let _guard = acquire_operation_lock("codex_runtime_paths")?;
@@ -191,8 +191,12 @@ pub(super) fn save_paths(
         ensure_separate_codex_paths(&root, &crate::config::get_app_config_dir())?;
     }
     validate_codex_data_path(&root, data.as_deref())?;
-    if let Some(next) = next_app_dir {
+    if let Some(next) = crate::app_store::saved_app_config_dir_override(app) {
         ensure_separate_codex_paths(&root, &next)?;
+    } else if program.is_some() {
+        let default_app =
+            crate::config::get_home_dir().join(crate::product_policy::PRODUCT_DATA_DIR);
+        ensure_separate_codex_paths(&root, &default_app)?;
     }
     if let Ok(old) = portable_root_for_selection(previous.codex_portable_root.as_deref()) {
         validate_codex_data_path(&old, data.as_deref())?;

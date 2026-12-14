@@ -1085,22 +1085,41 @@ pub async fn set_app_config_dir_override(
     app: AppHandle,
     path: Option<String>,
 ) -> Result<bool, String> {
-    // Chimera++'s own data must not live inside Codex's data directory.
-    if let Some(raw) = path.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = if cfg!(windows) {
+            Some(super::codex_runtime::acquire_operation_lock(
+                "app_data_directory",
+            )?)
+        } else {
+            None
+        };
+        let raw = path.as_deref().map(str::trim).filter(|raw| !raw.is_empty());
+        let candidate = raw.map(crate::app_store::resolve_path).unwrap_or_else(|| {
+            crate::config::get_home_dir().join(crate::product_policy::PRODUCT_DATA_DIR)
+        });
         let codex_home = crate::codex_config::get_codex_config_dir();
         let codex_canonical = codex_home.canonicalize().unwrap_or(codex_home);
-        let candidate = std::path::PathBuf::from(raw);
         let candidate = candidate.canonicalize().unwrap_or(candidate);
         if cfg!(windows) {
-            let managed = crate::settings::resolve_codex_portable_root()?;
-            super::codex_runtime::ensure_separate_codex_paths(&managed, &candidate)?;
+            let settings = crate::settings::get_settings();
+            let managed = super::codex_runtime::portable_root_for_selection(
+                settings.codex_portable_root.as_deref(),
+            )?;
+            let unchanged_default = raw.is_none()
+                && settings.codex_portable_root.is_none()
+                && crate::app_store::saved_app_config_dir_override(&app).is_none();
+            if !unchanged_default {
+                super::codex_runtime::ensure_separate_codex_paths(&managed, &candidate)?;
+            }
         }
         if candidate.starts_with(&codex_canonical) {
             return Err("应用数据目录不能放在 Codex 数据目录里。".to_string());
         }
-    }
-    crate::app_store::set_app_config_dir_to_store(&app, path.as_deref())?;
-    Ok(true)
+        crate::app_store::set_app_config_dir_to_store(&app, raw).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "保存应用数据目录时任务中断".to_string())?
 }
 
 /// 设置开机自启

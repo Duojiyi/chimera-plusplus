@@ -2735,13 +2735,7 @@ pub async fn set_codex_portable_paths(
     let guards = lock_codex_data_change(&state, data.as_deref()).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guards = guards;
-        paths::save_paths(
-            program,
-            data,
-            expected_program,
-            expected_data,
-            crate::app_store::saved_app_config_dir_override(&app),
-        )
+        paths::save_paths(program, data, expected_program, expected_data, &app)
     })
     .await
     .map_err(|_| "保存 Codex 安装目录时任务中断".to_string())?
