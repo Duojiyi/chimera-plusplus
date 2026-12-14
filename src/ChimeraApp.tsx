@@ -2742,6 +2742,8 @@ export default function ChimeraApp({
       return result;
     } catch (error) {
       if (checkSeq !== runtimeCheckSeqRef.current) return null;
+      // A previous response must not say “up to date” when this check failed.
+      setRelease(null);
       if (announce) {
         setRuntimeReceipt(runtimeFailureReceipt("check", error, preferences));
       }

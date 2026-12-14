@@ -267,6 +267,40 @@ it("exposes maintenance as a modal and restores keyboard focus after Escape", as
 });
 
 describe("Chimera runtime request ownership", () => {
+  it("clears prior up-to-date status when the next desktop update check fails", async () => {
+    let checks = 0;
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "get_product_capabilities") return { capabilities: [] };
+      if (command === "check_codex_runtime_update") {
+        if (++checks > 1) throw new Error("network timeout");
+        return {
+          currentVersion: "1.2.0",
+          latestVersion: "1.2.0",
+          updateAvailable: false,
+          source: "auto",
+          installMode: "standard",
+          sizeBytes: 123,
+        };
+      }
+      if (command === "get_codex_install_recovery") return [];
+      return {
+        supported: true,
+        installed: true,
+        version: "1.2.0",
+        canUninstall: true,
+        installMode: "standard",
+      };
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Codex 管理" }));
+    expect(await screen.findByText(/^已是最新 ·/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await waitFor(() => expect(checks).toBe(2));
+    await waitFor(() =>
+      expect(screen.queryByText(/^已是最新 ·/)).not.toBeInTheDocument(),
+    );
+  });
+
   it("ignores an update check that finishes after uninstall", async () => {
     const pending = deferred<unknown>();
     let installed = true;
