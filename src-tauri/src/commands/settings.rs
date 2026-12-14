@@ -467,8 +467,16 @@ fn bounded_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Str
     // 被占用的文件改为下次开机时替换。旧版本更新器不带此参数，由 MSI 模板自身的
     // REBOOT 属性兜底（wix/per-user-main.wxs）。
     // Adapted from farion1231/cc-switch 1ef08d5e
+    // UpdaterExt installs a default hook that clears Tauri's resource table
+    // (including the single-instance mutex and tray) and hides the windows
+    // BEFORE ShellExecuteW, which can still fail. Replace it, don't chain it.
+    // Our Windows install path already performs reversible cleanup. On
+    // successful handoff, the plugin immediately exits and Windows closes
+    // the non-inheritable mutex handle before the installed app relaunches.
     #[cfg(target_os = "windows")]
-    let builder = builder.installer_arg(WINDOWS_UPDATE_INSTALLER_ARG);
+    let builder = builder
+        .installer_arg(WINDOWS_UPDATE_INSTALLER_ARG)
+        .on_before_exit(|| {});
     builder
         .timeout(UPDATE_CHECK_TIMEOUT)
         .configure_client(|client| {
@@ -706,8 +714,9 @@ pub async fn install_update_and_restart(
         // 因此清理只能放在 install 前执行，且必须显式移除托盘图标。
         crate::save_window_state_before_exit(&app);
         crate::cleanup_before_exit(&app).await;
+        // Keep the single-instance resource alive through all fallible steps,
+        // including installer extraction and shell dispatch (see bounded_updater).
         crate::remove_tray_icon_before_exit(&app);
-        crate::destroy_single_instance_lock(&app);
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         // With REBOOT=ReallySuppress a file in use is replaced only at the
         // next Windows restart while the installer relaunches the old app;
@@ -948,7 +957,6 @@ mod update_tests {
             "save_window_state_before_exit(",
             "cleanup_before_exit(",
             "remove_tray_icon_before_exit(",
-            "destroy_single_instance_lock(",
             ".install(bytes)",
             "restart_process(",
         ] {
@@ -963,6 +971,39 @@ mod update_tests {
         assert!(refusal.contains("return Err(message);"));
         assert!(body.contains("UPDATE_DOWNLOAD_TIMEOUT"));
         assert!(body.contains("bounded_updater(&app)?"));
+    }
+
+    #[test]
+    fn windows_update_does_not_release_single_instance_before_fallible_shell_dispatch() {
+        // Both routes must stay disabled: the explicit unlock and the
+        // updater plugin's default before-exit resource-table cleanup.
+        let source = include_str!("settings.rs");
+        let builder = source
+            .split("fn bounded_updater(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("bounded_updater body");
+        assert!(builder.contains(".on_before_exit(|| {})"));
+        let install = source
+            .split("pub async fn install_update_and_restart(")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(not(target_os = \"windows\"))]").next())
+            .expect("Windows installation path");
+        assert!(install.contains("bounded_updater(&app)?"));
+        assert!(!install.contains("destroy_single_instance_lock("));
+        assert!(!install.contains(".cleanup_before_exit("));
+        let recovery = install
+            .split("update.install(bytes).map_err(")
+            .nth(1)
+            .expect("installer error recovery");
+        for required in [
+            "clear_pending_update()",
+            "resume_after_failed_shutdown()",
+            "take_window_on_next_start(&app)",
+            "tray.set_visible(true)",
+        ] {
+            assert!(recovery.contains(required), "missing recovery: {required}");
+        }
     }
 
     #[test]
