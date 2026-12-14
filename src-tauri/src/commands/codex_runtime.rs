@@ -2321,8 +2321,22 @@ fn install_journal_observer<'a>(
     portable_root: &'a Path,
 ) -> impl FnMut(codex_win_engine::PortableBoundary) -> Result<(), codex_win_engine::EngineError> + 'a
 {
+    let original_version = detect_portable_codex(portable_root).map(|target| target.version);
     move |boundary: codex_win_engine::PortableBoundary| {
-        use codex_win_engine::PortableBoundary as Boundary;
+        use codex_win_engine::{EngineError, PortableBoundary as Boundary};
+        if matches!(&boundary, Boundary::BeforeMoveOld { .. }) {
+            let current_root = managed_root_for_maintenance().map_err(EngineError::Io)?;
+            if normalized_windows_path(&current_root) != normalized_windows_path(portable_root) {
+                return Err(EngineError::Io("安装目标已变更，已停止替换程序".into()));
+            }
+            ensure_portable_root_safe_for_install(portable_root).map_err(EngineError::Io)?;
+            let current_version = detect_portable_codex(portable_root).map(|target| target.version);
+            if original_version != current_version {
+                return Err(EngineError::Io(
+                    "安装目录内容已变更，请重新检查后再安装".into(),
+                ));
+            }
+        }
         let (state, backup) = match &boundary {
             Boundary::BeforeMoveOld { backup, .. } => {
                 ("moving:before_move_old", Some(backup.clone()))
