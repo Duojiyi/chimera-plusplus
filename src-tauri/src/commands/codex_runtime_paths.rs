@@ -1,8 +1,9 @@
 //! Program files are replaced wholesale during an upgrade; CODEX_HOME is not.
 //! A new install destination never implicitly adopts an existing installation.
 use super::{
-    acquire_operation_lock, codex_desktop_is_running, normalized_windows_path, path_within_root,
-    require_windows, resolve_existing_ancestor,
+    acquire_operation_lock, codex_desktop_is_running, normalized_windows_path,
+    owned_portable_rollback, path_within_root, portable_root_for_selection, require_windows,
+    resolve_existing_ancestor, runtime_root,
 };
 use crate::settings;
 use std::path::{Path, PathBuf};
@@ -168,7 +169,7 @@ pub(super) fn save_paths(
     if codex_desktop_is_running()? {
         return Err("请完全关闭 Codex 后再切换程序或数据目录。".into());
     }
-    let root = settings::resolve_codex_portable_root_for(program.as_deref())?;
+    let root = portable_root_for_selection(program.as_deref())?;
     if program.is_some() {
         let name = root
             .file_name()
@@ -193,11 +194,16 @@ pub(super) fn save_paths(
     if let Some(next) = next_app_dir {
         ensure_separate_codex_paths(&root, &next)?;
     }
-    if let Ok(old) = settings::resolve_codex_portable_root() {
+    if let Ok(old) = portable_root_for_selection(previous.codex_portable_root.as_deref()) {
         validate_codex_data_path(&old, data.as_deref())?;
         if normalized_windows_path(&old) != normalized_windows_path(&root)
             && (codex_win_engine::detect_portable_install(&old).is_some()
-                || crate::services::codex_portable_layout::migration_interrupted(&old))
+                || crate::services::codex_portable_layout::migration_interrupted(&old)
+                || owned_portable_rollback(
+                    &crate::services::codex_install_journal::InstallJournal::at(&runtime_root()),
+                    &old,
+                )
+                .is_some())
         {
             return Err(
                 "已存在托管安装或未完成的恢复。请先完成恢复或卸载程序；不会自动搬移旧目录。".into(),

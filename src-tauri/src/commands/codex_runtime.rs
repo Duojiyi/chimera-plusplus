@@ -340,10 +340,29 @@ pub(crate) use paths::{
     ensure_separate_codex_paths, lock_codex_data_change, validate_codex_data_path,
 };
 
+pub(crate) fn portable_root_for_selection(configured: Option<&str>) -> Result<PathBuf, String> {
+    let normal = crate::settings::resolve_codex_portable_root_for(configured)?;
+    // The bundled path may be missing precisely because the engine was
+    // interrupted between the two renames. Do not silently pick a new path
+    // while the journal proves the bundled install has a recoverable backup.
+    if configured.is_none() && missing_install_root(&normal) {
+        if let Some(bundled) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("Codex")))
+        {
+            if missing_install_root(&bundled)
+                && owned_portable_rollback(&InstallJournal::at(&runtime_root()), &bundled).is_some()
+            {
+                return crate::settings::validate_portable_root_path(&bundled, false);
+            }
+        }
+    }
+    Ok(normal)
+}
+
 fn portable_root() -> Result<PathBuf, String> {
     let settings = crate::settings::get_settings();
-    let root =
-        crate::settings::resolve_codex_portable_root_for(settings.codex_portable_root.as_deref())?;
+    let root = portable_root_for_selection(settings.codex_portable_root.as_deref())?;
     validate_codex_data_path(&root, settings.codex_config_dir.as_deref())?;
     Ok(root)
 }

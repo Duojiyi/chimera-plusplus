@@ -250,7 +250,9 @@ pub async fn patch_config_directory(
             let _guards = guards;
             let _operation = if cfg!(windows) {
                 let guard = super::codex_runtime::acquire_operation_lock("codex_data_directory")?;
-                let root = crate::settings::resolve_codex_portable_root()?;
+                let configured = crate::settings::get_settings().codex_portable_root;
+                let root =
+                    super::codex_runtime::portable_root_for_selection(configured.as_deref())?;
                 super::codex_runtime::validate_codex_data_path(&root, patch.path.as_deref())?;
                 if let Some(external) = crate::settings::get_settings().codex_external_portable_root
                 {
