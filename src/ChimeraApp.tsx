@@ -372,6 +372,7 @@ export type RuntimeStatus = {
   version?: string | null;
   installMode?: string | null;
   installPath?: string | null;
+  portableRoot?: string;
   externalPortableRoot?: string | null;
   portablePathError?: string | null;
   canRepair: boolean;

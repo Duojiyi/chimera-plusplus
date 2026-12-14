@@ -30,6 +30,7 @@ import {
 import { toast } from "sonner";
 import { useLightweightCloseBlocker } from "@/hooks/useLightweightClose";
 import { useDialogFocus } from "@/hooks/useDialogFocus";
+import { CodexPortablePaths, type PortablePaths } from "./CodexPortablePaths";
 import { settingsApi } from "@/lib/api/settings";
 import type { Settings } from "@/types";
 import {
@@ -186,10 +187,15 @@ export function NewRuntimeView({
     ? RUNTIME_DESIGN_SAMPLE.release
     : releaseProp;
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
+  const [pathDraft, setPathDraft] = useState<PortablePaths | null>(null);
   const [selectingPortableRoot, setSelectingPortableRoot] = useState(false);
   const [preferences, setPreferences] = useState<Pick<
     Settings,
-    "codexInstallMode" | "codexUpdateSource" | "checkCodexUpdatesOnStart"
+    | "codexInstallMode"
+    | "codexUpdateSource"
+    | "checkCodexUpdatesOnStart"
+    | "codexPortableRoot"
+    | "codexConfigDir"
   > | null>(() =>
     designSample
       ? RUNTIME_DESIGN_SAMPLE.preferences
@@ -212,6 +218,20 @@ export function NewRuntimeView({
   const installMode = preferences?.codexInstallMode ?? "standard";
   const updateSource = preferences?.codexUpdateSource ?? "auto";
   const preferencesBusy = !preferences || pendingPreferenceKeys.size > 0;
+  const savedPaths = {
+    program: preferences?.codexPortableRoot ?? "",
+    data: preferences?.codexConfigDir ?? "",
+  };
+  const pathsDirty = Boolean(
+    pathDraft &&
+    (pathDraft.program !== savedPaths.program ||
+      pathDraft.data !== savedPaths.data),
+  );
+  const closeMaintenance = () => {
+    if (selectingPortableRoot) return;
+    setPathDraft(null);
+    setMaintenanceOpen(false);
+  };
 
   useEffect(() => {
     if (!runningInTauri) return;
@@ -266,7 +286,7 @@ export function NewRuntimeView({
   );
 
   const maintenanceDialogRef = useDialogFocus<HTMLElement>(
-    () => setMaintenanceOpen(false),
+    closeMaintenance,
     maintenanceOpen,
   );
   const historyDialogRef = useDialogFocus<HTMLElement>(() => {
@@ -542,7 +562,10 @@ export function NewRuntimeView({
     preferencesBusy ||
     selectingPortableRoot ||
     Boolean(operation);
-  const packageActionsLocked = actionsLocked || Boolean(externalPortableRoot);
+  const packageActionsLocked =
+    actionsLocked ||
+    Boolean(externalPortableRoot) ||
+    (maintenanceOpen && pathsDirty);
   const portableSelectionLocked =
     !runningInTauri ||
     !runtimeSupported ||
@@ -592,6 +615,40 @@ export function NewRuntimeView({
       toast.error(clear ? "无法清除所选目录" : "无法使用所选目录", {
         description: errorText(reason),
       });
+    } finally {
+      setSelectingPortableRoot(false);
+    }
+  };
+  const savePaths = async () => {
+    if (
+      !preferences ||
+      !pathDraft ||
+      !pathsDirty ||
+      actionsLocked ||
+      externalPortableRoot
+    )
+      return;
+    const program = pathDraft.program.trim() || null;
+    const data = pathDraft.data.trim() || null;
+    setSelectingPortableRoot(true);
+    try {
+      await invoke("set_codex_portable_paths", {
+        program,
+        data,
+        expectedProgram: preferences.codexPortableRoot ?? null,
+        expectedData: preferences.codexConfigDir ?? null,
+      });
+      setPreferences(
+        (current) =>
+          current && {
+            ...current,
+            codexPortableRoot: program ?? undefined,
+            codexConfigDir: data ?? undefined,
+          },
+      );
+      setPathDraft(null);
+      toast.success("目录已保存，原有文件未迁移");
+      await onPortableRootChanged?.();
     } finally {
       setSelectingPortableRoot(false);
     }
@@ -1011,6 +1068,7 @@ export function NewRuntimeView({
               <button
                 type="button"
                 className="secondary"
+                title="使用现有的自备便携版，不是新安装位置"
                 onClick={() => void changePortableRoot()}
                 disabled={portableSelectionLocked}
               >
@@ -1124,7 +1182,7 @@ export function NewRuntimeView({
           </span>
           <div className="runtime-hero-identity">
             <p className="runtime-hero-title">
-              <span>Codex CLI</span>
+              <span>Codex 桌面版</span>
               {installed && runtime?.version ? (
                 <code>{runtime.version}</code>
               ) : null}
@@ -1222,7 +1280,11 @@ export function NewRuntimeView({
               <button
                 type="button"
                 className="secondary runtime-update-action"
-                onClick={() => startAction("update", selectedPreferences)}
+                onClick={() => {
+                  if (!installed && installMode === "portable")
+                    setMaintenanceOpen(true);
+                  else startAction("update", selectedPreferences);
+                }}
                 disabled={
                   !runtimeSupported ||
                   Boolean(operation) ||
@@ -1250,7 +1312,10 @@ export function NewRuntimeView({
             <button
               type="button"
               className="secondary"
-              onClick={() => setMaintenanceOpen(true)}
+              onClick={() => {
+                setPathDraft(null);
+                setMaintenanceOpen(true);
+              }}
               disabled={
                 !runtimeSupported || Boolean(operation) || preferencesBusy
               }
@@ -1530,7 +1595,7 @@ export function NewRuntimeView({
         <div
           className="runtime-maintenance-page"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setMaintenanceOpen(false);
+            if (event.target === event.currentTarget) closeMaintenance();
           }}
         >
           <section
@@ -1544,12 +1609,13 @@ export function NewRuntimeView({
             <header>
               <div>
                 <h2>安装与维护</h2>
-                <p>分别选择安装方式与下载更新源；配置与凭据不受影响</p>
+                <p>选择安装方式、保存位置和更新源</p>
               </div>
               <button
                 type="button"
                 aria-label="关闭安装与维护"
-                onClick={() => setMaintenanceOpen(false)}
+                disabled={selectingPortableRoot}
+                onClick={closeMaintenance}
               >
                 <ChevronLeft size={15} aria-hidden="true" /> 返回 Codex 管理
               </button>
@@ -1567,6 +1633,8 @@ export function NewRuntimeView({
                       disabled={
                         designSample ||
                         !preferences ||
+                        selectingPortableRoot ||
+                        pathsDirty ||
                         pendingPreferenceKeys.has("codexInstallMode")
                       }
                       aria-pressed={installMode === "standard"}
@@ -1577,7 +1645,7 @@ export function NewRuntimeView({
                       <span className="runtime-radio" aria-hidden="true" />
                       <span>
                         <strong>标准安装</strong>
-                        <small>自动集成到 Windows，适合大多数用户</small>
+                        <small>自动集成到 Windows，程序位置由系统管理</small>
                       </span>
                     </button>
                     <button
@@ -1586,6 +1654,8 @@ export function NewRuntimeView({
                       disabled={
                         designSample ||
                         !preferences ||
+                        selectingPortableRoot ||
+                        pathsDirty ||
                         pendingPreferenceKeys.has("codexInstallMode")
                       }
                       aria-pressed={installMode === "portable"}
@@ -1596,11 +1666,41 @@ export function NewRuntimeView({
                       <span className="runtime-radio" aria-hidden="true" />
                       <span>
                         <strong>免安装版</strong>
-                        <small>便携运行，可放在任意目录</small>
+                        <small>便携运行，可分别指定程序与数据目录</small>
                       </span>
                     </button>
                   </div>
                 </section>
+                {installMode === "portable" &&
+                  runningInTauri &&
+                  !designSample &&
+                  (externalPortableRoot ? (
+                    <p className="runtime-source-note">
+                      当前为自备便携版。请先清除目录选择，再指定新安装位置。
+                    </p>
+                  ) : (
+                    <CodexPortablePaths
+                      paths={pathDraft ?? savedPaths}
+                      currentRoot={
+                        savedPaths.program ? undefined : runtime?.portableRoot
+                      }
+                      locked={
+                        actionsLocked ||
+                        !runtime ||
+                        diagnosing ||
+                        installingHistory ||
+                        installingOffline
+                      }
+                      installed={
+                        installed && runtime?.installMode === "portable"
+                      }
+                      dirty={pathsDirty}
+                      change={setPathDraft}
+                      save={savePaths}
+                      discard={() => setPathDraft(null)}
+                      busy={setSelectingPortableRoot}
+                    />
+                  ))}
                 <section className="runtime-card">
                   <header className="runtime-card-head">
                     <h3>更新源</h3>
@@ -1619,6 +1719,8 @@ export function NewRuntimeView({
                           disabled={
                             designSample ||
                             !preferences ||
+                            selectingPortableRoot ||
+                            pathsDirty ||
                             pendingPreferenceKeys.has("codexUpdateSource")
                           }
                           aria-pressed={updateSource === value}
@@ -1686,7 +1788,9 @@ export function NewRuntimeView({
                           key={item.key}
                           className={item.danger ? "danger" : undefined}
                           onClick={item.onClick}
-                          disabled={item.disabled}
+                          disabled={
+                            item.disabled || pathsDirty || selectingPortableRoot
+                          }
                         >
                           <Icon size={15} aria-hidden="true" />
                           <span>
@@ -1706,7 +1810,7 @@ export function NewRuntimeView({
                 type="button"
                 className="primary runtime-maintenance-primary"
                 onClick={() => startAction("update", selectedPreferences)}
-                disabled={Boolean(operation) || preferencesBusy || designSample}
+                disabled={packageActionsLocked || designSample}
               >
                 <Download size={15} aria-hidden="true" />
                 下载并安装 {selectedInstallLabel}

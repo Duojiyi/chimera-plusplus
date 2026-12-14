@@ -272,8 +272,12 @@ pub(crate) fn detect_codex_external_portable(
 /// Resolve the effective managed portable root. A configured path is never
 /// silently replaced: invalid settings are returned to the caller as an error.
 pub fn resolve_codex_portable_root() -> Result<PathBuf, String> {
-    if let Some(configured) = get_settings().codex_portable_root {
-        return validate_codex_portable_root(&configured).map_err(|error| error.to_string());
+    resolve_codex_portable_root_for(get_settings().codex_portable_root.as_deref())
+}
+
+pub(crate) fn resolve_codex_portable_root_for(configured: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(configured) = configured {
+        return validate_codex_portable_root(configured).map_err(|error| error.to_string());
     }
 
     if let Ok(executable) = std::env::current_exe() {

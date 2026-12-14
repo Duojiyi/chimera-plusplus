@@ -1860,6 +1860,7 @@ pub fn run() {
             commands::patch_config_directory,
             commands::get_codex_runtime_status,
             commands::set_codex_external_portable_root,
+            commands::set_codex_portable_paths,
             commands::get_codex_process_status,
             commands::probe_codex_renderer_unlock,
             commands::open_codex_runtime,

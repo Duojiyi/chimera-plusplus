@@ -24,6 +24,7 @@ fn merge_settings_for_save(
     incoming.codex_external_portable_root = existing.codex_external_portable_root.clone();
     // A stale settings form may not change opt-in proxy fallback.
     incoming.codex_allow_direct_fallback = existing.codex_allow_direct_fallback;
+    incoming.codex_portable_root = existing.codex_portable_root.clone();
     match (&mut incoming.webdav_sync, &existing.webdav_sync) {
         // incoming 没有 webdav → 保留现有
         (None, _) => {
@@ -233,8 +234,45 @@ impl ConfigDirectoryPatch {
 }
 
 #[tauri::command]
-pub async fn patch_config_directory(app: String, path: Option<String>) -> Result<bool, String> {
+pub async fn patch_config_directory(
+    state: tauri::State<'_, crate::store::AppState>,
+    app: String,
+    path: Option<String>,
+) -> Result<bool, String> {
     let patch = ConfigDirectoryPatch::new(&app, path)?;
+    if app == "codex" {
+        let guards =
+            super::codex_runtime::lock_codex_data_change(&state, patch.path.as_deref()).await?;
+        if crate::settings::get_settings().codex_config_dir == patch.path {
+            return Ok(true);
+        }
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _guards = guards;
+            let _operation = if cfg!(windows) {
+                let guard = super::codex_runtime::acquire_operation_lock("codex_data_directory")?;
+                let root = crate::settings::resolve_codex_portable_root()?;
+                super::codex_runtime::validate_codex_data_path(&root, patch.path.as_deref())?;
+                if let Some(external) = crate::settings::get_settings().codex_external_portable_root
+                {
+                    super::codex_runtime::validate_codex_data_path(
+                        std::path::Path::new(&external),
+                        patch.path.as_deref(),
+                    )?;
+                }
+                if super::codex_runtime::codex_desktop_is_running()? {
+                    return Err("请完全关闭 Codex 后再切换数据目录。".into());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            crate::settings::mutate_settings(|current| patch.apply(current))
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+        .await
+        .map_err(|_| "保存 Codex 数据目录时任务中断".to_string())?;
+    }
     crate::settings::mutate_settings(|current| patch.apply(current)).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -1051,6 +1089,10 @@ pub async fn set_app_config_dir_override(
         let codex_canonical = codex_home.canonicalize().unwrap_or(codex_home);
         let candidate = std::path::PathBuf::from(raw);
         let candidate = candidate.canonicalize().unwrap_or(candidate);
+        if cfg!(windows) {
+            let managed = crate::settings::resolve_codex_portable_root()?;
+            super::codex_runtime::ensure_separate_codex_paths(&managed, &candidate)?;
+        }
         if candidate.starts_with(&codex_canonical) {
             return Err("应用数据目录不能放在 Codex 数据目录里。".to_string());
         }
@@ -1077,6 +1119,16 @@ mod tests {
         CodexThirdPartyHistoryProviderBucketMigration, LocalMigrations, S3SyncSettings,
         VisibleAppsCodexOnlyMigration, WebDavSyncSettings,
     };
+
+    #[test]
+    fn stale_full_save_cannot_reset_managed_portable_directory() {
+        let existing = AppSettings {
+            codex_portable_root: Some("D:/Apps/Codex".into()),
+            ..Default::default()
+        };
+        let merged = merge_settings_for_save(AppSettings::default(), &existing);
+        assert_eq!(merged.codex_portable_root, existing.codex_portable_root);
+    }
 
     // In-memory isolation: no HOME changes, settings store, or filesystem writes.
     #[test]

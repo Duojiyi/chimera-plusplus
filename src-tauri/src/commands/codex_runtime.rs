@@ -334,8 +334,18 @@ fn runtime_root() -> PathBuf {
     crate::config::get_app_config_dir().join("codex-runtime")
 }
 
+#[path = "codex_runtime_paths.rs"]
+mod paths;
+pub(crate) use paths::{
+    ensure_separate_codex_paths, lock_codex_data_change, validate_codex_data_path,
+};
+
 fn portable_root() -> Result<PathBuf, String> {
-    crate::settings::resolve_codex_portable_root()
+    let settings = crate::settings::get_settings();
+    let root =
+        crate::settings::resolve_codex_portable_root_for(settings.codex_portable_root.as_deref())?;
+    validate_codex_data_path(&root, settings.codex_config_dir.as_deref())?;
+    Ok(root)
 }
 
 // Package operations and layout recovery can rename or remove directories.
@@ -578,11 +588,16 @@ fn active_runtime_target(recover_layout: bool) -> Result<Option<RuntimeTarget>, 
             portable_layout_writable: false,
         }));
     }
-    managed_runtime_target(
-        portable_root().as_deref().ok(),
-        external_root,
-        recover_layout,
-    )
+    let managed = portable_root();
+    if settings.codex_portable_root.is_some()
+        && settings.codex_install_mode == "portable"
+        && external_root.is_none()
+    {
+        // A broken, explicitly chosen managed path must not silently launch a
+        // different, registered Windows package with the same user data.
+        managed.as_ref().map_err(Clone::clone)?;
+    }
+    managed_runtime_target(managed.as_deref().ok(), external_root, recover_layout)
 }
 
 fn managed_runtime_target(
@@ -2675,6 +2690,31 @@ pub async fn get_codex_runtime_status() -> Result<CodexRuntimeStatus, String> {
 }
 
 #[tauri::command]
+pub async fn set_codex_portable_paths(
+    app: AppHandle,
+    state: tauri::State<'_, crate::store::AppState>,
+    program: Option<String>,
+    data: Option<String>,
+    expected_program: Option<String>,
+    expected_data: Option<String>,
+) -> Result<(), String> {
+    require_windows()?;
+    let guards = lock_codex_data_change(&state, data.as_deref()).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guards = guards;
+        paths::save_paths(
+            program,
+            data,
+            expected_program,
+            expected_data,
+            crate::app_store::saved_app_config_dir_override(&app),
+        )
+    })
+    .await
+    .map_err(|_| "保存 Codex 安装目录时任务中断".to_string())?
+}
+
+#[tauri::command]
 pub async fn set_codex_external_portable_root(path: Option<String>) -> Result<(), String> {
     require_windows()?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -2682,7 +2722,11 @@ pub async fn set_codex_external_portable_root(path: Option<String>) -> Result<()
         let selected = detected_external(path.as_deref())
             .transpose()?
             .map(|installed| installed.path);
-        let previous = crate::settings::get_settings().codex_external_portable_root;
+        let settings = crate::settings::get_settings();
+        if let Some(path) = selected.as_deref() {
+            validate_codex_data_path(Path::new(path), settings.codex_config_dir.as_deref())?;
+        }
+        let previous = settings.codex_external_portable_root;
         if previous == selected {
             return Ok(());
         }
