@@ -399,6 +399,39 @@ fn ensure_portable_root_safe_for_install(portable_root: &Path) -> Result<(), Str
     ))
 }
 
+fn journal_backup_for_root(entry: &InstallJournalEntry, root: &Path) -> Option<PathBuf> {
+    let recorded_root = Path::new(entry.target_root.as_deref()?);
+    if normalized_windows_path(recorded_root) != normalized_windows_path(root) {
+        return None;
+    }
+    let backup = Path::new(entry.backup_path.as_deref()?);
+    let suffix = backup
+        .file_name()?
+        .to_str()?
+        .strip_prefix("Codex.rollback-")?;
+    uuid::Uuid::parse_str(suffix).ok()?;
+    if normalized_windows_path(backup.parent()?) != normalized_windows_path(root.parent()?) {
+        return None;
+    }
+    // Use the existing Windows symlink/reparse and absolute-path guards, not
+    // just a prefix check. Verify a Codex payload before any destructive swap.
+    let backup = crate::settings::validate_portable_root_path(backup, false).ok()?;
+    detect_portable_codex(&backup)?;
+    Some(backup)
+}
+
+fn owned_portable_rollback(journal: &InstallJournal, root: &Path) -> Option<PathBuf> {
+    journal
+        .load()
+        .iter()
+        .rev()
+        .find_map(|entry| journal_backup_for_root(entry, root))
+}
+
+fn missing_install_root(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn process_install_mode(source: &str) -> String {
     if source == "portable" {
         "portable"
@@ -2265,12 +2298,12 @@ fn safe_package_moniker(value: &str) -> bool {
 
 /// Builds a `PortableObserver` that persists each rename-boundary transition
 /// into the install journal (TASK-007), so a crash mid-swap can be found and
-/// explained on next launch. Journal write failures are logged and never
-/// abort the install itself — matching the offline-install call site this
-/// was factored out of, the observer always returns `Ok(())`.
+/// explained on next launch. Refuse the first rename if its recovery record
+/// cannot be persisted; later transitions retain the original recovery record.
 fn install_journal_observer<'a>(
     journal: &'a InstallJournal,
     journal_id: &'a str,
+    portable_root: &'a Path,
 ) -> impl FnMut(codex_win_engine::PortableBoundary) -> Result<(), codex_win_engine::EngineError> + 'a
 {
     move |boundary: codex_win_engine::PortableBoundary| {
@@ -2299,8 +2332,14 @@ fn install_journal_observer<'a>(
             entry.state = state.to_string();
             if let Some(backup) = &backup {
                 entry.backup_path = Some(backup.to_string_lossy().to_string());
+                entry.target_root = Some(portable_root.to_string_lossy().to_string());
             }
         }) {
+            if matches!(boundary, Boundary::BeforeMoveOld { .. }) {
+                return Err(codex_win_engine::EngineError::Io(format!(
+                    "无法保存 Codex 安装恢复记录：{error}"
+                )));
+            }
             log::warn!("[InstallJournal] 边界状态写入失败: {error}");
         }
         Ok(())
@@ -2578,11 +2617,17 @@ pub async fn get_codex_runtime_status() -> Result<CodexRuntimeStatus, String> {
         )
         .map(|target| runtime_install(target.installed));
         let can_manage = external_root.is_none() && root.is_some();
-        let rollback = if can_manage {
-            root.and_then(|root| latest_portable_rollback(root).ok().flatten())
-        } else {
-            None
-        };
+        let rollback = root.filter(|_| can_manage).and_then(|root| {
+            let backup = owned_portable_rollback(&InstallJournal::at(&runtime_root()), root)?;
+            if installed.is_none() && missing_install_root(root) {
+                return Some(backup);
+            }
+            // The existing engine chooses the newest sibling. Enable it only
+            // when that is exactly the verified, root-owned journal backup.
+            let engine_choice = latest_portable_rollback(root).ok().flatten()?;
+            (normalized_windows_path(&engine_choice) == normalized_windows_path(&backup))
+                .then_some(backup)
+        });
         let mut history = Vec::new();
         if let Some(current) = installed.as_ref() {
             history.push(CodexRuntimeVersion {
@@ -2617,7 +2662,7 @@ pub async fn get_codex_runtime_status() -> Result<CodexRuntimeStatus, String> {
             external_portable_root: external_root,
             portable_path_error,
             can_repair: can_manage && installed.is_some(),
-            can_rollback: can_manage && portable && rollback.is_some(),
+            can_rollback: can_manage && (portable || installed.is_none()) && rollback.is_some(),
             can_uninstall: can_manage && installed.is_some(),
             history,
             portable_layout,
@@ -2996,7 +3041,7 @@ async fn install_release(
                 Some(&plan.sha256),
             )
             .map_err(|error| format!("写入安装事务日志失败，已中止安装: {error}"))?;
-        let mut observer = install_journal_observer(&journal, &journal_id);
+        let mut observer = install_journal_observer(&journal, &journal_id, &portable_root);
         let result = install_runtime_release_with_observer(
             &plan,
             install_mode,
@@ -3092,10 +3137,19 @@ pub async fn rollback_codex_runtime(confirm: bool) -> Result<CodexRuntimeOperati
         let _guard = acquire_operation_lock("codex_runtime_rollback")?;
         let portable_root = managed_root_for_maintenance()?;
         recover_interrupted_layout(&portable_root)?;
+        let backup = owned_portable_rollback(&InstallJournal::at(&runtime_root()), &portable_root)
+            .ok_or_else(|| "没有属于当前安装目录的有效回滚备份".to_string())?;
         match detect_managed_install(&portable_root) {
             Some(installed) => {
                 if maintenance_route(Some(&installed)) != MaintenanceRoute::Portable {
                     return Err("标准安装由 Windows 管理，没有本地回滚副本".to_string());
+                }
+                let engine_choice = latest_portable_rollback(&portable_root)
+                    .map_err(|error| format!("查找回滚备份失败：{error}"))?;
+                if !engine_choice.is_some_and(|candidate| {
+                    normalized_windows_path(&candidate) == normalized_windows_path(&backup)
+                }) {
+                    return Err("候选回滚目录与当前安装记录不一致，已停止回滚".to_string());
                 }
                 rollback_portable_install(&portable_root)
                     .map(operation_dto)
@@ -3104,17 +3158,9 @@ pub async fn rollback_codex_runtime(confirm: bool) -> Result<CodexRuntimeOperati
             // The install root can go missing if a portable install/update was
             // interrupted (crash, forced exit, power loss) between "move
             // current install to rollback backup" and "move new payload into
-            // place" — see `ensure_portable_root_safe_for_install` for the
-            // destructive-window details. The engine's own
-            // `rollback_portable_install` refuses in this exact state (it
-            // requires `portable_root.is_dir()`), even though the backup sits
-            // intact right next to it. Recover it ourselves: locate the
-            // newest `Codex.rollback-*` sibling and rename it back into
-            // place, mirroring what the engine does internally.
-            None if !portable_root.is_dir() => {
-                let backup = latest_portable_rollback(&portable_root)
-                    .map_err(|error| format!("查找回滚备份失败: {error}"))?
-                    .ok_or_else(|| "未检测到 Codex，且没有可用的回滚备份".to_string())?;
+            // place". A verified journal backup can be restored into a
+            // missing root without touching any existing program directory.
+            None if missing_install_root(&portable_root) => {
                 codex_win_engine::rename_directory_with_retry(
                     "restore portable rollback after missing install root",
                     &backup,
@@ -3633,7 +3679,7 @@ pub async fn install_codex_runtime_release(
             )
             .map_err(|error| format!("写入安装事务日志失败，已中止安装: {error}"))?;
         let progress = runtime_download_progress(&app, plan.size_bytes);
-        let mut observer = install_journal_observer(&journal, &journal_id);
+        let mut observer = install_journal_observer(&journal, &journal_id, &portable_root);
         let result = install_runtime_release_with_observer(
             &plan,
             install_mode,
@@ -3799,7 +3845,7 @@ pub async fn install_codex_runtime_offline(
             )
             .map_err(|error| format!("写入安装事务日志失败，已中止安装: {error}"))?;
 
-        let mut observer = install_journal_observer(&journal, &journal_id);
+        let mut observer = install_journal_observer(&journal, &journal_id, &portable_root);
         let result = codex_win_engine::install_portable_from_msix_with_observer(
             &path,
             &portable_root,
@@ -3841,9 +3887,22 @@ pub async fn get_codex_install_recovery() -> Result<Vec<InstallJournalEntry>, St
         return Ok(Vec::new());
     }
     let root = runtime_root();
-    tauri::async_runtime::spawn_blocking(move || Ok(InstallJournal::at(&root).pending_recovery()))
-        .await
-        .map_err(|_| "读取安装恢复记录任务中断".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = managed_root_for_maintenance().ok();
+        let mut pending = InstallJournal::at(&root).pending_recovery();
+        for entry in &mut pending {
+            if selected
+                .as_deref()
+                .and_then(|root| journal_backup_for_root(entry, root))
+                .is_none()
+            {
+                entry.backup_path = None;
+            }
+        }
+        Ok(pending)
+    })
+    .await
+    .map_err(|_| "读取安装恢复记录任务中断".to_string())?
 }
 
 /// 用户处理完一个中断事务（已回滚或确认忽略）后关闭该记录（TASK-008）。
@@ -3852,6 +3911,7 @@ pub async fn acknowledge_codex_install_recovery(id: String) -> Result<(), String
     require_windows()?;
     let root = runtime_root();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = acquire_operation_lock("acknowledge_codex_install_recovery")?;
         InstallJournal::at(&root)
             .acknowledge(&id)
             .map_err(|error| error.to_string())

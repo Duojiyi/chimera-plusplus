@@ -41,6 +41,9 @@ pub struct InstallJournalEntry {
     /// 破坏性窗口内引擎报告的备份目录（崩溃恢复线索）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    /// Exact managed program root whose engine transition wrote the backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root: Option<String>,
 }
 
 impl InstallJournalEntry {
@@ -108,6 +111,7 @@ impl InstallJournal {
             state: "started".to_string(),
             detail: None,
             backup_path: None,
+            target_root: None,
         });
         if entries.len() > MAX_ENTRIES {
             let excess = entries.len() - MAX_ENTRIES;
@@ -162,6 +166,7 @@ impl InstallJournal {
     pub fn pending_recovery(&self) -> Vec<InstallJournalEntry> {
         self.load()
             .into_iter()
+            .rev()
             .filter(|entry| entry.state == "interrupted")
             .collect()
     }
@@ -233,6 +238,7 @@ mod tests {
 
         let pending = journal.pending_recovery();
         assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, moving);
 
         journal.acknowledge(&started).unwrap();
         assert_eq!(journal.pending_recovery().len(), 1);
