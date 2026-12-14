@@ -65,13 +65,20 @@ impl InstallJournal {
     }
 
     pub fn load(&self) -> Vec<InstallJournalEntry> {
-        let Ok(content) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
-        };
-        serde_json::from_str(&content).unwrap_or_else(|error| {
-            log::warn!("[InstallJournal] 日志文件解析失败，按空日志处理: {error}");
+        self.load_for_write().unwrap_or_else(|error| {
+            log::warn!("[InstallJournal] 无法读取日志，只读视图暂不展示记录: {error}");
             Vec::new()
         })
+    }
+
+    fn load_for_write(&self) -> Result<Vec<InstallJournalEntry>, AppError> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(AppError::io(&self.path, error)),
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Config(format!("无法解析 Codex 安装日志: {error}")))
     }
 
     fn save(&self, entries: &[InstallJournalEntry]) -> Result<(), AppError> {
@@ -99,7 +106,7 @@ impl InstallJournal {
         sha256: Option<&str>,
     ) -> Result<String, AppError> {
         let id = uuid::Uuid::new_v4().to_string();
-        let mut entries = self.load();
+        let mut entries = self.load_for_write()?;
         entries.push(InstallJournalEntry {
             id: id.clone(),
             started_at: Self::now(),
@@ -127,12 +134,15 @@ impl InstallJournal {
         id: &str,
         apply: impl FnOnce(&mut InstallJournalEntry),
     ) -> Result<(), AppError> {
-        let mut entries = self.load();
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
-            apply(entry);
-            self.save(&entries)?;
-        }
-        Ok(())
+        let mut entries = self.load_for_write()?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| {
+                AppError::Config("Codex 安装日志已缺少当前事务，无法安全记录恢复信息".into())
+            })?;
+        apply(entry);
+        self.save(&entries)
     }
 
     /// 结束一次事务：`completed` / `failed` / `rolled_back`。
@@ -147,7 +157,7 @@ impl InstallJournal {
     /// 启动时调用：把上次进程生命周期内未完结的条目标记为 `interrupted`，
     /// 返回被标记的条目供日志/UI 使用。
     pub fn mark_interrupted(&self) -> Result<Vec<InstallJournalEntry>, AppError> {
-        let mut entries = self.load();
+        let mut entries = self.load_for_write()?;
         let mut interrupted = Vec::new();
         for entry in entries.iter_mut() {
             if entry.is_in_flight() {
@@ -259,6 +269,27 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(journal.load().len(), 32);
+    }
+
+    #[test]
+    fn journal_cannot_update_a_missing_or_unreadable_transaction() {
+        let (dir, journal) = journal();
+        let id = journal
+            .begin("26.1", "portable", "mirror:latest", None)
+            .unwrap();
+        let path = dir.path().join(JOURNAL_FILENAME);
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(journal
+            .update(&id, |_| panic!("unreadable record used"))
+            .is_err());
+        assert!(journal
+            .begin("26.2", "portable", "mirror:latest", None)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+        std::fs::remove_file(&path).unwrap();
+        assert!(journal
+            .update(&id, |_| panic!("missing record used"))
+            .is_err());
     }
 
     #[test]
