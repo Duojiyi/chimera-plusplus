@@ -224,6 +224,11 @@
    consequence below, actions on the right. */
 .confirm-dialog {
   width: min(440px, 100%);
+  min-width: 0;
+  max-height: calc(100vh - 56px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
   padding: 24px;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -265,6 +270,7 @@
 }
 .confirm-dialog footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 20px;

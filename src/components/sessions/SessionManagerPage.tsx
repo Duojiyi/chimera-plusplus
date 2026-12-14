@@ -1771,7 +1771,12 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                         })}
                         className="h-8 pl-8 pr-8 text-sm"
                         onKeyDown={(event) => {
-                          if (event.key === "Escape" && search) {
+                          if (
+                            event.key === "Escape" &&
+                            search &&
+                            !event.nativeEvent.isComposing &&
+                            event.keyCode !== 229
+                          ) {
                             event.stopPropagation();
                             setSearch("");
                           }

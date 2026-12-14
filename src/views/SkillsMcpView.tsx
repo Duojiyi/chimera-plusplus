@@ -425,8 +425,12 @@ export const SkillsMcpView: React.FC<{
   const noteKeys =
     (id: string, isSkill: boolean) =>
     (event: React.KeyboardEvent<HTMLInputElement>) => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") handleSaveNote(id, isSkill);
-      if (event.key === "Escape") setEditingNote(null);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setEditingNote(null);
+      }
     };
   const enabledSkillsCount = skills.filter((s) => s.enabled).length;
   const enabledMcpCount = mcps.filter((s) => s.enabled).length;
@@ -516,7 +520,13 @@ export const SkillsMcpView: React.FC<{
     setSelectedId(null);
   };
   const drawerKeys = (event: React.KeyboardEvent<HTMLElement>) => {
-    if (event.key === "Escape" && !busyRef.current) {
+    if (
+      event.key === "Escape" &&
+      !busyRef.current &&
+      !event.defaultPrevented &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
       event.stopPropagation();
       closeDrawers();
     }

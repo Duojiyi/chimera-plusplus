@@ -713,7 +713,7 @@ pub async fn switch_tray_line(
     window: WebviewWindow,
     tool: String,
     id: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     require_panel(&window)?;
     let _op = PanelOpGuard::enter();
     let app = window.app_handle();

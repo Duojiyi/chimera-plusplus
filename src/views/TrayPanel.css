@@ -11,7 +11,10 @@
   display: grid;
   height: 100%;
   min-height: 0;
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(100px, 1fr) auto auto;
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px 12px;
   gap: 8px;
   background:
@@ -40,6 +43,7 @@
 .tray-plot-title,
 .tray-footer-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -556,11 +560,12 @@
 .tray-notices {
   display: grid;
   gap: 6px;
-  max-height: 96px;
+  max-height: min(96px, 24vh);
   overflow: auto;
 }
 
 .tray-feedback {
+  white-space: pre-line;
   padding: 7px 10px;
   border: 1px solid var(--v3-hairline);
   border-left: 3px solid var(--accent-petrol);
@@ -670,7 +675,7 @@
 }
 
 .tray-footer-actions button.tray-action-primary {
-  flex: 1 1 auto;
+  flex: 1 1 max-content;
   flex-shrink: 1;
   min-width: 0;
   overflow: hidden;

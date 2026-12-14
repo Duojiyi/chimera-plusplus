@@ -560,7 +560,9 @@ export function TrayPanel() {
 
   useEffect(() => {
     const refresh = () => {
-      setFeedback(undefined);
+      // A switch can finish while the flyout is hidden. Don't erase the
+      // diagnostic before the user has a chance to see it.
+      setFeedback((current) => (current?.tone ? current : undefined));
       setRevision((value) => value + 1);
     };
     const escape = (event: KeyboardEvent) => {
@@ -625,7 +627,14 @@ export function TrayPanel() {
 
   function switchLine(tool: TrayTool, line: TrayLine) {
     void perform(async () => {
-      await invoke("switch_tray_line", { tool: tool.id, id: line.id });
+      const warning = await invoke<string | null>("switch_tray_line", {
+        tool: tool.id,
+        id: line.id,
+      });
+      if (warning) {
+        setFeedback({ tone: "warning", message: warning });
+        return;
+      }
       const pinned = tool.autoFailover && tool.currentId === line.id;
       const switched = tool.id === "codex" ? text.codexSwitched : text.switched;
       setFeedback({ message: pinned ? text.pinned : switched });
@@ -681,7 +690,13 @@ export function TrayPanel() {
           className="tray-icon-button"
           aria-label={text.close}
           title={`${text.close} (Esc)`}
-          onClick={() => action("hide")}
+          onClick={() => {
+            // Closing the flyout is not a second mutation. As with Escape,
+            // hiding must still work during a slow switch.
+            void invoke("tray_panel_action", { action: "hide" }).catch(() =>
+              setFeedback({ tone: "error", message: text.actionError }),
+            );
+          }}
         >
           <X size={16} aria-hidden="true" />
         </button>
@@ -833,15 +848,7 @@ export function TrayPanel() {
         </TabsContent>
       </Tabs>
       {notices.length > 0 && (
-        <div
-          className="tray-notices"
-          role="status"
-          tabIndex={
-            notices.length > 1 || notices.some((item) => item.details?.length)
-              ? 0
-              : undefined
-          }
-        >
+        <div className="tray-notices" role="status" tabIndex={0}>
           {notices.map(({ key, scope, tone, message, details }) => (
             <div
               key={key}

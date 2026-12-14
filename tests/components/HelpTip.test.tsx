@@ -62,6 +62,15 @@ describe("HelpTip", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
+  it("unpins and closes on a second click, even while still hovering", () => {
+    render(<HelpTip title="映射说明">模型映射。</HelpTip>);
+    const trigger = screen.getByRole("button", { name: "映射说明" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
   it("describes the trigger for screen readers while the card is closed", () => {
     render(<HelpTip title="地址说明">本地路由会补全 /v1。</HelpTip>);
     expect(

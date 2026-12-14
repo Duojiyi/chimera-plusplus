@@ -1070,6 +1070,8 @@ export default function ChimeraApp({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat)
+        return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         // Never stack the palette over a confirmation or another dialog.
@@ -4900,6 +4902,8 @@ export function ProviderEditor({
     const onKey = (event: KeyboardEvent) => {
       if (
         event.key !== "Escape" ||
+        event.isComposing ||
+        event.keyCode === 229 ||
         event.defaultPrevented ||
         escapeDisabled ||
         savingProvider ||

@@ -68,8 +68,8 @@ function useHoverCard() {
     },
     onClick: () => {
       clear();
-      setPinned((value) => !value);
-      setOpen(true);
+      setPinned(!pinned);
+      setOpen(!pinned);
     },
     onOpenChange: (next: boolean) => {
       if (next) return;
