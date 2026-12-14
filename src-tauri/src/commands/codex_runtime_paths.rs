@@ -76,7 +76,8 @@ pub(crate) fn ensure_separate_codex_paths(program: &Path, data: &Path) -> Result
     let reserved = program.parent().is_some_and(|parent| {
         let prefix = format!("{}\\", normalized_windows_path(parent));
         data_key.strip_prefix(&prefix).is_some_and(|name| {
-            name.starts_with("codex.rollback-")
+            name.split('\\').next() == Some(codex_win_engine::PORTABLE_STAGING_DIR_NAME)
+                || name.starts_with("codex.rollback-")
                 || name.starts_with("codex.replaced-")
                 || name.starts_with("codex.staging-")
         })
@@ -174,14 +175,15 @@ pub(super) fn save_paths(
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        if [
-            "codex.rollback-",
-            "codex.replaced-",
-            "codex.staging-",
-            "codex.layout-",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
+        if name == codex_win_engine::PORTABLE_STAGING_DIR_NAME
+            || [
+                "codex.rollback-",
+                "codex.replaced-",
+                "codex.staging-",
+                "codex.layout-",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
         {
             return Err("请勿把备份或恢复目录设为安装位置。".into());
         }
@@ -260,6 +262,9 @@ mod tests {
             temp.path().join("Codex.layout-9-7/data"),
             temp.path().join("Codex.rollback-123/user"),
             temp.path().join("Codex.replaced-123"),
+            temp.path()
+                .join(codex_win_engine::PORTABLE_STAGING_DIR_NAME)
+                .join("data"),
         ] {
             assert!(
                 ensure_separate_codex_paths(&root, &path).is_err(),

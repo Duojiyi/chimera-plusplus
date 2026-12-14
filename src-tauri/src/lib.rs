@@ -1544,6 +1544,12 @@ pub fn run() {
                 // 绝不在启动阶段自动改动安装目录。非 Windows 平台没有运行时安装，
                 // 日志文件不存在，此检查是无害的空操作。
                 tauri::async_runtime::spawn_blocking(|| {
+                    if !cfg!(target_os = "windows") {
+                        return;
+                    }
+                    let Ok(_guard) = crate::commands::acquire_operation_lock("codex_runtime_startup_recovery") else {
+                        return;
+                    };
                     let journal_root = crate::config::get_app_config_dir().join("codex-runtime");
                     let journal =
                         crate::services::codex_install_journal::InstallJournal::at(&journal_root);
