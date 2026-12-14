@@ -708,7 +708,15 @@ impl MultiAppConfig {
             return Ok(config);
         }
 
-        // 尝试读取文件
+        Self::load_existing(config_path, true)
+    }
+
+    /// Startup migration normalizes in memory only. It must neither create
+    /// a replacement for a missing file nor rewrite a failed import's input.
+    pub(crate) fn load_existing(
+        config_path: std::path::PathBuf,
+        persist_updates: bool,
+    ) -> Result<Self, AppError> {
         let content =
             std::fs::read_to_string(&config_path).map_err(|e| AppError::io(&config_path, e))?;
 
@@ -792,7 +800,7 @@ impl MultiAppConfig {
             updated = true;
         }
 
-        if updated {
+        if updated && persist_updates {
             log::info!("配置结构已更新（包括 MCP 迁移或 Prompt 自动导入），保存配置...");
             config.save()?;
         }
