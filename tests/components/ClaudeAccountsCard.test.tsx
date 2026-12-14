@@ -2209,8 +2209,14 @@ describe("helpers", () => {
     expect(resetText(new Date(2026, 9, 30, 18, 40).toISOString(), now)).toBe(
       "2 小时 13 分后重置 · 18:40",
     );
-    expect(resetText(new Date(2026, 10, 2, 8, 0).toISOString(), now)).toBe(
-      "2 天 15 小时后重置 · 11月2日 08:00",
+    // The remaining duration is elapsed time, not a wall-clock subtraction.
+    // These local dates cross a DST transition in some time zones.
+    const resetAt = new Date(2026, 10, 2, 8, 0);
+    const zoneDeltaMinutes =
+      resetAt.getTimezoneOffset() - new Date(now).getTimezoneOffset();
+    const elapsedHours = Math.floor((63 * 60 + 33 + zoneDeltaMinutes) / 60);
+    expect(resetText(resetAt.toISOString(), now)).toBe(
+      `2 天 ${elapsedHours - 48} 小时后重置 · 11月2日 08:00`,
     );
     expect(resetText(null, now)).toBe("重置时间未知");
     expect(errorText("无效输入: 账号标识无效")).toBe("账号标识无效");

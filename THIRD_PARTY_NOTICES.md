@@ -58,6 +58,8 @@ Licensed under the MIT License. The full license text is in [LICENSE](LICENSE).
 Chimera++ adapts the Codex OAuth catalog client version (`db54a77510cf`),
 Responses-to-Chat empty-message handling (`f7002d1e2853`), and preservation of
 tool parameters during proxy filtering (`3c9d7765bb3d`).
+The repository Skill path disambiguation (`5a6a69eab65b`) and session-list
+loading indicator (`415551575af4`) adapt CC Switch behavior to the Chimera++ UI.
 
 ## Codex App Manager
 

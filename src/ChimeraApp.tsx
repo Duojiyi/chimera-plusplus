@@ -1156,16 +1156,34 @@ export default function ChimeraApp({
     toName: string;
     backupId: string;
     timestamp: string;
-    switchedAt?: number;
-    onUndo: () => void;
+    switchedAt: number;
+    fromId: string;
+    toId: string;
+    switchEpoch: number;
   } | null>(null);
-  const lineUndoTimerRef = useRef<NodeJS.Timeout | null>(null);
-  useEffect(
-    () => () => {
-      if (lineUndoTimerRef.current) clearTimeout(lineUndoTimerRef.current);
-    },
-    [],
-  );
+  const lineSwitchInFlight = useRef(false);
+  const externalSwitchEpoch = useRef(0);
+  const validReceipt =
+    lineUndoReceipt &&
+    !loadError &&
+    activeProvider?.id === lineUndoReceipt.toId &&
+    providers.some((p) => p.id === lineUndoReceipt.fromId)
+      ? lineUndoReceipt
+      : null;
+  useEffect(() => {
+    if (!lineUndoReceipt) return;
+    if (!validReceipt) {
+      setLineUndoReceipt(null);
+      return;
+    }
+    const remaining =
+      lineUndoReceipt.switchedAt + LINE_UNDO_WINDOW_MS - Date.now();
+    const timer = setTimeout(
+      () => setLineUndoReceipt(null),
+      Math.max(0, remaining),
+    );
+    return () => clearTimeout(timer);
+  }, [lineUndoReceipt, validReceipt]);
   const providerDeleteInFlightRef = useRef(false);
   const [pendingProviderDelete, setPendingProviderDelete] =
     useState<Provider | null>(null);
@@ -1569,7 +1587,13 @@ export default function ChimeraApp({
     if (runningInTauri) {
       void providersApi
         .onSwitched((event) => {
-          if (active && event.appType === "codex") void loadProviders();
+          if (!active || event.appType !== "codex") return;
+          // The main switch_provider command returns its own result without
+          // emitting this event. Tray/profile/failover changes invalidate undo
+          // before the asynchronous read or even the next React commit.
+          externalSwitchEpoch.current += 1;
+          setLineUndoReceipt(null);
+          void loadProviders();
         })
         .then((unlisten) => {
           if (!active) {
@@ -1891,7 +1915,7 @@ export default function ChimeraApp({
       selectedProvider?.id === "codex-official" ||
       selectedProvider?.category === "official";
     try {
-      await providersApi.switch(id, "codex");
+      const result = await providersApi.switch(id, "codex");
       setCurrentId(id);
       const [, latestProcess] = await Promise.all([
         loadProviders(),
@@ -1903,6 +1927,34 @@ export default function ChimeraApp({
       );
       if (latestProcess?.running && !isOfficial && selectedModel) {
         setPendingModelReload(selectedModel);
+      }
+      const warnings = new Set(
+        (result?.warnings ?? []).map((code) => {
+          switch (code.split(":")[0]) {
+            case "active_profile_overrides_routing":
+              return "当前 Codex 配置档（profile）会覆盖线路设置，请检查实际路由。";
+            case "backfill_failed":
+              return "未能保存上一线路的本地修改。";
+            case "backfill_skipped":
+              return "未能读取上一线路的本地配置，修改可能未保存。";
+            case "common_config_sync_failed":
+              return "未能保存共享配置的修改。";
+            default:
+              return "切换时出现警告，请检查线路配置。";
+          }
+        }),
+      );
+      if (warnings.size) {
+        const description = [...warnings].join(" ");
+        note(
+          "切换线路（有警告）",
+          "success",
+          description,
+          selectedProvider?.name ?? id,
+          performance.now() - started,
+        );
+        toast.warning("线路配置已写入，请检查", { description });
+        return true;
       }
       note(
         "切换线路",
@@ -1936,50 +1988,53 @@ export default function ChimeraApp({
     }
   };
 
+  const runLineSwitch = async (id: string) => {
+    if (lineSwitchInFlight.current || providerDeleteInFlightRef.current)
+      return false;
+    lineSwitchInFlight.current = true;
+    setSwitchingLineId(id);
+    try {
+      return await switchProvider(id);
+    } finally {
+      lineSwitchInFlight.current = false;
+      setSwitchingLineId(null);
+    }
+  };
+
   const activateCodexLine = async (provider: Provider) => {
+    if (provider.id === activeProvider?.id) return;
+    const previous = activeProvider;
+    const switchEpoch = externalSwitchEpoch.current;
+    if (!(await runLineSwitch(provider.id))) return;
+    if (switchEpoch !== externalSwitchEpoch.current) return;
+    const switchedAt = Date.now();
+    setLineUndoReceipt(
+      previous
+        ? {
+            switchEpoch,
+            fromId: previous.id,
+            toId: provider.id,
+            fromName: lineName(previous),
+            toName: lineName(provider),
+            backupId: `sw-${switchedAt}`,
+            timestamp: "刚刚",
+            switchedAt,
+          }
+        : null,
+    );
+  };
+
+  const undoLineSwitch = async () => {
     if (
-      provider.id === activeProvider?.id ||
-      switchingLineId ||
-      deletingProviderId
+      !validReceipt ||
+      validReceipt.switchEpoch !== externalSwitchEpoch.current ||
+      Date.now() >= validReceipt.switchedAt + LINE_UNDO_WINDOW_MS
     )
       return;
-    const previous = activeProvider;
-    setSwitchingLineId(provider.id);
-    try {
-      const switched = await switchProvider(provider.id);
-      if (switched === false) return;
-      if (previous && previous.id !== provider.id) {
-        if (lineUndoTimerRef.current) {
-          clearTimeout(lineUndoTimerRef.current);
-        }
-        setLineUndoReceipt({
-          fromName: lineName(previous),
-          toName: lineName(provider),
-          backupId: `sw-${Date.now()}`,
-          timestamp: "刚刚",
-          switchedAt: Date.now(),
-          onUndo: () => {
-            if (switchingLineId || deletingProviderId) return;
-            if (lineUndoTimerRef.current) {
-              clearTimeout(lineUndoTimerRef.current);
-              lineUndoTimerRef.current = null;
-            }
-            setSwitchingLineId(previous.id);
-            void switchProvider(previous.id)
-              .then((reverted) => {
-                if (reverted !== false) setLineUndoReceipt(null);
-              })
-              .catch(() => {})
-              .finally(() => setSwitchingLineId(null));
-          },
-        });
-        lineUndoTimerRef.current = setTimeout(() => {
-          setLineUndoReceipt(null);
-          lineUndoTimerRef.current = null;
-        }, LINE_UNDO_WINDOW_MS);
-      }
-    } finally {
-      setSwitchingLineId(null);
+    if (await runLineSwitch(validReceipt.fromId)) {
+      setLineUndoReceipt((current) =>
+        current === validReceipt ? null : current,
+      );
     }
   };
 
@@ -2536,7 +2591,8 @@ export default function ChimeraApp({
     appId: AppId,
   ): Promise<boolean> => {
     if (designPreview) return false;
-    if (providerDeleteInFlightRef.current) return false;
+    if (providerDeleteInFlightRef.current || lineSwitchInFlight.current)
+      return false;
     providerDeleteInFlightRef.current = true;
     setDeletingProviderId(provider.id);
     try {
@@ -3479,7 +3535,11 @@ export default function ChimeraApp({
                 onOpenCodex={openCodex}
                 onSwitch={switchProvider}
                 externalSwitchingId={switchingLineId}
-                externalUndoReceipt={lineUndoReceipt}
+                externalUndoReceipt={
+                  validReceipt
+                    ? { ...validReceipt, onUndo: undoLineSwitch }
+                    : null
+                }
                 onActivateLine={activateCodexLine}
                 onEdit={(provider) => openEditor(providerDraft(provider))}
                 onDelete={(provider) => {
@@ -3773,7 +3833,7 @@ export default function ChimeraApp({
             onSwitchProvider={(id) => {
               const target = providers.find((item) => item.id === id);
               if (target) void activateCodexLine(target);
-              else void switchProvider(id);
+              else void runLineSwitch(id);
             }}
             onNavigate={(targetView) => setView(targetView as View)}
             onAddProvider={() => {
