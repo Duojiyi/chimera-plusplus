@@ -281,7 +281,10 @@ impl Vault {
 
     /// The default vault if one was ever created; never creates it.
     pub fn open_default_if_present() -> Result<Option<Self>, AppError> {
-        let root = default_vault_root();
+        Self::open_at_if_present(default_vault_root())
+    }
+
+    fn open_at_if_present(root: PathBuf) -> Result<Option<Self>, AppError> {
         match fs::symlink_metadata(&root) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             _ => Self::open_at(root).map(Some),
@@ -1132,6 +1135,14 @@ mod tests {
         assert_eq!(vault.stale_login_homes(), vec![home.clone()]);
         secure_remove_dir(&home);
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn opening_missing_vault_if_present_does_not_create_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("missing-vault");
+        assert!(Vault::open_at_if_present(root.clone()).unwrap().is_none());
+        assert!(!root.exists());
     }
 
     #[test]

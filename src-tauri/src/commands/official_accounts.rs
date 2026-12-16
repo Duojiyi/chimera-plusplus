@@ -566,8 +566,14 @@ fn stored_quota_records(state: &AppState) -> Result<HashMap<String, QuotaRecord>
 
 /// The stored quota reading of one account, as the IPC shape the frontend
 /// already knows from `get_official_account_quota`.
-fn cached_quota(quotas: &HashMap<String, QuotaRecord>, key: &str) -> Option<OfficialQuotaDto> {
-    let record = quotas.get(key)?;
+fn cached_quota(
+    quotas: &HashMap<String, QuotaRecord>,
+    key: &str,
+    capture: &str,
+) -> Option<OfficialQuotaDto> {
+    let record = quotas
+        .get(key)
+        .filter(|record| record.belongs_to(capture))?;
     let quota = record.cached()?.clone();
     Some(OfficialQuotaDto {
         quota,
@@ -645,7 +651,6 @@ fn list_official_accounts_from_with(
             // Metadata is keyed by account key, not stored in the slot, so it
             // survives a slot this machine cannot decrypt.
             let meta = AccountMetaFields::lookup(meta_index, &key);
-            let quota = cached_quota(quotas, &key);
             // A slot that cannot be read is still an account the user saved.
             let Ok(Some(slot)) = vault.read_slot(&key) else {
                 return OfficialAccountDto {
@@ -671,7 +676,7 @@ fn list_official_accounts_from_with(
                     disabled_at: meta.disabled_at,
                     disabled_reason: meta.disabled_reason,
                     last_used_at: meta.last_used_at,
-                    quota,
+                    quota: None,
                 };
             };
             let display = auth_display_metadata(&slot.auth);
@@ -682,6 +687,11 @@ fn list_official_accounts_from_with(
                 now,
             );
             let needs_relogin = !applicable || vault.has_tombstone(&key);
+            let quota = if needs_relogin {
+                None
+            } else {
+                cached_quota(quotas, &key, &slot.captured_at)
+            };
             OfficialAccountDto {
                 account_id: slot.account_id().to_string(),
                 display_name: codex_accounts::default_line_name(&display),
@@ -865,34 +875,50 @@ pub async fn get_official_account_quota(
 ) -> Result<OfficialQuotaDto, String> {
     codex_accounts::require_enabled().map_err(|err| err.to_string())?;
     let now_ms = now_millis();
-    let stored = QuotaRecord::from_row(
-        state
-            .db
-            .official_account_quota(&key)
-            .map_err(|err| err.to_string())?,
-    );
-    if quota_cache::decide(&stored, now_ms, refresh.unwrap_or(false)) == QuotaQuery::ReuseCache {
-        return match stored.cached() {
-            Some(quota) => Ok(OfficialQuotaDto {
-                quota: quota.clone(),
-                access_expired: stored.access_expired,
-            }),
-            // Nothing stored yet and no request allowed: answer the same way a
-            // failed read would, without writing a fake reading.
-            None => Ok(OfficialQuotaDto {
-                quota: SubscriptionQuota::error(
-                    "codex",
-                    CredentialStatus::NotFound,
-                    "暂未获取配额，请稍后刷新".to_string(),
-                ),
-                access_expired: false,
-            }),
-        };
-    }
-    let vault = Vault::open_default().map_err(|err| err.to_string())?;
+    let vault = Vault::open_default_if_present()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "尚无已保存的账号登录，请先登录后再查询额度".to_string())?;
     let codex_dir = crate::codex_config::get_codex_config_dir();
-    let credentials = codex_accounts::quota_credentials(&vault, &codex_dir, &key)
-        .map_err(|err| err.to_string())?;
+    let (credentials, stored) = {
+        // Bind the stored reading to the same capture as the request. Do not
+        // hold this guard across network I/O.
+        let _mutation = codex_accounts::account_mutation().map_err(|err| err.to_string())?;
+        let credentials = codex_accounts::quota_credentials(&vault, &codex_dir, &key)
+            .map_err(|err| err.to_string())?;
+        let stored = QuotaRecord::from_row(
+            state
+                .db
+                .official_account_quota(&key)
+                .map_err(|err| err.to_string())?,
+        )
+        .for_capture(&credentials.captured_at);
+        if quota_cache::decide(&stored, now_ms, refresh.unwrap_or(false)) == QuotaQuery::ReuseCache
+        {
+            if let Some(quota) = stored.cached() {
+                return Ok(OfficialQuotaDto {
+                    quota: quota.clone(),
+                    access_expired: stored.access_expired,
+                });
+            }
+        }
+        (credentials, stored)
+    };
+    let persist = |record: QuotaRecord| -> Result<(), String> {
+        // Serialize validation and publication with in-process recapture and
+        // deletion. The persisted capture also prevents reuse when another
+        // process replaces a slot outside this lock.
+        let _mutation = codex_accounts::account_mutation().map_err(|err| err.to_string())?;
+        let current = vault.applicable_slot(&key).ok();
+        record.verify_current_capture(current.as_ref().map(|slot| slot.captured_at.as_str()))?;
+        // Local storage failure does not invalidate the answer.
+        if let Err(err) = record
+            .to_row()
+            .and_then(|row| state.db.store_official_account_quota(&key, &row))
+        {
+            log::warn!("Storing the quota reading of one account failed: {err}");
+        }
+        Ok(())
+    };
     // An expired token is not queried: the service would only reject it, and
     // Codex renews it when the account is used. The fact is cached so the list
     // can show it without another attempt.
@@ -900,16 +926,14 @@ pub async fn get_official_account_quota(
         let answer = expired_access_quota();
         let record = QuotaRecord {
             payload: Some(answer.quota.clone()),
+            capture: Some(credentials.captured_at.clone()),
             // An expired token is not a successful reading: keep the age of
             // the last real one so the freshness rule still applies to it.
             fetched_at: stored.fetched_at,
             last_attempt_at: now_ms,
             access_expired: true,
         };
-        record
-            .to_row()
-            .and_then(|row| state.db.store_official_account_quota(&key, &row))
-            .map_err(|err| err.to_string())?;
+        persist(record)?;
         return Ok(answer);
     }
     let quota = query_codex_quota(
@@ -926,16 +950,11 @@ pub async fn get_official_account_quota(
             stored.fetched_at
         },
         payload: Some(quota.clone()),
+        capture: Some(credentials.captured_at.clone()),
         last_attempt_at: now_ms,
         access_expired: false,
     };
-    // A failure to persist must not fail the answer the user asked for.
-    if let Err(err) = record
-        .to_row()
-        .and_then(|row| state.db.store_official_account_quota(&key, &row))
-    {
-        log::warn!("Storing the quota reading of one account failed: {err}");
-    }
+    persist(record)?;
     Ok(OfficialQuotaDto {
         quota,
         access_expired: false,

@@ -10,6 +10,18 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.9] - 2026-12-16
+
+### Added
+
+- Codex 官方账号可按额度状态筛选：查询失败、上次读数有窗口用尽、各窗口均有剩余、暂无读数或暂停查询。失败项可以逐个重试，不需刷新其他账号；服务返回错误时仍保留原有请求退避。
+- 刷新失败时标出上次读数与时间，区分网络连接失败、额度查询失败和需重新登录。账号列表本身刷新失败时单独提示。
+
+### Fixed
+
+- 更换或重新登录账号时，上一份登录的额度缓存不会用于新登录；进行中的旧查询不会覆盖新登录的状态。升级后，无法确定所属登录的旧额度缓存会重新查询，不影响已保存账号或凭据。
+- 修复接近 0% 或 100% 的读数显示，避免把四舍五入误作耗尽或满额；筛选状态下重试后移除失败项时，可用键盘焦点返回筛选控件。
+
 ## [2.9.8] - 2026-12-14
 
 ### Added
