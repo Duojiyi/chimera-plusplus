@@ -23,7 +23,7 @@ export function resetText(resetsAt: string | null | undefined, now: number) {
   if (!resetsAt) return "重置时间未知";
   const at = Date.parse(resetsAt);
   if (!Number.isFinite(at)) return "重置时间未知";
-  if (at <= now) return "已到重置时间";
+  if (at <= now) return "已过预计重置时间，待刷新确认";
   const minutes = Math.max(1, Math.ceil((at - now) / 60_000));
   const days = Math.floor(minutes / 1_440);
   const hours = Math.floor((minutes % 1_440) / 60);
@@ -75,6 +75,13 @@ export function QuotaMeter({
 }) {
   const used = Math.max(0, Math.min(100, w.utilization));
   const shown = remaining ? 100 - used : used;
+  const rounded = Math.round(shown);
+  const percentage =
+    shown < 100 && rounded === 100
+      ? "<100%"
+      : shown > 0 && rounded === 0
+        ? "<1%"
+        : `${rounded}%`;
   const resetAt = w.resetAt ? Date.parse(w.resetAt) : Number.NaN;
   const label = w.kind === "model" ? w.label.replace(/^每周 · /, "") : w.label;
   return (
@@ -84,7 +91,7 @@ export function QuotaMeter({
           {label}
           {remaining ? " · 剩余" : ""}
         </span>
-        <strong>{Math.round(shown)}%</strong>
+        <strong>{percentage}</strong>
       </div>
       <div
         className="claude-quota-bar"
@@ -92,7 +99,7 @@ export function QuotaMeter({
         aria-label={`${w.label}${remaining ? "剩余" : "已用"}`}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={Math.round(shown)}
+        aria-valuenow={shown}
         data-level={used >= 90 ? "high" : used >= 70 ? "mid" : "low"}
       >
         <span style={{ width: `${shown}%` }} />
@@ -121,7 +128,6 @@ export function QuotaStrip({
   now,
   onRefresh,
   label,
-  plan,
   statusText = QUOTA_STATUS_TEXT,
   remaining = false,
 }: {
@@ -129,21 +135,19 @@ export function QuotaStrip({
   now: number;
   onRefresh: () => void;
   label: string;
-  plan?: string | null;
   statusText?: Partial<Record<ClaudeQuota["status"], string>>;
   remaining?: boolean;
 }) {
   const view = state?.view;
   const main = view?.windows.filter((w) => w.kind !== "model") ?? [];
   const models = view?.windows.filter((w) => w.kind === "model") ?? [];
-  const resolvedPlan = (state?.plan ?? plan ?? "").trim().toLowerCase();
-  const isFreeWithoutQuota =
-    resolvedPlan === "free" &&
-    view?.status === "unavailable" &&
-    main.length === 0 &&
-    models.length === 0;
-  const note =
-    view && !isFreeWithoutQuota ? statusText[view.status] : undefined;
+  const note = view ? statusText[view.status] : undefined;
+  const hasReadings =
+    main.length > 0 || models.length > 0 || Boolean(view?.extraUsage);
+  const lastSuccess =
+    view?.fetchedAt && Number.isFinite(view.fetchedAt)
+      ? clockText(view.fetchedAt, now)
+      : null;
   return (
     <div className="claude-quota" role="group" aria-label={`${label} 的额度`}>
       {main.length > 0 ? (
@@ -178,20 +182,16 @@ export function QuotaStrip({
           <span role="status" className="claude-quota-note">
             <Loader2 size={12} className="animate-spin" aria-hidden="true" />
             正在读取额度…
-          </span>
-        ) : isFreeWithoutQuota ? (
-          <span role="status" className="claude-quota-note">
-            Free 账号无订阅额度窗口
+            {lastSuccess ? ` 上次成功读取于 ${lastSuccess}` : null}
           </span>
         ) : note ? (
           <span className="claude-quota-note is-warning" role="status">
             {note}
-            {main.length > 0 || models.length > 0
-              ? " · 显示上次读取的数据"
-              : ""}
+            {lastSuccess ? ` · 上次成功读取于 ${lastSuccess}` : null}
+            {hasReadings ? " · 显示上次读取的数据" : null}
           </span>
-        ) : view && main.length === 0 && models.length === 0 ? (
-          <span className="claude-quota-note">服务未返回额度数据</span>
+        ) : view && !hasReadings ? (
+          <span className="claude-quota-note">读取成功，但未返回额度窗口</span>
         ) : view?.fetchedAt ? (
           <span className="claude-quota-note">
             更新于 {clockText(view.fetchedAt, now)}

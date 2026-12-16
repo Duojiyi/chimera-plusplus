@@ -502,6 +502,133 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     );
   });
 
+  it("separates an empty success from a failed Free login lookup", async () => {
+    api.desktopSwapStatus.mockResolvedValue({
+      supported: true,
+      running: false,
+      signedIn: true,
+      currentAccountId: "me",
+      snapshots: [],
+    });
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: { status: "unavailable", windows: [], extraUsage: null },
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    const current = (await screen.findByText("Desktop 当前使用")).closest(
+      "li",
+    )!;
+    expect(
+      await within(current).findByText("暂时无法读取额度"),
+    ).toBeInTheDocument();
+    expect(within(current).queryByText("Free 账号无订阅额度窗口")).toBeNull();
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: {
+        status: "fresh",
+        windows: [],
+        extraUsage: null,
+        fetchedAt: Date.now(),
+      },
+    });
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    expect(
+      await within(current).findByText("读取成功，但未返回额度窗口"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows fractional remaining quota and time only for an identity-checked stale view", async () => {
+    api.desktopSwapStatus.mockResolvedValue({
+      supported: true,
+      running: false,
+      signedIn: true,
+      currentAccountId: "me",
+      snapshots: [],
+    });
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Pro",
+      quota: {
+        ...quota,
+        status: "unavailable",
+        windows: [{ ...quota.windows[0], utilization: 99.6 }],
+      },
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    const current = (await screen.findByText("Desktop 当前使用")).closest(
+      "li",
+    )!;
+    const meter = await within(current).findByRole("meter", {
+      name: "5 小时剩余",
+    });
+    expect(Number(meter.getAttribute("aria-valuenow"))).toBeCloseTo(0.4);
+    expect(within(current).getByText("<1%")).toBeInTheDocument();
+    expect(within(current).getByText(/上次成功读取于/)).toBeInTheDocument();
+    api.desktopAccountQuota.mockRejectedValue(
+      new Error("read did not return a verified identity"),
+    );
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    await waitFor(() =>
+      expect(within(current).queryByRole("meter")).toBeNull(),
+    );
+    expect(within(current).getByText("暂时无法读取额度")).toBeInTheDocument();
+  });
+
+  it.each(["code", "desktop"] as const)(
+    "keeps observed %s quota when the previous reset deadline has passed",
+    async (mode) => {
+      const stale: ClaudeQuota = {
+        ...quota,
+        status: "unavailable",
+        windows: [
+          { ...quota.windows[0], utilization: 80, resetsAt: future(-60) },
+        ],
+      };
+      if (mode === "desktop") {
+        api.desktopSwapStatus.mockResolvedValue({
+          supported: true,
+          running: false,
+          signedIn: true,
+          currentAccountId: "me",
+          snapshots: [],
+        });
+        api.desktopAccountQuota.mockResolvedValue({
+          accountUuid: "uuid-me",
+          email: null,
+          plan: "Pro",
+          quota: stale,
+        });
+      } else {
+        api.codeQuota.mockResolvedValue(stale);
+      }
+      render(<ClaudeAccountsCard mode={mode} />);
+      const name = mode === "desktop" ? "个人" : "工作";
+      const group = await screen.findByRole("group", {
+        name: `${name} 的额度`,
+      });
+      const meter = await within(group).findByRole("meter", {
+        name: mode === "desktop" ? "5 小时剩余" : "5 小时已用",
+      });
+      expect(meter).toHaveAttribute(
+        "aria-valuenow",
+        mode === "desktop" ? "20" : "80",
+      );
+      expect(
+        within(group).getByText("已过预计重置时间，待刷新确认"),
+      ).toBeInTheDocument();
+      expect(within(group).queryByText(/^已重置/)).toBeNull();
+    },
+  );
+
   it("renders full and exhausted model quotas as separate remaining bars with reset details", async () => {
     api.desktopSwapStatus.mockResolvedValue({
       supported: true,

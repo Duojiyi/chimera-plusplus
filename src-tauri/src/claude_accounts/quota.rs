@@ -203,8 +203,8 @@ pub(crate) fn merge_windows(
         .collect()
 }
 
-/// What to show from a stored reading: a window whose reset time has passed
-/// shows as reset, with nothing used, until the next reading.
+/// Project only observed utilization. An elapsed reset deadline is not a
+/// successful reading and cannot prove the next window starts unused.
 pub(crate) fn view_of(snapshot: Option<&Snapshot>, status: QuotaStatus, now_ms: i64) -> QuotaView {
     let windows = snapshot
         .map(|snapshot| {
@@ -213,36 +213,17 @@ pub(crate) fn view_of(snapshot: Option<&Snapshot>, status: QuotaStatus, now_ms: 
                 .iter()
                 .filter_map(|window| {
                     let (label, kind) = window_meta(&window.name)?;
-                    let passed = window
-                        .resets_at
-                        .as_deref()
-                        .and_then(parse_ms)
-                        .is_some_and(|reset| reset <= now_ms);
-                    Some(if passed {
-                        QuotaWindowView {
-                            name: window.name.clone(),
-                            label,
-                            kind,
-                            utilization: 0.0,
-                            resets_at: None,
-                            reset: true,
-                            reset_at: window.resets_at.clone(),
-                        }
-                    } else {
-                        // "Just reset" is news for a while, not for the
-                        // whole new window.
-                        let recent_reset = window.reset_observed_at.clone().filter(|at| {
-                            parse_ms(at).is_some_and(|at| now_ms - at < RESET_BADGE_MS)
-                        });
-                        QuotaWindowView {
-                            name: window.name.clone(),
-                            label,
-                            kind,
-                            utilization: window.utilization,
-                            resets_at: window.resets_at.clone(),
-                            reset: recent_reset.is_some(),
-                            reset_at: recent_reset,
-                        }
+                    let recent_reset = window.reset_observed_at.clone().filter(|at| {
+                        parse_ms(at).is_some_and(|at| (0..RESET_BADGE_MS).contains(&(now_ms - at)))
+                    });
+                    Some(QuotaWindowView {
+                        name: window.name.clone(),
+                        label,
+                        kind,
+                        utilization: window.utilization,
+                        resets_at: window.resets_at.clone(),
+                        reset: recent_reset.is_some(),
+                        reset_at: recent_reset,
                     })
                 })
                 .collect()
@@ -893,6 +874,18 @@ fn snapshot_for_identity(previous: Option<Snapshot>, uuid: Option<&str>) -> Opti
     })
 }
 
+fn verified_desktop_identity(
+    current: &super::desktop_swap::MainLogin,
+    expected: Option<&str>,
+) -> bool {
+    current.signed_in
+        && current
+            .account_uuid
+            .as_deref()
+            .zip(expected)
+            .is_some_and(|(have, want)| !have.is_empty() && have.eq_ignore_ascii_case(want))
+}
+
 async fn desktop_quota_at(
     key: String,
     user_data: Option<std::path::PathBuf>,
@@ -977,47 +970,35 @@ async fn desktop_quota_at(
         return Ok(answer(QuotaStatus::Cached, token_plan));
     }
 
-    let quota = match crate::services::subscription::query_claude_quota(&entry.token).await {
-        Ok(quota) if quota.success => quota,
-        Ok(quota) if is_auth_failure(&quota) => {
-            return Ok(answer(QuotaStatus::LiveExpired, token_plan))
-        }
-        _ => {
-            // Free accounts have no subscription usage windows and fail the
-            // usage endpoint; still refresh `/api/oauth/profile` so a downgraded
-            // or Free account is not stuck displaying a stale `Pro` badge.
-            let (profile_email, profile_plan) = desktop_profile(&entry.token).await;
-            let resolved_plan = merge_desktop_plan(token_plan, profile_plan);
-            return Ok(DesktopQuotaDto {
-                account_uuid: uuid.clone(),
-                email: profile_email.or_else(|| {
-                    previous
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.email.clone())
-                }),
-                plan: resolved_plan
-                    .or_else(|| previous.as_ref().and_then(|snapshot| snapshot.plan.clone())),
-                quota: view_of(previous.as_ref(), QuotaStatus::Unavailable, now),
-            });
-        }
+    let reading = crate::services::subscription::query_claude_quota(&entry.token).await;
+    // Keep the existing profile lookup for both success and usage failures
+    // (e.g. a plan downgrade), except when usage explicitly rejects login.
+    let expired = reading.as_ref().is_ok_and(is_auth_failure);
+    let (email, profile_plan) = if expired {
+        (None, None)
+    } else {
+        desktop_profile(&entry.token).await
     };
-    let (email, profile_plan) = desktop_profile(&entry.token).await;
-    let plan = merge_desktop_plan(token_plan, profile_plan);
-    let current = super::desktop_swap::login_of(&user_data);
-    if !current.signed_in
-        || current
-            .account_uuid
-            .as_deref()
-            .zip(uuid.as_deref())
-            .is_none_or(|(have, want)| !have.eq_ignore_ascii_case(want))
-    {
+    // Every asynchronous outcome, including failure with profile fallback,
+    // must still belong to the original signed-in account.
+    if !verified_desktop_identity(&super::desktop_swap::login_of(&user_data), uuid.as_deref()) {
         return Ok(unavailable());
     }
+    let plan = merge_desktop_plan(token_plan, profile_plan);
+    let reading = match reading {
+        Ok(quota) if quota.success => quota,
+        _ if expired => return Ok(answer(QuotaStatus::LiveExpired, plan)),
+        _ => {
+            let mut fallback = answer(QuotaStatus::Unavailable, plan);
+            fallback.email = email.or(fallback.email);
+            return Ok(fallback);
+        }
+    };
     let snapshot = Snapshot {
         account_uuid: uuid.clone(),
         fetched_at: now,
-        windows: merge_windows(previous.as_ref(), fresh_windows(&quota), now),
-        extra_usage: extra_usage_view(&quota),
+        windows: merge_windows(previous.as_ref(), fresh_windows(&reading), now),
+        extra_usage: extra_usage_view(&reading),
         email: email.or_else(|| {
             previous
                 .as_ref()
@@ -1063,6 +1044,36 @@ mod tests {
             ..snapshot
         };
         assert!(snapshot_for_identity(Some(legacy), Some("uuid-a")).is_none());
+    }
+
+    #[test]
+    fn desktop_post_request_identity_must_be_signed_in_and_known() {
+        use super::super::desktop_swap::MainLogin;
+        let login = |signed_in, uuid: Option<&str>| MainLogin {
+            signed_in,
+            account_uuid: uuid.map(str::to_owned),
+        };
+        assert!(verified_desktop_identity(
+            &login(true, Some("UUID-A")),
+            Some("uuid-a")
+        ));
+        assert!(!verified_desktop_identity(
+            &login(true, Some("uuid-b")),
+            Some("uuid-a")
+        ));
+        assert!(!verified_desktop_identity(
+            &login(false, Some("uuid-a")),
+            Some("uuid-a")
+        ));
+        assert!(!verified_desktop_identity(
+            &login(true, None),
+            Some("uuid-a")
+        ));
+        assert!(!verified_desktop_identity(
+            &login(true, Some("uuid-a")),
+            None
+        ));
+        assert!(!verified_desktop_identity(&login(true, Some("")), Some("")));
     }
 
     fn iso(ms: i64) -> String {
@@ -1197,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passed_reset_time_shows_as_reset_until_the_next_reading() {
+    fn a_passed_reset_time_does_not_invent_new_usage_or_confirm_a_reset() {
         let snapshot = Snapshot {
             account_uuid: None,
             fetched_at: NOW - 3_600_000,
@@ -1211,11 +1222,17 @@ mod tests {
             email: None,
             plan: None,
         };
-        let view = view_of(Some(&snapshot), QuotaStatus::Cached, NOW);
-        assert!(view.windows[0].reset);
-        assert_eq!(view.windows[0].utilization, 0.0);
-        assert_eq!(view.windows[0].resets_at, None);
-        assert_eq!(view.windows[0].reset_at, Some(iso(NOW - 1_000)));
+        for status in [
+            QuotaStatus::Cached,
+            QuotaStatus::Unavailable,
+            QuotaStatus::LiveExpired,
+        ] {
+            let view = view_of(Some(&snapshot), status, NOW);
+            assert!(!view.windows[0].reset);
+            assert_eq!(view.windows[0].utilization, 80.0);
+            assert_eq!(view.windows[0].resets_at, Some(iso(NOW - 1_000)));
+            assert_eq!(view.windows[0].reset_at, None);
+        }
     }
 
     #[test]

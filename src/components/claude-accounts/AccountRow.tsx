@@ -253,7 +253,6 @@ export function AccountRow({
       state={quota}
       now={now}
       label={account.name}
-      plan={account.plan}
       remaining={Boolean(desktop)}
       statusText={desktop ? DESKTOP_STATUS_TEXT : undefined}
       onRefresh={onRefresh}

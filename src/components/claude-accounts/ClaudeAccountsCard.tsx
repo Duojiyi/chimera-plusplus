@@ -275,14 +275,17 @@ export function ClaudeAccountsCard({
           setQuota((all) => ({
             ...all,
             [key]: {
-              view: all[key]?.view
-                ? { ...all[key].view!, status: "unavailable" }
-                : {
-                    status: "unavailable",
-                    windows: [],
-                    extraUsage: null,
-                    fetchedAt: null,
-                  },
+              // Without Desktop's verified UUID response a stored view
+              // cannot be assumed to belong to the current profile login.
+              view:
+                requestMode === "code" && all[key]?.view
+                  ? { ...all[key].view!, status: "unavailable" }
+                  : {
+                      status: "unavailable",
+                      windows: [],
+                      extraUsage: null,
+                      fetchedAt: null,
+                    },
               loading: false,
             },
           }));

@@ -23,6 +23,7 @@ import {
   User,
 } from "lucide-react";
 import { useCopilotAuth } from "./hooks/useCopilotAuth";
+import { useManagedAuthAccountActions } from "./ManagedAuthAccountActions";
 import { copyText } from "@/lib/clipboard";
 import { isSafeHttpUrl, openSafeExternalUrl } from "@/lib/schemas/provider";
 import type { GitHubAccount } from "@/lib/api";
@@ -72,13 +73,39 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
     isPolling,
     isAddingAccount,
     isRemovingAccount,
+    isLoadingStatus,
+    isStatusError,
+    authStatus,
     isSettingDefaultAccount,
     addAccount,
-    removeAccount,
-    setDefaultAccount,
+    removeAccountAsync,
+    setDefaultAccountAsync,
     cancelAuth,
-    logout,
+    logoutAsync,
+    refetchStatus,
   } = useCopilotAuth(effectiveGithubDomain);
+  const actions = useManagedAuthAccountActions({
+    removeAccountAsync,
+    setDefaultAccountAsync,
+    logoutAsync,
+    refreshStatus: async () => {
+      await refetchStatus({ throwOnError: true });
+    },
+    statusReadFailed: isStatusError,
+  });
+  const selectionNotListed =
+    Boolean(selectedAccountId) &&
+    !accounts.some((account) => account.id === selectedAccountId);
+  const missingSelection =
+    selectionNotListed &&
+    Boolean(authStatus) &&
+    !isLoadingStatus &&
+    !isStatusError;
+  const selectionLabel = missingSelection
+    ? t("managedAuth.unavailableBinding", "原绑定账号已不可用")
+    : t("managedAuth.unverifiedBinding", "原绑定账号待确认");
+  const accountActionPending =
+    actions.pending || isRemovingAccount || isSettingDefaultAccount;
 
   // 复制用户码
   const copyUserCode = async () => {
@@ -92,17 +119,6 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
   // 处理账号选择
   const handleAccountSelect = (value: string) => {
     onAccountSelect?.(value === "none" ? null : value);
-  };
-
-  // 处理移除账号
-  const handleRemoveAccount = (accountId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    e.preventDefault();
-    removeAccount(accountId);
-    // 如果移除的是当前选中的账号，清除选择
-    if (selectedAccountId === accountId) {
-      onAccountSelect?.(null);
-    }
   };
 
   // 渲染账号头像
@@ -173,7 +189,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       )}
 
       {/* 账号选择器（有账号时显示） */}
-      {hasAnyAccount && onAccountSelect && (
+      {(accounts.length > 0 || selectionNotListed) && onAccountSelect && (
         <div className="space-y-2">
           <Label className="text-sm text-muted-foreground">
             {t("copilot.selectAccount", "选择账号")}
@@ -182,7 +198,10 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
             value={selectedAccountId || "none"}
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
+            <SelectTrigger
+              aria-label={t("managedAuth.lineAccount", "此线路的账号")}
+              aria-invalid={missingSelection || undefined}
+            >
               <SelectValue
                 placeholder={t(
                   "copilot.selectAccountPlaceholder",
@@ -191,9 +210,14 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
               />
             </SelectTrigger>
             <SelectContent>
+              {selectionNotListed && selectedAccountId && (
+                <SelectItem value={selectedAccountId} disabled>
+                  {selectionLabel}
+                </SelectItem>
+              )}
               <SelectItem value="none">
                 <span className="text-muted-foreground">
-                  {t("copilot.useDefaultAccount", "使用默认账号")}
+                  {t("managedAuth.followGlobalDefault", "此线路跟随全局默认")}
                 </span>
               </SelectItem>
               {accounts.map((account) => (
@@ -206,6 +230,14 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
               ))}
             </SelectContent>
           </Select>
+          {missingSelection && (
+            <p className="text-sm text-destructive" role="status">
+              {t(
+                "managedAuth.selectReplacement",
+                "请为此线路重新选择账号，或明确选择跟随全局默认后再保存。",
+              )}
+            </p>
+          )}
         </div>
       )}
 
@@ -224,11 +256,13 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                 <div className="flex items-center gap-2">
                   {renderAvatar(account)}
                   <span className="text-sm font-medium">{account.login}</span>
-                  {defaultAccountId === account.id && (
-                    <Badge variant="secondary" className="text-xs">
-                      {t("copilot.defaultAccount", "默认")}
-                    </Badge>
-                  )}
+                  {!isStatusError &&
+                    !accountActionPending &&
+                    defaultAccountId === account.id && (
+                      <Badge variant="secondary" className="text-xs">
+                        {t("managedAuth.globalDefault", "全局默认")}
+                      </Badge>
+                    )}
                   {account.github_domain &&
                     account.github_domain !== "github.com" && (
                       <Badge variant="outline" className="text-xs">
@@ -237,7 +271,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                     )}
                   {selectedAccountId === account.id && (
                     <Badge variant="outline" className="text-xs">
-                      {t("copilot.selected", "已选中")}
+                      {t("managedAuth.lineSelection", "此线路已选择")}
                     </Badge>
                   )}
                 </div>
@@ -248,10 +282,10 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                       variant="ghost"
                       size="sm"
                       className="h-7 px-2 text-xs text-muted-foreground"
-                      onClick={() => setDefaultAccount(account.id)}
-                      disabled={isSettingDefaultAccount}
+                      onClick={() => actions.setDefault(account.id)}
+                      disabled={accountActionPending || isStatusError}
                     >
-                      {t("copilot.setAsDefault", "设为默认")}
+                      {t("managedAuth.setGlobalDefault", "设为全局默认")}
                     </Button>
                   )}
                   <Button
@@ -259,8 +293,13 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(e) => handleRemoveAccount(account.id, e)}
-                    disabled={isRemovingAccount}
+                    onClick={(event) =>
+                      actions.confirm(
+                        { id: account.id, name: account.login },
+                        event.currentTarget,
+                      )
+                    }
+                    disabled={accountActionPending}
                     title={t("copilot.removeAccount", "移除账号")}
                   >
                     <X className="h-4 w-4" />
@@ -392,11 +431,13 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       )}
 
       {/* 注销所有账号按钮 */}
+      {actions.controls}
       {hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"
-          onClick={logout}
+          disabled={accountActionPending}
+          onClick={(event) => actions.confirm("all", event.currentTarget)}
           className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />
