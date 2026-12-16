@@ -2468,7 +2468,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           <DialogTitle>切换到 {confirmTarget?.title}？</DialogTitle>
           <DialogDescription className="account-dialog-description">
             将更新 Codex 的本机登录信息与当前线路。已经打开的 Codex
-            需要你手动重启后使用新账号，本次操作不会自动关闭或重启 Codex。
+            请手动重启，再确认新账号是否生效；本次操作不会自动关闭或重启 Codex。
           </DialogDescription>
           <ol className="account-switch-path" aria-label="切换前后">
             {current && confirmTarget && current !== confirmTarget && (

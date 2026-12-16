@@ -10,6 +10,17 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.10] - 2026-12-16
+
+### Added
+
+- Codex 官方账号页分别显示 Chimera++ 选中的官方线路与本机 Codex 配置读到的登录。未保存、第三方线路、无法确认与上次读数分开显示；这些信息不能代替对已打开客户端的核对。
+
+### Fixed
+
+- 切换等操作成功后，重新读取完成前保留上次状态并明确标注。读取失败时保留带时间的上次读数；凭据详情和重新应用提示不再把旧读数当作当前状态。
+- 切换确认明确说明不会自动重启 Codex；若客户端已打开，需手动重启后确认新账号是否生效。
+
 ## [2.9.9] - 2026-12-16
 
 ### Added
