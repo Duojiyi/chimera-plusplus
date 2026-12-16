@@ -111,8 +111,8 @@ export const settingsApi = {
     return await invoke("restart_app");
   },
 
-  async installUpdateAndRestart(): Promise<boolean> {
-    return await invoke("install_update_and_restart");
+  async installUpdateAndRestart(attempt?: string): Promise<boolean> {
+    return await invoke("install_update_and_restart", { attempt });
   },
 
   /**
@@ -127,8 +127,8 @@ export const settingsApi = {
    * 后台下载并暂存更新包，返回已暂存的版本号（无更新时为 null）。
    * 之后调用 installUpdateAndRestart 会直接复用这份字节，跳过下载。
    */
-  async stageUpdateDownload(): Promise<string | null> {
-    return await invoke("stage_update_download");
+  async stageUpdateDownload(attempt: string): Promise<string | null> {
+    return await invoke("stage_update_download", { attempt });
   },
 
   async checkUpdates(): Promise<void> {

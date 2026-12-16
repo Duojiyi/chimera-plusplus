@@ -1,3 +1,4 @@
+import { progressBytes, progressPercent } from "@/lib/downloadStatus";
 import "./NewSettingsView.css";
 import "@/theme/v3/settings.css";
 import { ImportPanel } from "@/components/settings/ImportPanel";
@@ -498,17 +499,7 @@ export function NewSettingsView({
   const checkFailed = !hasUpdate && Boolean(updateError);
   const packageStaged =
     hasUpdate && !installFailed && stagedVersion === availableVersion;
-  const appUpdatePercent =
-    appUpdateProgress?.total && appUpdateProgress.total > 0
-      ? Math.min(
-          100,
-          Math.round(
-            (appUpdateProgress.downloaded / appUpdateProgress.total) * 100,
-          ),
-        )
-      : null;
-  // The install waits for a background download that reports no progress of
-  // its own; say what it is waiting for instead of an open-ended "preparing".
+  const appUpdatePercent = progressPercent(appUpdateProgress);
   const finishingBackgroundDownload =
     installingAppUpdate && isStaging && appUpdatePercent === null;
   const updateTone = installingAppUpdate
@@ -541,7 +532,7 @@ export function NewSettingsView({
       : appUpdatePercent === null
         ? "正在准备更新，完成后应用将自动重启"
         : appUpdatePercent >= 100
-          ? "正在安装更新，完成后应用将自动重启"
+          ? "正在准备安装，完成后应用将自动重启"
           : "正在下载更新包，完成后自动安装并重启"
     : isChecking
       ? "正在连接稳定版更新源"
@@ -574,13 +565,15 @@ export function NewSettingsView({
             ? "重新检查"
             : "检查更新";
   const appUpdateProgressLabel =
-    appUpdatePercent === null
-      ? finishingBackgroundDownload
-        ? "后台下载中"
-        : "准备中"
-      : appUpdatePercent >= 100
-        ? "正在安装"
-        : `${appUpdatePercent}%`;
+    isStaging && !installingAppUpdate && appUpdatePercent === null
+      ? "后台下载中"
+      : appUpdatePercent === null
+        ? finishingBackgroundDownload
+          ? "后台下载中"
+          : "准备中"
+        : appUpdatePercent >= 100
+          ? "准备安装"
+          : `${appUpdatePercent}%`;
   const releaseNotes = updateInfo?.notes?.trim();
 
   const sectionLabel = (id: SectionId) =>
@@ -1204,9 +1197,14 @@ export function NewSettingsView({
                     {appUpdateButton}
                   </button>
                 </div>
-                {installingAppUpdate && (
+                {(installingAppUpdate || isStaging) && (
                   <div className="settings-app-update-progress">
                     <span>{appUpdateProgressLabel}</span>
+                    {appUpdateProgress && (
+                      <small style={{ gridColumn: "1 / -1", gridRow: 2 }}>
+                        {progressBytes(appUpdateProgress)}
+                      </small>
+                    )}
                     <i
                       role="progressbar"
                       aria-label="应用更新下载进度"

@@ -11,10 +11,11 @@ import { checkForUpdate } from "../lib/updater";
 import { settingsApi } from "@/lib/api/settings";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { observeTransfer } from "@/lib/downloadStatus";
 import { toast } from "sonner";
 
 export interface UpdateDownloadProgress {
+  phase?: "transfer" | "preparing";
   downloaded: number;
   total: number | null;
 }
@@ -196,20 +197,18 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
   const isCheckingRef = useRef(false);
   const isInstallingRef = useRef(false);
-  const progressUnlistenRef = useRef<(() => void) | null>(null);
+  const stagingTask = useRef<Promise<void> | null>(null);
   const stageAttemptedRef = useRef<string | null>(null);
   const stageSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
       stageSeqRef.current += 1;
-      progressUnlistenRef.current?.();
-      progressUnlistenRef.current = null;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const checkUpdate = useCallback(async () => {
     if (!isTauri()) return false;
@@ -296,14 +295,22 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setIsStaging(false);
       return;
     }
-    if (stageAttemptedRef.current === version) return;
+    if (stageAttemptedRef.current === version || isInstallingRef.current)
+      return;
 
     stageAttemptedRef.current = version;
     const seq = ++stageSeqRef.current;
     let cancelled = false;
     setIsStaging(true);
-    settingsApi
-      .stageUpdateDownload()
+    setDownloadProgress(null);
+    stagingTask.current = observeTransfer(
+      version,
+      (progress) => {
+        if (!cancelled && mountedRef.current && stageSeqRef.current === seq)
+          setDownloadProgress(progress);
+      },
+      (attempt) => settingsApi.stageUpdateDownload(attempt),
+    )
       .then((staged) => {
         if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
           return;
@@ -312,8 +319,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       .catch((err) => {
         if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
           return;
-        // A failed pre-download is not user-facing: the install path falls back
-        // to downloading normally, so this only costs the head start.
+        if (isInstallingRef.current) return;
         console.error("预下载更新失败:", err);
         setError(extractErrorMessage(err) || "预下载更新失败");
         setErrorOperation("stage");
@@ -321,6 +327,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       .finally(() => {
         if (mountedRef.current && stageSeqRef.current === seq) {
           setIsStaging(false);
+          setDownloadProgress(null);
         }
       });
 
@@ -349,17 +356,21 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       }
 
       setIsInstalling(true);
-      setDownloadProgress(null);
       setError(null);
       setErrorOperation(null);
 
-      progressUnlistenRef.current?.();
-      progressUnlistenRef.current = await listen<UpdateDownloadProgress>(
-        "update-download-progress",
-        (event) => setDownloadProgress(event.payload),
+      // The staging command includes an async preflight before taking its lock.
+      // Join it here so a click during that gap can't fetch a second package.
+      await stagingTask.current;
+      if (!mountedRef.current) return "unavailable";
+      setDownloadProgress(null);
+      const installed = await observeTransfer(
+        updateInfo?.availableVersion,
+        (progress) => {
+          if (mountedRef.current) setDownloadProgress(progress);
+        },
+        (attempt) => settingsApi.installUpdateAndRestart(attempt),
       );
-
-      const installed = await settingsApi.installUpdateAndRestart();
       if (!installed) {
         setHasUpdate(false);
         setUpdateInfo(null);
@@ -378,12 +389,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setStagedVersion(null);
       throw err;
     } finally {
-      progressUnlistenRef.current?.();
-      progressUnlistenRef.current = null;
+      setDownloadProgress(null);
       isInstallingRef.current = false;
       setIsInstalling(false);
     }
-  }, [checkUpdate]);
+  }, [checkUpdate, updateInfo?.availableVersion]);
 
   // Check shortly after launch and periodically while the app remains open.
   useEffect(() => {
