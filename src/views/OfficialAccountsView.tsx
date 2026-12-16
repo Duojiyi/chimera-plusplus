@@ -452,6 +452,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   const alive = useRef(true);
   const [refreshMinutes, setRefreshMinutes] = useState(readRefreshMinutes);
   const [listStale, setListStale] = useState(false);
+  const [statusReadAt, setStatusReadAt] = useState<number | null>(null);
   const addAccountRef = useRef<HTMLButtonElement>(null);
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
   const restoreDialogFocus = (event: Event) => {
@@ -578,10 +579,38 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
     };
   });
 
-  const current = rows.find((row) => row.account.isCurrent) ?? null;
+  const currentRows = rows.filter((row) => row.account.isCurrent);
+  const selectedRowsForStatus = rows.filter((row) => row.account.isSelected);
+  const current = currentRows.length === 1 ? currentRows[0] : null;
   const credentialRow = rows.find((row) => row.account.key === credentialKey);
-  const selectedLine = rows.find((row) => row.account.isSelected) ?? null;
-  const liveState = accounts[0]?.liveState;
+  const selectedLine =
+    selectedRowsForStatus.length === 1 ? selectedRowsForStatus[0] : null;
+  const reportedLiveState = accounts[0]?.liveState;
+  const liveState =
+    accounts.every((account) => account.liveState === reportedLiveState) &&
+    currentRows.length <= 1 &&
+    selectedRowsForStatus.length <= 1 &&
+    !(
+      reportedLiveState === "matched" &&
+      current &&
+      selectedLine &&
+      current !== selectedLine
+    ) &&
+    !(reportedLiveState === "mismatch" && current && current === selectedLine)
+      ? reportedLiveState
+      : "unknown";
+  const confirmed =
+    current !== null && (liveState === "matched" || liveState === "mismatch");
+  const loginLabel = confirmed
+    ? current.title
+    : liveState === "unsaved" && currentRows.length === 0
+      ? "读到未保存的官方登录"
+      : liveState === "third_party" && currentRows.length === 0
+        ? "检测到第三方线路"
+        : "未能确认官方登录";
+  const configuredLabel =
+    selectedLine?.title ??
+    (selectedRowsForStatus.length ? "未能确认" : "无已选官方线路");
   const failedCount = rows.filter((row) => quotaState(row) === "failed").length;
   const quotaFailed = rows.some(
     (row) => !row.account.disabled && row.error !== undefined,
@@ -676,6 +705,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           // Fixtures only: the browser preview has no account service.
           const stamp = Date.now();
           setAccounts(sampleAccounts(stamp));
+          setStatusReadAt(stamp);
           setQuotas(sampleQuotas(stamp));
           setLoadError(null);
           return;
@@ -684,6 +714,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
         const list = await officialAccountsApi.list();
         if (!isLatest()) return;
         setAccounts(list);
+        setStatusReadAt(Date.now());
         setLoadError(null);
         setListStale(false);
         setListLoading(false);
@@ -736,10 +767,8 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
         applyQuotaResults(targetKeys, results);
       } catch (cause) {
         if (!isLatest()) return;
-        if (background) {
-          setListStale(true);
-          return;
-        }
+        setListStale(true);
+        if (background) return;
         const message = errorText(cause);
         setLoadError(
           message.includes("undefined") && message.includes("invoke")
@@ -1048,7 +1077,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
       setSwitching(true);
       await officialAccountsApi.switchAccount(confirmTarget.account.key);
       toast.success(
-        `已切换到 ${confirmTarget.title}，请重启已打开的 Codex 以使用新账号`,
+        "已更新本机 Codex 配置；请重启已打开的 Codex，再确认账号是否生效",
       );
       setConfirmTarget(null);
       await loadAccounts();
@@ -1334,7 +1363,11 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
     if (account.disabled)
       return <span className="account-chip is-muted">已停用</span>;
     if (account.isCurrent)
-      return <span className="account-current-tag account-chip">使用中</span>;
+      return (
+        <span className="account-current-tag account-chip">
+          {confirmed ? (listStale ? "上次匹配" : "本机匹配") : "待确认"}
+        </span>
+      );
     return <span className="account-chip is-ok">备用</span>;
   };
 
@@ -1426,6 +1459,30 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
         </div>
       </header>
       {rows.length > 0 && (
+        <div
+          className="accounts-banner"
+          role="region"
+          aria-label="本机账号与线路状态"
+        >
+          <Info size={16} aria-hidden="true" />
+          <div>
+            <strong>
+              {listStale
+                ? "上次读取的本机状态（刷新失败）"
+                : "本机账号与线路状态"}
+            </strong>
+            <p>{`选中的官方线路：${configuredLabel}`}</p>
+            <p>{`本机 Codex 配置：${loginLabel}`}</p>
+            <p>
+              {statusReadAt !== null && (
+                <>读取于 {exactTime(statusReadAt)}。 </>
+              )}
+              这里只核对本机配置，不能确认已打开的 Codex 实际使用哪个账号。
+            </p>
+          </div>
+        </div>
+      )}
+      {rows.length > 0 && (
         <div className="accounts-hero" data-overview={!managing}>
           {current ? (
             <section className="account-current" aria-label="Codex 当前登录">
@@ -1435,7 +1492,19 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                 </span>
                 <div className="account-hero-name">
                   <h2 title={current.title}>{current.title}</h2>
-                  <span className="account-chip is-ok">当前使用中</span>
+                  <span
+                    className={
+                      listStale || !confirmed
+                        ? "account-chip is-muted"
+                        : "account-chip is-ok"
+                    }
+                  >
+                    {listStale
+                      ? "上次读取"
+                      : confirmed
+                        ? "本机登录匹配"
+                        : "本机状态待确认"}
+                  </span>
                   <p>
                     {current.subtitle && (
                       <span title={current.subtitle}>{current.subtitle}</span>
@@ -1478,7 +1547,9 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
             <section className="account-current is-empty">
               <header className="account-current-identity">
                 <span className="account-eyebrow">Codex 当前登录</span>
-                <h2>未使用已保存的账号</h2>
+                <h2>
+                  {listStale ? "登录状态待更新" : "未确认有已保存的账号登录"}
+                </h2>
               </header>
               <p className="account-current-message">
                 切换到下方任一账号后，这里显示它的额度明细与重置时间。
@@ -1528,7 +1599,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           </Button>
         </div>
       )}
-      {liveState === "unsaved" && (
+      {!listStale && liveState === "unsaved" && (
         <div className="accounts-banner" role="status">
           <Info size={16} />
           <div>
@@ -1544,14 +1615,14 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           </Button>
         </div>
       )}
-      {liveState === "mismatch" && (
+      {!listStale && liveState === "mismatch" && (
         <div className="accounts-banner is-warning" role="status">
           <Warning size={16} />
           <div>
             <strong>Codex 当前没有使用所选账号</strong>
             <p>
               {selectedLine
-                ? `已选择「${selectedLine.title}」，但 Codex 正在使用另一个登录。重新应用后将使用所选账号。`
+                ? `已选择「${selectedLine.title}」，但本机配置${confirmed ? "记录的是另一份官方登录" : "未匹配到该官方登录"}。可重新应用所选线路。`
                 : "Codex 中的登录与所选线路不一致。"}
             </p>
           </div>
@@ -1581,12 +1652,15 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
             ))}
         </div>
       )}
-      {liveState === "third_party" && !current && rows.length > 0 && (
-        <p className="accounts-route-note">
-          <Info size={14} />
-          Codex 正在使用第三方线路。切换到下方任一账号后，Codex 改用官方登录。
-        </p>
-      )}
+      {!listStale &&
+        liveState === "third_party" &&
+        !current &&
+        rows.length > 0 && (
+          <p className="accounts-route-note">
+            <Info size={14} />
+            本机 Codex 配置指向第三方线路。可切换到下方官方账号。
+          </p>
+        )}
       {!listLoading && !loadError && rows.length === 0 && (
         <EmptyState
           className="accounts-empty"

@@ -67,6 +67,7 @@ const account = (key: string, isCurrent = false): OfficialAccountDto => ({
   displayName: key,
   capturedAt: "2026-10-02",
   isCurrent,
+  liveState: "matched",
   needsRelogin: false,
   providerId: `line-${key}`,
 });
@@ -353,13 +354,14 @@ describe("official account onboarding", () => {
         accountId: "test",
         displayName: "测试账号",
         isCurrent: true,
+        liveState: "matched",
         needsRelogin: false,
         capturedAt: "2026-10-02",
       },
     ]);
     render(<OfficialAccountsView />);
     await openAccountManagement();
-    await screen.findByText("使用中");
+    await screen.findByText("本机匹配");
     expect(
       screen.queryByRole("button", { name: "重新应用" }),
     ).not.toBeInTheDocument();
@@ -421,7 +423,7 @@ describe("official account local import", () => {
       }
       const card = await screen.findByRole("region", { name: "Codex 当前登录" });
       expect(within(card).getByText("local-account")).toBeVisible();
-      expect(within(card).getByText("当前使用中")).toBeVisible();
+      expect(within(card).getByText("本机登录匹配")).toBeVisible();
       await waitFor(() =>
         expect(officialAccountsApi.getQuota).toHaveBeenCalledExactlyOnceWith(
           "local-account",
@@ -554,7 +556,7 @@ describe("official account live identity", () => {
     await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(2));
     const [a, b] = screen.getAllByRole("article");
     expect(a).toHaveAttribute("data-current", "false");
-    expect(within(a).queryByText("使用中")).not.toBeInTheDocument();
+    expect(within(a).queryByText("本机匹配")).not.toBeInTheDocument();
     expect(
       within(a).getByRole("button", { name: "切换到此账号" }),
     ).toBeEnabled();
@@ -583,7 +585,7 @@ describe("official account live identity", () => {
     render(<OfficialAccountsView />);
     await openAccountManagement();
     const cards = await screen.findAllByRole("article");
-    expect(within(cards[0]).getByText("使用中")).toBeVisible();
+    expect(within(cards[0]).getByText("本机匹配")).toBeVisible();
     expect(
       within(cards[0]).queryByRole("button", { name: /切换|重新应用/ }),
     ).not.toBeInTheDocument();
@@ -1166,7 +1168,7 @@ describe("official account automatic quota refresh", () => {
       expect(
         screen.queryByRole("button", { name: "重新应用" }),
       ).not.toBeInTheDocument();
-      expect(screen.getByText("使用中")).toBeVisible();
+      expect(screen.getByText("本机匹配")).toBeVisible();
       expect(screen.getAllByText(/更新失败 · 上次读数/)).toHaveLength(2);
       expect(screen.getByRole("button", { name: "重试查询 auto 的额度" })).toBeEnabled();
       vi.mocked(officialAccountsApi.getQuota).mockResolvedValue(quota(40));
@@ -1418,7 +1420,7 @@ describe("official account identity", () => {
     expect(within(main).getByText("OpenAI 官方 · 主力")).toBeVisible();
     expect(within(main).getByText("li***@gmail.com")).toBeVisible();
     expect(within(main).getByText("Plus")).toBeVisible();
-    expect(within(main).getByText("使用中")).toBeVisible();
+    expect(within(main).getByText("本机匹配")).toBeVisible();
     // A default line name repeats the email, so the email is the title.
     expect(within(work).getByText("ch***@acme.cn")).toBeVisible();
     expect(
@@ -1426,7 +1428,7 @@ describe("official account identity", () => {
     ).not.toBeInTheDocument();
     expect(within(work).getByText("Team")).toBeVisible();
     const current = screen.getByRole("region", { name: "Codex 当前登录" });
-    expect(within(current).getByText("当前使用中")).toBeVisible();
+    expect(within(current).getByText("本机登录匹配")).toBeVisible();
     expect(within(current).getByText("Plus")).toBeVisible();
   });
 });
@@ -1590,6 +1592,50 @@ describe("official account removal", () => {
 });
 
 describe("Codex live login", () => {
+  it("separates the selected official line from an unverified login", async () => {
+    vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      { ...account("selected"), isSelected: true, liveState: "unknown" },
+    ]);
+    render(<OfficialAccountsView />);
+    const status = await screen.findByRole("region", { name: "本机账号与线路状态" });
+    expect(status).toHaveTextContent("选中的官方线路：selected");
+    expect(status).toHaveTextContent("本机 Codex 配置：未能确认官方登录");
+    expect(status).toHaveTextContent("不能确认已打开的 Codex 实际使用哪个账号");
+    expect(officialAccountsApi.switchAccount).not.toHaveBeenCalled();
+  });
+
+  it("keeps last-read labels distinct after failure, then refreshes the readback", async () => {
+    const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      { ...account("selected"), isSelected: true, liveState: "mismatch" },
+    ]);
+    render(<OfficialAccountsView />);
+    const status = await screen.findByRole("region", { name: "本机账号与线路状态" });
+    expect(status).toHaveTextContent("本机 Codex 配置：未能确认官方登录");
+    expect(screen.queryByText(/记录的是另一份官方登录/)).not.toBeInTheDocument();
+    list.mockRejectedValueOnce("offline");
+    await act(async () => { fireEvent.focus(window); });
+    expect(status).toHaveTextContent("上次读取的本机状态（刷新失败）");
+    expect(status).toHaveTextContent("读取于");
+    expect(screen.queryByText("Codex 当前没有使用所选账号")).not.toBeInTheDocument();
+    list.mockResolvedValue([
+      { ...account("selected", true), isSelected: true, liveState: "matched" },
+    ]);
+    await act(async () => { fireEvent.focus(window); });
+    expect(status).not.toHaveTextContent("刷新失败");
+    expect(status).toHaveTextContent("本机 Codex 配置：selected");
+  });
+
+  it("does not choose an arbitrary current account from contradictory data", async () => {
+    vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      account("one", true),
+      account("two", true),
+    ]);
+    render(<OfficialAccountsView />);
+    const status = await screen.findByRole("region", { name: "本机账号与线路状态" });
+    expect(status).toHaveTextContent("本机 Codex 配置：未能确认官方登录");
+    expect(screen.queryByText("本机登录匹配")).not.toBeInTheDocument();
+  });
+
   it("reapplies a single selected account only after confirming a live mismatch", async () => {
     vi.mocked(officialAccountsApi.list).mockResolvedValue([
       { ...account("selected"), isSelected: true, liveState: "mismatch" },
@@ -1674,7 +1720,7 @@ describe("Codex live login", () => {
       { ...account("idle"), liveState: "third_party" },
     ]);
     render(<OfficialAccountsView />);
-    expect(await screen.findByText(/Codex 正在使用第三方线路/)).toBeVisible();
+    expect(await screen.findByText(/本机 Codex 配置指向第三方线路/)).toBeVisible();
     expect(
       screen.queryByText("Codex 当前没有使用所选账号"),
     ).not.toBeInTheDocument();
