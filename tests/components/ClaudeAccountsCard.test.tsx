@@ -925,7 +925,13 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     expect(
       await within(list).findByText("secondary@example.com"),
     ).toBeVisible();
-    api.renameDesktop.mockResolvedValue();
+    api.renameDesktop.mockResolvedValue({
+      id: "p1",
+      name: "新名称",
+      createdAt: "2026-10-30",
+      initialized: true,
+      signedIn: true,
+    });
     api.deleteDesktop.mockResolvedValue();
     fireEvent.click(
       within(list).getByRole("button", {
