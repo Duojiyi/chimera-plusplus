@@ -450,6 +450,33 @@ describe("ClaudeAccountsCard · Claude Code", () => {
     expect(toast.success).toHaveBeenCalledWith("已删除「se***@example.com」");
   });
 
+  it("masks an email-shaped name in the switch success notification", async () => {
+    api.listCode.mockResolvedValue({
+      ...accounts,
+      accounts: accounts.accounts.map((account) =>
+        account.id === "me"
+          ? { ...account, name: "sensitive@example.com" }
+          : account,
+      ),
+    });
+    api.switchCode.mockResolvedValue({ status: "switched" });
+    render(<ClaudeAccountsCard mode="code" />);
+    await screen.findByRole("button", {
+      name: "切换到此账号 sensitive@example.com",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "切换到此账号 se***@example.com" }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "已切换到「se***@example.com」",
+        expect.anything(),
+      ),
+    );
+    expect(api.switchCode).toHaveBeenCalledWith("me", false);
+  });
+
   it("saves the live login first before guiding a new sign-in", async () => {
     api.listCode.mockResolvedValue({
       ...structuredClone(accounts),

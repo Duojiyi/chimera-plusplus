@@ -74,6 +74,7 @@ type AddTab = "local" | "browser" | "token" | "import";
 export interface AddAccountMenuProps {
   /** Another change to the accounts is running. */
   disabled: boolean;
+  displayAccountName?: (name: string) => string;
   /** The app can start a browser authorization on this system. */
   browserSupported: boolean;
   /** Logins that can be written to a file. */
@@ -120,6 +121,7 @@ export interface DetectedLogin {
  */
 export function AddAccountMenu({
   disabled,
+  displayAccountName = (name) => name,
   browserSupported,
   exportable,
   onChanged,
@@ -201,8 +203,8 @@ export function AddAccountMenu({
           setBrowser({ phase: "idle" });
           toast.success(
             result.created
-              ? `已添加「${result.account.name}」`
-              : `「${result.account.name}」已更新为刚授权的登录`,
+              ? `已添加「${displayAccountName(result.account.name)}」`
+              : `「${displayAccountName(result.account.name)}」已更新为刚授权的登录`,
             {
               description:
                 modeRef.current === "desktop"
@@ -521,6 +523,7 @@ export function AddAccountMenu({
               </>
             ) : activeTab === "token" ? (
               <SecretForm
+                displayAccountName={displayAccountName}
                 onCancel={() => setAddOpen(false)}
                 onSaved={() => {
                   setAddOpen(false);
@@ -757,10 +760,12 @@ export function AddAccountMenu({
 
 /** A pasted setup-token, Console API key, or login JSON. */
 function SecretForm({
+  displayAccountName,
   onCancel,
   onSaved,
   onImported,
 }: {
+  displayAccountName: (name: string) => string;
   onCancel: () => void;
   onSaved: () => void;
   onImported: (report: ClaudeLoginImportReport) => void;
@@ -788,7 +793,7 @@ function SecretForm({
         return;
       }
       const saved = await claudeAccountsApi.addSecret(secret, name);
-      toast.success(`已添加「${saved.name}」`, {
+      toast.success(`已添加「${displayAccountName(saved.name)}」`, {
         description:
           "没有联网验证。在这里切换到它，再在终端运行一次 claude，就能确认可用。",
       });

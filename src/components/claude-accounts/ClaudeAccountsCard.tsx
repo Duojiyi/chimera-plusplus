@@ -95,27 +95,30 @@ function swapMessage(
   target: DesktopSwapTarget,
   outcome: ClaudeDesktopSwapOutcome,
   nameOf: (id: string) => string,
+  displayAccountName: (name: string) => string,
 ) {
   const notes: string[] = [];
   if (outcome.restarted) notes.push("Claude Desktop 已重新打开。");
   else if (outcome.wasRunning)
     notes.push("Claude Desktop 已被关闭，没能自动重新打开，请手动打开。");
   if (outcome.savedOutgoingFor)
-    notes.push(`原来的登录已保存到「${nameOf(outcome.savedOutgoingFor)}」。`);
+    notes.push(
+      `原来的登录已保存到「${displayAccountName(nameOf(outcome.savedOutgoingFor))}」。`,
+    );
   if (outcome.stashedOutgoing)
     notes.push(
       "原来的登录不属于已保存的账号，已暂存在保险库的 desktop-auth/.stash 里（保留最近 5 份，目前只能手动取回）。",
     );
   if (target.kind === "prepare")
     notes.unshift(
-      `在里面登录「${target.account.name}」，再回到这里点这一行的「保存 Desktop 登录」。`,
+      `在里面登录「${displayAccountName(target.account.name)}」，再回到这里点这一行的「保存 Desktop 登录」。`,
     );
   toast.success(
     target.kind === "switch"
-      ? `默认 Claude Desktop 已切换到「${target.account.name}」`
+      ? `默认 Claude Desktop 已切换到「${displayAccountName(target.account.name)}」`
       : target.kind === "prepare"
         ? "默认 Claude Desktop 已回到登录页"
-        : `已保存默认 Claude Desktop 的登录，属于「${target.account.name}」`,
+        : `已保存默认 Claude Desktop 的登录，属于「${displayAccountName(target.account.name)}」`,
     {
       description: notes.join("") || undefined,
       // Read it through: some of these say where a login went.
@@ -164,6 +167,8 @@ export function ClaudeAccountsCard({
     "chimera.claude.accounts.hideEmail",
     false,
   );
+  const hideEmailRef = useRef(hideEmail);
+  hideEmailRef.current = hideEmail;
   const [refreshingAll, setRefreshingAll] = useState(false);
   const mounted = useRef(true);
   const pending = useRef(false);
@@ -434,10 +439,10 @@ export function ClaudeAccountsCard({
       }
       setRunningSwitch(null);
       if (outcome.status === "already_current") {
-        toast.success(`「${account.name}」已经是当前账号`);
+        toast.success(`「${displayAccountName(account.name)}」已经是当前账号`);
         return;
       }
-      toast.success(`已切换到「${account.name}」`, {
+      toast.success(`已切换到「${displayAccountName(account.name)}」`, {
         description: outcome.autoSavedId
           ? "原来的登录还没保存，已自动保存为新账号。新开的 Claude Code 会话将使用新账号，会话记录不受影响。"
           : "新开的 Claude Code 会话将使用新账号，会话记录不受影响。",
@@ -445,7 +450,7 @@ export function ClaudeAccountsCard({
     });
 
   const displayAccountName = (name: string) =>
-    hideEmail && name.includes("@") ? maskEmail(name) : name;
+    hideEmailRef.current && name.includes("@") ? maskEmail(name) : name;
 
   const openNameDialog = (dialog: NameDialog) => {
     setNameValue(
@@ -477,20 +482,26 @@ export function ClaudeAccountsCard({
       } else if (dialog.kind === "save-code") {
         const saved = await claudeAccountsApi.saveCurrentCode(name);
         if (dialog.afterLoginFrom && saved.id === dialog.afterLoginFrom) {
-          toast.warning(`仍是「${saved.name}」，未检测到新的登录`, {
-            description: "请确认已在 Claude Code 中用 /login 登录新账号。",
-          });
+          toast.warning(
+            `仍是「${displayAccountName(saved.name)}」，未检测到新的登录`,
+            {
+              description: "请确认已在 Claude Code 中用 /login 登录新账号。",
+            },
+          );
         } else {
-          toast.success(`已保存为「${saved.name}」`);
+          toast.success(`已保存为「${displayAccountName(saved.name)}」`);
         }
       } else {
         const profile = await claudeAccountsApi.createDesktop(name);
         // The profile exists now: close the dialog before launching so a
         // failed launch cannot lead to a second profile on retry.
         setNameDialog(null);
-        toast.success(`已添加「${profile.name}」，正在打开 Claude Desktop…`, {
-          description: "新窗口打开后，用这个账号登录即可。",
-        });
+        toast.success(
+          `已添加「${displayAccountName(profile.name)}」，正在打开 Claude Desktop…`,
+          {
+            description: "新窗口打开后，用这个账号登录即可。",
+          },
+        );
         await claudeAccountsApi.launchDesktop(profile.id);
         return;
       }
@@ -507,7 +518,9 @@ export function ClaudeAccountsCard({
       if (code?.live.signedIn) {
         const saved = await claudeAccountsApi.saveCurrentCode();
         if (!code.live.savedId)
-          toast.success(`已先保存当前登录为「${saved.name}」`);
+          toast.success(
+            `已先保存当前登录为「${displayAccountName(saved.name)}」`,
+          );
         from = saved.id;
       }
       setGuideFrom(from);
@@ -547,8 +560,8 @@ export function ClaudeAccountsCard({
       await claudeAccountsApi.setDisabled(account.id, !account.disabled);
       toast.success(
         account.disabled
-          ? `已启用「${account.name}」`
-          : `已停用「${account.name}」`,
+          ? `已启用「${displayAccountName(account.name)}」`
+          : `已停用「${displayAccountName(account.name)}」`,
         {
           description: account.disabled
             ? undefined
@@ -564,11 +577,14 @@ export function ClaudeAccountsCard({
       const base = launch.usesDefaultLogin
         ? "它就是 Claude Code 当前的登录，打开的是普通终端。"
         : "这个终端只用这个账号，Claude Code 当前的登录不受影响。它有自己的对话记录，看不到别的登录下的对话；设置、技能等每次启动都以默认登录的为准，在这个终端里改的不保留。";
-      toast.success(`已在新终端打开「${launch.accountName ?? account.name}」`, {
-        description:
-          warnings.length > 0 ? `${base}${warnings.join("；")}。` : base,
-        duration: warnings.length > 0 ? 15_000 : undefined,
-      });
+      toast.success(
+        `已在新终端打开「${displayAccountName(launch.accountName ?? account.name)}」`,
+        {
+          description:
+            warnings.length > 0 ? `${base}${warnings.join("；")}。` : base,
+          duration: warnings.length > 0 ? 15_000 : undefined,
+        },
+      );
     });
 
   const copyCommands = (
@@ -584,7 +600,7 @@ export function ClaudeAccountsCard({
         throw new Error("无法写入剪贴板，请手动复制：" + text);
       }
       toast.success("已复制启动命令", {
-        description: `在${shell === "cmd" ? " cmd " : " PowerShell "}里粘贴运行，就会用「${account.name}」启动 claude。`,
+        description: `在${shell === "cmd" ? " cmd " : " PowerShell "}里粘贴运行，就会用「${displayAccountName(account.name)}」启动 claude。`,
       });
     });
 
@@ -593,9 +609,12 @@ export function ClaudeAccountsCard({
       const folder = await claudeAccountsApi.pickFolder();
       if (!folder) return;
       await claudeAccountsApi.setBinding(folder, account.id);
-      toast.success(`已把 ${folder} 绑定到「${account.name}」`, {
-        description: "从 Chimera 在这个目录打开 Claude 时，会用这个账号。",
-      });
+      toast.success(
+        `已把 ${folder} 绑定到「${displayAccountName(account.name)}」`,
+        {
+          description: "从 Chimera 在这个目录打开 Claude 时，会用这个账号。",
+        },
+      );
     });
 
   const nameOf = (id: string) =>
@@ -628,7 +647,7 @@ export function ClaudeAccountsCard({
             detail: { appId: "claude-desktop" },
           }),
         );
-      swapMessage(target, outcome, nameOf);
+      swapMessage(target, outcome, nameOf, displayAccountName);
     });
 
   /** The backend saves the account and its Desktop sign-in as one operation. */
@@ -662,6 +681,7 @@ export function ClaudeAccountsCard({
             { kind: "capture", account: outcome.account },
             outcome,
             nameOf,
+            displayAccountName,
           );
         }
       } catch (cause) {
@@ -859,7 +879,9 @@ export function ClaudeAccountsCard({
   const saveLiveCode = () =>
     run("save-code", async () => {
       const saved = await claudeAccountsApi.saveCurrentCode();
-      toast.success(`已导入本机 Claude Code 登录「${saved.name}」`);
+      toast.success(
+        `已导入本机 Claude Code 登录「${displayAccountName(saved.name)}」`,
+      );
     });
   const detectedLogins: DetectedLogin[] = [
     ...(mode === "desktop" &&
@@ -907,6 +929,7 @@ export function ClaudeAccountsCard({
     mode === "code" ? (
       code?.supported ? (
         <AddAccountMenu
+          displayAccountName={displayAccountName}
           disabled={disabled}
           browserSupported={code.browserLoginSupported}
           exportable={exportable}
@@ -920,6 +943,7 @@ export function ClaudeAccountsCard({
       ) : null
     ) : (
       <AddAccountMenu
+        displayAccountName={displayAccountName}
         disabled={disabled || !native}
         browserSupported={code?.browserLoginSupported === true}
         exportable={exportable}
