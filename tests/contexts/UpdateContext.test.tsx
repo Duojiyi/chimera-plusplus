@@ -178,6 +178,52 @@ describe("UpdateProvider periodic checks", () => {
     expect(update.stagedVersion).toBeNull();
   });
 
+  it("defers newly discovered B until ongoing install A settles", async () => {
+    let finish!: (result: boolean) => void;
+    const install = vi.mocked(settingsApi.installUpdateAndRestart);
+    install.mockClear();
+    install.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const stage = vi.mocked(settingsApi.stageUpdateDownload);
+    stage.mockClear();
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.0" },
+    });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    let done!: ReturnType<UpdateContextValue["installUpdate"]>;
+    await act(async () => {
+      done = update.installUpdate();
+    });
+    expect(install).toHaveBeenCalledTimes(1);
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.1" },
+    });
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(stage.mock.calls.map(([, version]) => version)).toEqual(["3.0.0"]);
+    await act(async () => {
+      finish(false);
+      await done;
+    });
+    expect(stage.mock.calls.map(([, version]) => version)).toEqual([
+      "3.0.0",
+      "3.0.1",
+    ]);
+  });
+
   it("says once that an installed update waits for a Windows restart", async () => {
     takeUnfinishedUpdateMock.mockResolvedValue("2.8.8");
     render(

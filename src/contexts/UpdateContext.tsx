@@ -163,6 +163,8 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [isDismissed, setIsDismissed] = useState(false);
   const [downloadProgress, setDownloadProgress] =
     useState<UpdateDownloadProgress | null>(null);
+  const [stagingProgress, setStagingProgress] =
+    useState<UpdateDownloadProgress | null>(null);
   const [stagedVersion, setStagedVersion] = useState<string | null>(null);
   const [isStaging, setIsStaging] = useState(false);
 
@@ -197,6 +199,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
   const isCheckingRef = useRef(false);
   const isInstallingRef = useRef(false);
+  const handoffRef = useRef(false);
   const stagingTask = useRef<Promise<void> | null>(null);
   const stageAttemptedRef = useRef<string | null>(null);
   const stageSeqRef = useRef(0);
@@ -239,8 +242,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         setUpdateInfo(null);
         setStagedVersion(null);
         stageAttemptedRef.current = null;
-        stageSeqRef.current += 1;
-        setIsStaging(false);
+        if (!isInstallingRef.current) {
+          stageSeqRef.current += 1;
+          setIsStaging(false);
+          setStagingProgress(null);
+        }
         setIsDismissed(false);
         const checkedAt = Date.now();
         lastCheckedAtRef.current = checkedAt;
@@ -285,7 +291,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   // not "never install". Staging anyway means the install is instant whenever
   // they do choose to. It costs one download per version, not per check.
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || isInstallingRef.current || handoffRef.current) return;
     const version = updateInfo?.availableVersion;
     if (!hasUpdate || !version) {
       setIsStaging(false);
@@ -299,24 +305,21 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
     stageAttemptedRef.current = version;
     const seq = ++stageSeqRef.current;
-    let cancelled = false;
     setIsStaging(true);
-    setDownloadProgress(null);
+    setStagingProgress(null);
     stagingTask.current = observeTransfer(
       (progress) => {
-        if (!cancelled && mountedRef.current && stageSeqRef.current === seq)
-          setDownloadProgress(progress);
+        if (mountedRef.current && stageSeqRef.current === seq)
+          setStagingProgress(progress);
       },
       (attempt) => settingsApi.stageUpdateDownload(attempt, version),
     )
       .then((staged) => {
-        if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
-          return;
+        if (!mountedRef.current || stageSeqRef.current !== seq) return;
         setStagedVersion(staged === version ? staged : null);
       })
       .catch((err) => {
-        if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
-          return;
+        if (!mountedRef.current || stageSeqRef.current !== seq) return;
         if (isInstallingRef.current) return;
         console.error("预下载更新失败:", err);
         setError(extractErrorMessage(err) || "预下载更新失败");
@@ -325,24 +328,17 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       .finally(() => {
         if (mountedRef.current && stageSeqRef.current === seq) {
           setIsStaging(false);
-          setDownloadProgress(null);
+          setStagingProgress(null);
         }
       });
-
-    return () => {
-      cancelled = true;
-      if (stageSeqRef.current === seq) {
-        stageSeqRef.current += 1;
-        setIsStaging(false);
-      }
-    };
-  }, [hasUpdate, updateInfo?.availableVersion, stagedVersion]);
+  }, [hasUpdate, updateInfo?.availableVersion, stagedVersion, isInstalling]);
 
   const installUpdate = useCallback(async (): Promise<InstallUpdateOutcome> => {
     if (!isTauri()) return "unavailable";
     if (isInstallingRef.current) return "busy";
 
     isInstallingRef.current = true;
+    setIsInstalling(true);
     try {
       // 便携版没有可用的 updater 安装器，跳到发布页手动下载，避免直接安装
       // 把运行中的绿色版文件替换掉。
@@ -355,7 +351,6 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
       const requestedVersion = updateInfo?.availableVersion;
       if (!requestedVersion) return "unavailable";
-      setIsInstalling(true);
       setError(null);
       setErrorOperation(null);
 
@@ -379,6 +374,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         await checkUpdate();
         return "unavailable";
       }
+      handoffRef.current = true;
       return "started";
     } catch (err) {
       if (extractErrorMessage(err) === "app-update-version-changed") {
@@ -438,7 +434,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     error,
     errorOperation,
     lastCheckedAt,
-    downloadProgress,
+    downloadProgress: downloadProgress ?? stagingProgress,
     stagedVersion,
     isStaging,
     isDismissed,

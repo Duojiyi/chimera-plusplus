@@ -527,13 +527,13 @@ export function NewSettingsView({
               ? "已是最新版本"
               : `Chimera++ ${appVersion}`;
   const appUpdateDescription = installingAppUpdate
-    ? finishingBackgroundDownload
-      ? "正在完成后台下载，完成后自动安装并重启"
-      : appUpdatePercent === null
-        ? "正在准备更新，完成后应用将自动重启"
-        : appUpdatePercent >= 100
-          ? "正在准备安装，完成后应用将自动重启"
-          : "正在下载更新包，完成后自动安装并重启"
+    ? appUpdateProgress?.phase === "preparing"
+      ? "正在准备安装，完成后应用将自动重启"
+      : isStaging
+        ? "正在完成后台下载，完成后自动安装并重启"
+        : appUpdateProgress
+          ? "正在下载更新包，完成后自动安装并重启"
+          : "正在准备更新，完成后应用将自动重启"
     : isChecking
       ? "正在连接稳定版更新源"
       : installFailed
