@@ -258,11 +258,13 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                   <div className="flex items-center gap-2">
                     <User className="h-5 w-5 text-muted-foreground" />
                     <span className="text-sm font-medium">{account.login}</span>
-                    {!isStatusError && defaultAccountId === account.id && (
-                      <Badge variant="secondary" className="text-xs">
-                        {t("managedAuth.globalDefault", "全局默认")}
-                      </Badge>
-                    )}
+                    {!isStatusError &&
+                      !accountActionPending &&
+                      defaultAccountId === account.id && (
+                        <Badge variant="secondary" className="text-xs">
+                          {t("managedAuth.globalDefault", "全局默认")}
+                        </Badge>
+                      )}
                     {selectedAccountId === account.id && (
                       <Badge variant="outline" className="text-xs">
                         {t("codexOauth.selected", "已选中")}

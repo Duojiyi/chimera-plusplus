@@ -347,3 +347,35 @@ it("keeps Codex OAuth binding when the account removal fails", async () => {
   );
   expect(select).not.toHaveBeenCalled();
 });
+
+it("hides the Codex default while updating and after a failed readback", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const data = status("codex_oauth");
+  client.setQueryData(["managed-auth-status", "codex_oauth"], data);
+  api.authGetStatus.mockResolvedValue(data);
+  const change = deferred();
+  api.authSetDefaultAccount.mockReset().mockReturnValue(change.promise);
+  render(
+    <QueryClientProvider client={client}>
+      <CodexOAuthSection selectedAccountId="a" />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("全局默认")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "设为全局默认" }));
+  await waitFor(() =>
+    expect(api.authSetDefaultAccount).toHaveBeenCalledExactlyOnceWith(
+      "codex_oauth",
+      "a",
+    ),
+  );
+  expect(screen.queryByText("全局默认")).toBeNull();
+  api.authGetStatus.mockRejectedValue(new Error("private readback"));
+  await act(async () => {
+    change.resolve();
+    await change.promise;
+  });
+  expect(await screen.findByRole("alert")).toHaveTextContent("账号变更已保存");
+  expect(screen.queryByText("全局默认")).toBeNull();
+});
