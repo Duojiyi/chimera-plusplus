@@ -421,7 +421,7 @@ describe("official account local import", () => {
             : within(empty).getByRole("button", { name: "导入本机账号" }),
         );
       }
-      const card = await screen.findByRole("region", { name: "Codex 当前登录" });
+      const card = await screen.findByRole("region", { name: "本机 Codex 登录读数" });
       expect(within(card).getByText("local-account")).toBeVisible();
       expect(within(card).getByText("本机登录匹配")).toBeVisible();
       await waitFor(() =>
@@ -463,7 +463,7 @@ describe("official account local import", () => {
       within(empty).getByRole("button", { name: "浏览器登录" }),
     ).toBeEnabled();
     fireEvent.click(within(alert).getByRole("button", { name: "重试导入" }));
-    expect(await screen.findByRole("region", { name: "Codex 当前登录" })).toHaveTextContent("recovered");
+    expect(await screen.findByRole("region", { name: "本机 Codex 登录读数" })).toHaveTextContent("recovered");
     expect(officialAccountsApi.saveCurrentLogin).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -563,7 +563,7 @@ describe("official account live identity", () => {
     expect(b).toHaveAttribute("data-current", String(bIsCurrent));
     if (!bIsCurrent) {
       expect(
-        screen.queryByRole("region", { name: "Codex 当前登录" }),
+        screen.queryByRole("region", { name: "本机 Codex 登录读数" }),
       ).not.toBeInTheDocument();
     }
     fireEvent.click(within(a).getByRole("button", { name: "切换到此账号" }));
@@ -685,7 +685,7 @@ describe("official account Vault quotas", () => {
     expect(within(first).getByText("30%")).toBeVisible();
     expect(within(second).getByText("60%")).toBeVisible();
     expect(within(second).getByText("65%")).toBeVisible();
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     expect(within(current).getByText("75%")).toBeVisible();
     expect(within(current).queryByText("60%")).not.toBeInTheDocument();
     expect(officialAccountsApi.getQuota).toHaveBeenCalledWith("vault-a");
@@ -717,7 +717,7 @@ describe("official account Vault quotas", () => {
     );
     expect(screen.queryByText("登录有效")).not.toBeInTheDocument();
     // The card now holds one message instead of one per fixed window.
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     expect(within(current).getByText("重新登录后可查询额度")).toBeVisible();
   });
 
@@ -911,7 +911,7 @@ describe("official account Vault quotas", () => {
       within(second).getByRole("button", { name: "切换到此账号" }),
     ).toBeEnabled();
     expect(within(second).getByText("25%")).toBeVisible();
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     expect(within(current).getByText("额度查询失败，请刷新重试")).toBeVisible();
   });
 });
@@ -1340,7 +1340,7 @@ describe("official account quota windows", () => {
       ]),
     );
     await openAt([account("live", true)]);
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     const bars = within(current).getAllByRole("progressbar");
     expect(bars.map((bar) => bar.getAttribute("aria-label"))).toEqual([
       "5 小时额度剩余",
@@ -1377,7 +1377,7 @@ describe("official account quota windows", () => {
       windows([{ name: "30_day", utilization: 95, resetsAt: null }]),
     );
     await openAt([account("free", true)]);
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     const bar = within(current).getByRole("progressbar", {
       name: "30 天额度剩余",
     });
@@ -1427,7 +1427,7 @@ describe("official account identity", () => {
       within(work).queryByText("ChatGPT · ch***@acme.cn"),
     ).not.toBeInTheDocument();
     expect(within(work).getByText("Team")).toBeVisible();
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     expect(within(current).getByText("本机登录匹配")).toBeVisible();
     expect(within(current).getByText("Plus")).toBeVisible();
   });
@@ -1616,7 +1616,10 @@ describe("Codex live login", () => {
     await act(async () => { fireEvent.focus(window); });
     expect(status).toHaveTextContent("上次读取的本机状态（刷新失败）");
     expect(status).toHaveTextContent("读取于");
-    expect(screen.queryByText("Codex 当前没有使用所选账号")).not.toBeInTheDocument();
+    expect(screen.queryByText("本机配置未匹配所选官方账号")).not.toBeInTheDocument();
+    const card = screen.getByRole("article");
+    expect(within(card).queryByRole("button", { name: "重新应用" })).not.toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "切换到此账号" })).toBeEnabled();
     list.mockResolvedValue([
       { ...account("selected", true), isSelected: true, liveState: "matched" },
     ]);
@@ -1634,6 +1637,42 @@ describe("Codex live login", () => {
     const status = await screen.findByRole("region", { name: "本机账号与线路状态" });
     expect(status).toHaveTextContent("本机 Codex 配置：未能确认官方登录");
     expect(screen.queryByText("本机登录匹配")).not.toBeInTheDocument();
+  });
+
+  it("marks opened credential details as last-read after a refresh failure", async () => {
+    const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      { ...account("local", true), isSelected: true },
+    ]);
+    render(<OfficialAccountsView />);
+    const button = await screen.findByRole("button", { name: "查看凭据" });
+    list.mockRejectedValueOnce("offline");
+    await act(async () => { fireEvent.focus(window); });
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog", { name: "凭据信息" });
+    expect(dialog).toHaveTextContent("上次读取匹配");
+    expect(dialog).not.toHaveTextContent("当前使用中");
+  });
+
+  it("marks prior readback as pending after configuration changes and waits for new data", async () => {
+    const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      { ...account("before", true), isSelected: true },
+      account("after"),
+    ]);
+    render(<OfficialAccountsView />);
+    const card = await screen.findByRole("article");
+    fireEvent.click(within(card).getByRole("button", { name: "切换到此账号" }));
+    const dialog = await screen.findByRole("dialog", { name: "切换到 after？" });
+    let finish!: (value: OfficialAccountDto[]) => void;
+    list.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认切换" }));
+    const status = await screen.findByRole("region", { name: "本机账号与线路状态" });
+    await waitFor(() => expect(status).toHaveTextContent("正在重新读取本机配置，以下为上次状态"));
+    expect(status).toHaveTextContent("本机 Codex 配置：before");
+    await act(async () => {
+      finish([account("before"), { ...account("after", true), isSelected: true }]);
+    });
+    expect(status).not.toHaveTextContent("以下为上次状态");
+    expect(status).toHaveTextContent("本机 Codex 配置：after");
   });
 
   it("reapplies a single selected account only after confirming a live mismatch", async () => {
@@ -1667,10 +1706,10 @@ describe("Codex live login", () => {
     ]);
     render(<OfficialAccountsView />);
     const banner = (
-      await screen.findByText("Codex 当前登录的账号还没有保存")
+      await screen.findByText("本机配置中的官方登录尚未保存")
     ).closest(".accounts-banner") as HTMLElement;
     expect(
-      screen.queryByRole("region", { name: "Codex 当前登录" }),
+      screen.queryByRole("region", { name: "本机 Codex 登录读数" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
       within(banner).getByRole("button", { name: "导入本机账号" }),
@@ -1688,7 +1727,7 @@ describe("Codex live login", () => {
     render(<OfficialAccountsView />);
     await openAccountManagement();
     const banner = (
-      await screen.findByText("Codex 当前没有使用所选账号")
+      await screen.findByText("本机配置未匹配所选官方账号")
     ).closest(".accounts-banner") as HTMLElement;
     expect(within(banner).getByText(/已选择「selected」/)).toBeVisible();
     const cards = screen.getAllByRole("article");
@@ -1699,7 +1738,7 @@ describe("Codex live login", () => {
       within(cards[1]).queryByRole("button", { name: /重新应用|切换到此账号/ }),
     ).not.toBeInTheDocument();
 
-    const current = screen.getByRole("region", { name: "Codex 当前登录" });
+    const current = screen.getByRole("region", { name: "本机 Codex 登录读数" });
     expect(
       within(current).getByRole("heading", { name: "in-use" }),
     ).toBeVisible();
@@ -1722,7 +1761,7 @@ describe("Codex live login", () => {
     render(<OfficialAccountsView />);
     expect(await screen.findByText(/本机 Codex 配置指向第三方线路/)).toBeVisible();
     expect(
-      screen.queryByText("Codex 当前没有使用所选账号"),
+      screen.queryByText("本机配置未匹配所选官方账号"),
     ).not.toBeInTheDocument();
   });
 });
