@@ -41,6 +41,7 @@ fn emit_transfer(
     downloaded: u64,
     total: Option<u64>,
     phase: &'static str,
+    generation: Option<u32>,
 ) {
     let event = if attempt.is_some() {
         "app-update-transfer"
