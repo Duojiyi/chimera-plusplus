@@ -826,7 +826,37 @@ describe("official account Vault quotas", () => {
     expect(screen.queryByText(/部分额度未更新/)).not.toBeInTheDocument();
   });
 
-  it("keeps an in-flight retry locked on focus and discards it after login replacement", async () => {
+  it("explains cached failure and preserves list staleness through successful row retry", async () => {
+    const failure = { ...quota(), success: false, tiers: [], error: "HTTP 429" };
+    const read = vi.mocked(officialAccountsApi.getQuota)
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(quota(99.9));
+    const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([account("one")]);
+    render(<OfficialAccountsView />);
+    await openAccountManagement();
+    expect(await screen.findByText(/约 1 分钟内可能仍显示上次的错误/)).toBeVisible();
+    list.mockRejectedValueOnce("offline");
+    await act(async () => { fireEvent.focus(window); });
+    expect(screen.getByText(/账号状态未更新/)).toBeVisible();
+    const filter = screen.getByLabelText("按额度筛选");
+    fireEvent.change(filter, { target: { value: "failed" } });
+    const retry = screen.getByRole("button", { name: "重试查询 one 的额度" });
+    retry.focus();
+    await act(async () => { fireEvent.click(retry); });
+    expect(retry).toHaveFocus();
+    expect(screen.getByText("HTTP 429")).toBeVisible();
+    await act(async () => { fireEvent.click(retry); });
+    expect(filter).toHaveFocus();
+    expect(screen.getByText("one：额度查询完成")).toBeInTheDocument();
+    expect(screen.getByText(/账号状态未更新/)).toBeVisible();
+    expect(screen.queryByText(/部分额度未更新/)).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(3);
+    fireEvent.change(filter, { target: { value: "all" } });
+    expect(screen.getByText("<100%")).toBeVisible();
+  });
+
+  it.each(["recaptured", "disabled"] as const)("locks an in-flight retry through focus refresh and discards it when %s", async (change) => {
     const original = account("saved");
     const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([original]);
     const read = vi.mocked(officialAccountsApi.getQuota).mockRejectedValueOnce("offline");
@@ -837,13 +867,18 @@ describe("official account Vault quotas", () => {
     const retry = await screen.findByRole("button", { name: "重试查询 saved 的额度" });
     fireEvent.click(retry);
     await act(async () => { fireEvent.focus(window); });
-    expect(retry).toBeDisabled();
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(retry);
     expect(read).toHaveBeenCalledTimes(2);
-    list.mockResolvedValue([{ ...original, capturedAt: "2026-10-03" }]);
+    list.mockResolvedValue([
+      change === "recaptured"
+        ? { ...original, capturedAt: "2026-10-03" }
+        : { ...original, disabled: true },
+    ]);
     await act(async () => { fireEvent.focus(window); });
     await act(async () => { finish(quota(75)); });
     const row = screen.getByRole("article");
-    expect(within(row).getByText("尚未查询额度")).toBeVisible();
+    expect(within(row).getByText(change === "recaptured" ? "尚未查询额度" : "已停用，不查询额度")).toBeVisible();
     expect(within(row).queryByRole("progressbar")).not.toBeInTheDocument();
   });
 

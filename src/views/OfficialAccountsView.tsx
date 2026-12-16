@@ -138,7 +138,10 @@ function quotaWindows(quota: OfficialQuota | undefined): QuotaWindow[] {
 function percentText(remaining: number): string {
   const digits =
     remaining > 0 && remaining < 10 && !Number.isInteger(remaining) ? 1 : 0;
-  return `${Number(remaining.toFixed(digits))}%`;
+  const rounded = Number(remaining.toFixed(digits));
+  if (remaining > 0 && rounded === 0) return "<0.1%";
+  if (remaining < 100 && rounded === 100) return "<100%";
+  return `${rounded}%`;
 }
 
 function resetText(
@@ -503,6 +506,21 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<AccountFilter>("all");
   const [quotaFilter, setQuotaFilter] = useState("all");
+  const quotaFilterRef = useRef<HTMLSelectElement>(null);
+  const [retryOutcome, setRetryOutcome] = useState<{
+    trigger: HTMLButtonElement;
+    restoreFocus: boolean;
+    message: string;
+  } | null>(null);
+  useEffect(() => {
+    if (
+      retryOutcome?.restoreFocus &&
+      !retryOutcome.trigger.isConnected &&
+      document.activeElement === document.body
+    ) {
+      quotaFilterRef.current?.focus();
+    }
+  }, [retryOutcome]);
   const [groupFilter, setGroupFilter] = useState("all");
   const [credentialKey, setCredentialKey] = useState<string | null>(null);
   const [editTarget, setEditTarget] = useState<AccountRow | null>(null);
@@ -742,11 +760,16 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   };
 
   /** On demand for one account, outside the list request queue. */
-  const queryQuota = async (key: string, force = false) => {
+  const queryQuota = async (
+    key: string,
+    force = false,
+    retry?: { trigger: HTMLButtonElement; title: string },
+  ) => {
     if (designPreview || pendingQuotas.has(key) || rowRequests.current.has(key))
       return;
     const request = Symbol();
     rowRequests.current.set(key, request);
+    if (retry) setRetryOutcome(null);
     setPendingRows(new Set(rowRequests.current.keys()));
     const results = await Promise.allSettled([
       force
@@ -757,6 +780,17 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
     rowRequests.current.delete(key);
     setPendingRows(new Set(rowRequests.current.keys()));
     applyQuotaResults([key], results);
+    if (retry) {
+      const result = results[0];
+      const success = result.status === "fulfilled" && result.value.success;
+      setRetryOutcome({
+        trigger: retry.trigger,
+        restoreFocus: document.activeElement === retry.trigger,
+        message: success
+          ? `${retry.title}：额度查询完成`
+          : `${retry.title}：额度仍未更新`,
+      });
+    }
   };
 
   const refreshRef = useRef(loadAccounts);
@@ -1098,8 +1132,15 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           type="button"
           className="account-quota-query"
           aria-label={`重试查询 ${row.title} 的额度`}
-          disabled={row.pending || designPreview}
-          onClick={() => void queryQuota(account.key, true)}
+          disabled={designPreview}
+          aria-disabled={row.pending || undefined}
+          onClick={(event) => {
+            if (!row.pending)
+              void queryQuota(account.key, true, {
+                trigger: event.currentTarget,
+                title: row.title,
+              });
+          }}
         >
           {row.pending ? "重试中…" : "重试"}
         </button>
@@ -1667,6 +1708,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                 )}
                 <select
                   className="accounts-select"
+                  ref={quotaFilterRef}
                   aria-label="按额度筛选"
                   value={quotaFilter}
                   onChange={(event) => setQuotaFilter(event.target.value)}
@@ -1743,14 +1785,21 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                 </Button>
               </div>
             )}
-            {(quotaFailed || listStale) && (
+            <p className="sr-only" aria-live="polite">
+              {retryOutcome?.message}
+            </p>
+            {listStale && (
               <p className="accounts-refresh-error" role="status">
                 <Warning size={13} aria-hidden="true" />
-                {quotaFailed
-                  ? failedCount
-                    ? `部分额度未更新（${failedCount} 个可重试）。在全部账号中按“查询失败”筛选可单独重试。`
-                    : "部分额度未更新，请先检查账号的登录状态。"
-                  : "账号状态未更新，显示的可能不是最新信息。可手动刷新重试。"}
+                账号状态未更新，显示的可能不是最新信息。可手动刷新重试。
+              </p>
+            )}
+            {quotaFailed && (
+              <p className="accounts-refresh-error" role="status">
+                <Warning size={13} aria-hidden="true" />
+                {failedCount
+                  ? `部分额度未更新（${failedCount} 个可重试）。在全部账号中按“查询失败”筛选可单独重试。服务返回错误后，约 1 分钟内可能仍显示上次的错误。`
+                  : "部分额度未更新，请先检查账号的登录状态。"}
               </p>
             )}
             {managing && (

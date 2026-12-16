@@ -510,7 +510,11 @@
   font-size: 12px;
   font-weight: 600;
 }
-.account-quota-query:hover {
+.account-quota-query[aria-disabled="true"] {
+  opacity: 0.65;
+  cursor: default;
+}
+.account-quota-query:hover:not([aria-disabled="true"]) {
   background: var(--bg-hover);
 }
 .account-quota-query:focus-visible {
