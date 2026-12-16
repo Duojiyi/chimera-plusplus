@@ -529,22 +529,26 @@ export function NewSettingsView({
   const appUpdateDescription = installingAppUpdate
     ? appUpdateProgress?.phase === "preparing"
       ? "正在准备安装，完成后应用将自动重启"
-      : isStaging
-        ? "正在完成后台下载，完成后自动安装并重启"
-        : appUpdateProgress
-          ? "正在下载更新包，完成后自动安装并重启"
-          : "正在准备更新，完成后应用将自动重启"
+      : (appUpdateProgress?.generation ?? 0) > 0
+        ? "正在重新下载更新包，下载后会再次验证签名"
+        : isStaging
+          ? "正在完成后台下载，完成后自动安装并重启"
+          : appUpdateProgress
+            ? "正在下载更新包，完成后自动安装并重启"
+            : "正在准备更新，完成后应用将自动重启"
     : isChecking
       ? "正在连接稳定版更新源"
       : installFailed
         ? `${(updateError ?? "安装没有完成").replace(/[。.]+$/, "")}。旧版本未被替换。`
         : hasUpdate
           ? updateErrorOperation === "stage"
-            ? "后台下载没有完成；点击后会重新下载、验证并安装"
+            ? "后台下载未完成；点击可重试下载，验证通过后安装"
             : packageStaged
               ? "更新包已下载并通过验证，安装后应用将自动重启"
               : isStaging
-                ? "正在后台下载更新包；现在点击会等下载完成后安装"
+                ? (appUpdateProgress?.generation ?? 0) > 0
+                  ? "正在后台重新下载更新包，下载后会再次验证签名"
+                  : "正在后台下载更新包；现在点击会等下载完成后安装"
                 : "下载并验证后安装，完成后应用将自动重启"
           : checkFailed
             ? (updateError ?? "")

@@ -6,6 +6,7 @@ export interface DownloadStatus {
   attempt: string;
   version: string;
   phase: "transfer" | "preparing";
+  generation?: number | null;
 }
 
 let serial = 0;
@@ -17,6 +18,7 @@ export async function observeTransfer<T>(
   const attempt = `${Date.now()}-${++serial}`;
   let active = true;
   let received = -1;
+  let generation = 0;
   let version: string | undefined;
   let stop: (() => void) | undefined;
   try {
@@ -25,6 +27,7 @@ export async function observeTransfer<T>(
       stop = await listen<DownloadStatus>(
         "app-update-transfer",
         ({ payload }) => {
+          const incomingGeneration = payload.generation ?? generation;
           if (
             !active ||
             payload.attempt !== attempt ||
@@ -32,12 +35,16 @@ export async function observeTransfer<T>(
             !payload.version ||
             (version !== undefined && payload.version !== version) ||
             (payload.phase !== "transfer" && payload.phase !== "preparing") ||
-            payload.downloaded < received ||
+            !Number.isSafeInteger(incomingGeneration) ||
+            incomingGeneration < generation ||
+            (incomingGeneration === generation &&
+              payload.downloaded < received) ||
             !Number.isSafeInteger(payload.downloaded) ||
             payload.downloaded < 0
           )
             return;
           version = payload.version;
+          generation = incomingGeneration;
           received = payload.downloaded;
           if (payload.phase === "preparing") active = false;
           accept(payload);

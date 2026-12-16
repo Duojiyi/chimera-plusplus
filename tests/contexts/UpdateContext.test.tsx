@@ -117,12 +117,19 @@ describe("UpdateProvider periodic checks", () => {
     });
     expect(update.downloadProgress?.downloaded).toBe(40);
     expect(progressPercent(update.downloadProgress)).toBeNull();
+    act(() => {
+      send({ version: "3.0.1", generation: 1, downloaded: 0 });
+      send({ version: "3.0.1", generation: 0, downloaded: 100, total: 100 });
+    });
+    expect(update.downloadProgress?.downloaded).toBe(0);
     let done!: ReturnType<UpdateContextValue["installUpdate"]>;
     await act(async () => {
       done = update.installUpdate();
     });
     expect(settingsApi.installUpdateAndRestart).not.toHaveBeenCalled();
-    act(() => send({ version: "3.0.1", downloaded: 100, total: 100 }));
+    act(() =>
+      send({ version: "3.0.1", generation: 1, downloaded: 100, total: 100 }),
+    );
     expect(progressPercent(update.downloadProgress)).toBe(99);
     const late = deliver;
     await act(async () => {

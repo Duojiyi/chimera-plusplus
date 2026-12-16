@@ -11,6 +11,7 @@ struct UpdateDownloadProgress {
     attempt: Option<String>,
     version: String,
     phase: &'static str,
+    generation: Option<u32>,
 }
 
 struct TransferMeter {
@@ -54,6 +55,7 @@ fn emit_transfer(
             attempt: attempt.clone(),
             version: version.to_owned(),
             phase,
+            generation,
         },
     );
 }
@@ -62,7 +64,7 @@ fn transfer_reporter(
     app: &AppHandle,
     attempt: &Option<String>,
     version: &str,
-) -> impl FnMut(usize, Option<u64>) + Send + 'static {
+) -> impl FnMut(usize, Option<u64>, bool) + Send + 'static {
     let app = app.clone();
     let attempt = attempt.clone();
     let version = version.to_owned();
@@ -70,9 +72,25 @@ fn transfer_reporter(
         downloaded: 0,
         last: None,
     };
-    move |len, total| {
+    let mut generation = 0;
+    move |len, total, restarted| {
+        if restarted {
+            generation += 1;
+            meter = TransferMeter {
+                downloaded: 0,
+                last: None,
+            };
+        }
         if let Some(downloaded) = meter.sample(len, std::time::Instant::now()) {
-            emit_transfer(&app, &attempt, &version, downloaded, total, "transfer");
+            emit_transfer(
+                &app,
+                &attempt,
+                &version,
+                downloaded,
+                total,
+                "transfer",
+                Some(generation),
+            );
         }
     }
 }
@@ -620,7 +638,7 @@ fn describe_updater_error(action: &str, error: &tauri_plugin_updater::Error) -> 
 async fn download_native_update(
     app: &AppHandle,
     update: &tauri_plugin_updater::Update,
-    on_chunk: impl FnMut(usize, Option<u64>) + Send,
+    on_chunk: impl FnMut(usize, Option<u64>, bool) + Send,
 ) -> Result<Vec<u8>, String> {
     crate::services::app_update_transfer::download_verified(
         update,
@@ -818,6 +836,7 @@ pub async fn install_update_and_restart(
         size,
         Some(size),
         "preparing",
+        None,
     );
 
     // 安装会结束当前进程：先取得 Codex 运行时操作锁并持有到进程退出，避免打断

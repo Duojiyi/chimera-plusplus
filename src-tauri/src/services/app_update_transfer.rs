@@ -188,7 +188,7 @@ pub(crate) async fn download_verified(
     deadline: Duration,
     connect: Duration,
     stall: Duration,
-    progress: impl FnMut(usize, Option<u64>) + Send,
+    progress: impl FnMut(usize, Option<u64>, bool) + Send,
 ) -> Result<Vec<u8>, String> {
     let url = &update.download_url;
     if url.scheme() != "https" {
@@ -210,9 +210,42 @@ pub(crate) async fn download_verified(
     identity.update([0]);
     identity.update(update.signature.as_bytes());
     let package = format!("{:x}", identity.finalize());
-    let bytes = stream(&client, url, cache.as_ref(), package, progress).await?;
-    update.verify(&bytes).map_err(|_| "更新包签名校验失败")?;
-    Ok(bytes)
+    transfer_and_verify(&client, url, cache.as_ref(), package, progress, |bytes| {
+        update.verify(bytes).is_ok()
+    })
+    .await
+}
+
+async fn transfer_and_verify(
+    client: &Client,
+    url: &Url,
+    cache: Option<&Cache>,
+    package: String,
+    mut progress: impl FnMut(usize, Option<u64>, bool) + Send,
+    verify: impl Fn(&[u8]) -> bool + Send,
+) -> Result<Vec<u8>, String> {
+    let (mut bytes, resumed) = stream(client, url, cache, package.clone(), |len, total| {
+        progress(len, total, false)
+    })
+    .await?;
+    if verify(&bytes) {
+        return Ok(bytes);
+    }
+    if resumed {
+        // The remote validator binds the tail to the previous representation,
+        // not the integrity of the locally stored prefix. Retry exactly once
+        // as a new observable generation, without reading or writing the cache.
+        drop(bytes);
+        progress(0, None, true);
+        (bytes, _) = stream(client, url, None, package, |len, total| {
+            progress(len, total, false)
+        })
+        .await?;
+        if verify(&bytes) {
+            return Ok(bytes);
+        }
+    }
+    Err("更新包签名校验失败".into())
 }
 
 async fn stream(
@@ -221,7 +254,7 @@ async fn stream(
     cache: Option<&Cache>,
     package: String,
     mut progress: impl FnMut(usize, Option<u64>) + Send,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, bool), String> {
     let mut prefix = cache.and_then(|cache| cache.read(&package));
     if prefix.is_none() {
         if let Some(cache) = cache {
@@ -232,6 +265,7 @@ async fn stream(
         client
             .get(url.clone())
             .header(h::USER_AGENT, "chimera-plus-plus")
+            .header(h::ACCEPT, "application/octet-stream")
             .header(h::ACCEPT_ENCODING, "identity")
     };
     let mut response = if let Some((meta, bytes)) = &prefix {
@@ -286,6 +320,7 @@ async fn stream(
         }
         return Err("更新下载响应不符合传输要求".into());
     }
+    let resumed = prefix.is_some();
     let (previous, mut bytes) =
         prefix.map_or((None, Vec::new()), |(meta, data)| (Some(meta), data));
     let total = previous
@@ -364,7 +399,7 @@ async fn stream(
     if bytes.is_empty() {
         return Err("更新包为空".into());
     }
-    Ok(bytes)
+    Ok((bytes, resumed))
 }
 
 #[cfg(test)]
@@ -442,7 +477,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result, b"abcdefghij");
+        assert_eq!(result, (b"abcdefghij".to_vec(), true));
         assert_eq!(parts.first(), Some(&5));
         assert!(cache.read("vA").is_none());
         let requests = server.join().unwrap();
@@ -474,7 +509,7 @@ mod tests {
         let bytes = stream(&client, &url, Some(&cache), "vA".into(), |_, _| {})
             .await
             .unwrap();
-        assert_eq!(bytes, b"abcdefghij");
+        assert_eq!(bytes, (b"abcdefghij".to_vec(), false));
         let requests = server.join().unwrap();
         assert!(requests[0].contains("range: bytes=5-"));
         assert!(!requests[1].contains("range:"));
@@ -512,6 +547,76 @@ mod tests {
         let requests = server.join().unwrap();
         assert!(requests[0].contains("range: bytes=5-"));
         assert!(!requests[1].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn damaged_resumed_prefix_is_retried_once_after_signature_rejection() {
+        let (url, server) = mock_server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nETag: \"one\"\r\nConnection: close\r\n\r\nfghij",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"one\"\r\nConnection: close\r\n\r\nabcdefghij",
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(temp.path()).unwrap().unwrap();
+        let meta = Partial {
+            package: "vA".into(),
+            response_key: response_key(&url),
+            etag: "\"one\"".into(),
+            total: 10,
+        };
+        drop(cache.publish_prefix(&meta, b"wrong").unwrap());
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut restarts = 0;
+        let verifier_calls = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        // This fixture checks policy/byte flow; production passes Update::verify.
+        let bytes = transfer_and_verify(
+            &client,
+            &url,
+            Some(&cache),
+            "vA".into(),
+            |_, _, reset| {
+                restarts += usize::from(reset);
+            },
+            |bytes| {
+                verifier_calls.fetch_add(1, Relaxed);
+                bytes == b"abcdefghij"
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"abcdefghij");
+        assert_eq!(verifier_calls.load(Relaxed), 2);
+        assert_eq!(restarts, 1);
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("range: bytes=5-"));
+        assert!(!requests[1].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn clean_signature_failure_never_retries() {
+        let (url, server) = mock_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nwrong",
+        ]);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let result = transfer_and_verify(
+            &client,
+            &url,
+            None,
+            "vA".into(),
+            |_, _, reset| assert!(!reset),
+            |_| false,
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "更新包签名校验失败");
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]

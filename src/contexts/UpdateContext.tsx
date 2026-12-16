@@ -16,6 +16,7 @@ import { toast } from "sonner";
 
 export interface UpdateDownloadProgress {
   phase?: "transfer" | "preparing";
+  generation?: number | null;
   downloaded: number;
   total: number | null;
 }
