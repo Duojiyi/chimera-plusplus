@@ -875,7 +875,9 @@ pub async fn get_official_account_quota(
 ) -> Result<OfficialQuotaDto, String> {
     codex_accounts::require_enabled().map_err(|err| err.to_string())?;
     let now_ms = now_millis();
-    let vault = Vault::open_default().map_err(|err| err.to_string())?;
+    let vault = Vault::open_default_if_present()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "尚无已保存的账号登录，请先登录后再查询额度".to_string())?;
     let codex_dir = crate::codex_config::get_codex_config_dir();
     let (credentials, stored) = {
         // Bind the stored reading to the same capture as the request. Do not
