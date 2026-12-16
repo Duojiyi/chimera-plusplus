@@ -10,6 +10,13 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.11] - 2026-12-16
+
+### Fixed
+
+- GitHub Copilot 和 xAI 账号管理区分线路绑定与全局默认账号。移除前需确认；操作失败保留原绑定，已移除的绑定需重新选择。变更成功但列表刷新失败时，可以只重读状态。
+- Claude Desktop 查询额度后再次核对登录身份；无法确认时不展示旧账号的读数。Claude Code 和 Desktop 区分查询失败与没有额度窗口，旧读数标出上次成功时间。预计重置时间已过时保留实测值，等待刷新确认，不把接近边界的读数显示成已用尽或完全未用。
+
 ## [2.9.10] - 2026-12-16
 
 ### Added
