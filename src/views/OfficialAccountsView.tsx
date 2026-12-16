@@ -62,6 +62,7 @@ import {
 
 const UNREADABLE_MESSAGE =
   "无法读取（可能因系统密码重置或配置迁移），请重新登录或删除";
+const NETWORK_FAILED = "网络连接失败，请检查网络或代理后重试";
 const QUOTA_FAILED = "额度查询失败，请刷新重试";
 const NO_WINDOWS = "服务未返回额度数据";
 
@@ -240,7 +241,27 @@ type QuotaScope = "all" | "current" | "none";
 
 // A disabled account is held out of use: no quota reads (design: 停用).
 const queryable = (account: OfficialAccountDto) =>
-  !account.needsRelogin && !account.accessExpired && !account.disabled;
+  !account.needsRelogin &&
+  !account.unreadable &&
+  !account.accessExpired &&
+  !account.disabled;
+
+// A reading is a snapshot, never a verdict on whether switching is allowed.
+function quotaState(row: AccountRow) {
+  if (row.needsRelogin || row.accessExpired || !queryable(row.account))
+    return "inactive";
+  if (row.error !== undefined) return "failed";
+  if (!row.windows.length) return "unknown";
+  return row.windows.some((meter) => meter.used >= 100) ? "limit" : "measured";
+}
+
+function staleReading(row: AccountRow) {
+  const reason = row.error === NETWORK_FAILED ? "网络连接失败" : "更新失败";
+  const stamp = row.quota?.queriedAt;
+  return typeof stamp === "number" && Number.isFinite(stamp) && stamp > 0
+    ? `${reason} · 上次读数 ${exactTime(stamp)}`
+    : `${reason} · 显示上次读数`;
+}
 
 function PlanTag({ plan }: { plan: string | null }) {
   return plan ? <span className="account-plan">{plan}</span> : null;
@@ -439,6 +460,13 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [quotas, setQuotas] = useState<Record<string, OfficialQuota>>({});
   const [quotaErrors, setQuotaErrors] = useState<Record<string, string>>({});
+  // Row requests outlive a focus-only list refresh. Track them separately
+  // so that refreshing the list cannot unlock a second click on the same row.
+  const captures = useRef(new Map<string, string>());
+  const rowRequests = useRef(new Map<string, symbol>());
+  const [pendingRows, setPendingRows] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
   const [pendingQuotas, setPendingQuotas] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -474,6 +502,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   const [removing, setRemoving] = useState(false);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<AccountFilter>("all");
+  const [quotaFilter, setQuotaFilter] = useState("all");
   const [groupFilter, setGroupFilter] = useState("all");
   const [credentialKey, setCredentialKey] = useState<string | null>(null);
   const [editTarget, setEditTarget] = useState<AccountRow | null>(null);
@@ -526,7 +555,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
       needsRelogin,
       accessExpired:
         !needsRelogin && Boolean(account.accessExpired || quota?.accessExpired),
-      pending: pendingQuotas.has(account.key),
+      pending: pendingQuotas.has(account.key) || pendingRows.has(account.key),
       error: quotaErrors[account.key],
     };
   });
@@ -535,7 +564,10 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   const credentialRow = rows.find((row) => row.account.key === credentialKey);
   const selectedLine = rows.find((row) => row.account.isSelected) ?? null;
   const liveState = accounts[0]?.liveState;
-  const quotaFailed = rows.some((row) => row.error !== undefined);
+  const failedCount = rows.filter((row) => quotaState(row) === "failed").length;
+  const quotaFailed = rows.some(
+    (row) => !row.account.disabled && row.error !== undefined,
+  );
   const queriedTimes = rows
     .map((row) => (row.quota?.success ? row.quota.queriedAt : null))
     .filter((time): time is number => typeof time === "number");
@@ -564,7 +596,13 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
     results.forEach((result, index) => {
       const key = keys[index];
       if (result.status === "rejected") {
-        failed[key] = QUOTA_FAILED;
+        // Only classify the backend's fixed transport prefix. Never display
+        // a rejected request's raw message, which can include private URLs.
+        failed[key] =
+          typeof result.reason === "string" &&
+          result.reason.startsWith("Network error:")
+            ? NETWORK_FAILED
+            : QUOTA_FAILED;
         return;
       }
       const quota = result.value;
@@ -632,10 +670,28 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
         setListStale(false);
         setListLoading(false);
         const keys = new Set(list.map((account) => account.key));
+        // A fresh login can replace the slot under the same key. Neither old
+        // display data nor a late retry belongs to that replacement.
+        const eligible = new Set(
+          list
+            .filter(
+              (row) =>
+                queryable(row) &&
+                captures.current.get(row.key) === row.capturedAt,
+            )
+            .map((row) => row.key),
+        );
+        captures.current = new Map(
+          list.map((row) => [row.key, row.capturedAt]),
+        );
         const keep = <T,>(previous: Record<string, T>) =>
           Object.fromEntries(
-            Object.entries(previous).filter(([key]) => keys.has(key)),
+            Object.entries(previous).filter(([key]) => eligible.has(key)),
           );
+        for (const key of rowRequests.current.keys()) {
+          if (!eligible.has(key)) rowRequests.current.delete(key);
+        }
+        setPendingRows(new Set(rowRequests.current.keys()));
         setQuotas(keep);
         setQuotaErrors(keep);
         setSelected((previous) => {
@@ -645,6 +701,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
         const targets = list.filter(
           (account) =>
             queryable(account) &&
+            !rowRequests.current.has(account.key) &&
             (scope === "all" || (scope === "current" && account.isCurrent)),
         );
         if (!targets.length) return;
@@ -686,20 +743,20 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
 
   /** On demand for one account, outside the list request queue. */
   const queryQuota = async (key: string, force = false) => {
-    if (designPreview || pendingQuotas.has(key)) return;
-    setPendingQuotas((previous) => new Set(previous).add(key));
+    if (designPreview || pendingQuotas.has(key) || rowRequests.current.has(key))
+      return;
+    const request = Symbol();
+    rowRequests.current.set(key, request);
+    setPendingRows(new Set(rowRequests.current.keys()));
     const results = await Promise.allSettled([
       force
         ? officialAccountsApi.getQuota(key, true)
         : officialAccountsApi.getQuota(key),
     ]);
-    if (!alive.current) return;
+    if (!alive.current || rowRequests.current.get(key) !== request) return;
+    rowRequests.current.delete(key);
+    setPendingRows(new Set(rowRequests.current.keys()));
     applyQuotaResults([key], results);
-    setPendingQuotas((previous) => {
-      const next = new Set(previous);
-      next.delete(key);
-      return next;
-    });
   };
 
   const refreshRef = useRef(loadAccounts);
@@ -1018,6 +1075,8 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
 
   const rowQuota = (row: AccountRow) => {
     const { account } = row;
+    if (account.disabled)
+      return <p className="account-quota-note">已停用，不查询额度</p>;
     if (account.unreadable)
       return (
         <p className="account-quota-note is-warning">{UNREADABLE_MESSAGE}</p>
@@ -1032,9 +1091,24 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
             : "登录待续期 · 切换后由 Codex 自动续期"}
         </p>
       );
-    if (row.quota?.success)
-      return row.windows.length ? (
+    const retry = row.error !== undefined && (
+      <p className="account-quota-note is-warning">
+        <span>{row.windows.length ? staleReading(row) : row.error}</span>
+        <button
+          type="button"
+          className="account-quota-query"
+          aria-label={`重试查询 ${row.title} 的额度`}
+          disabled={row.pending || designPreview}
+          onClick={() => void queryQuota(account.key, true)}
+        >
+          {row.pending ? "重试中…" : "重试"}
+        </button>
+      </p>
+    );
+    if (row.quota?.success && row.windows.length)
+      return (
         <div className="account-quota-meters" title="已用额度">
+          {retry}
           {row.windows.map((meter, index) => (
             <QuotaMeter
               key={`${meter.label}-${index}`}
@@ -1044,17 +1118,16 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
             />
           ))}
         </div>
-      ) : (
-        <p className="account-quota-note">{NO_WINDOWS}</p>
       );
+    if (retry) return retry;
+    if (row.quota?.success)
+      return <p className="account-quota-note">{NO_WINDOWS}</p>;
     if (row.pending)
       return (
         <p className="account-quota-note" role="status">
           额度查询中…
         </p>
       );
-    if (row.error !== undefined)
-      return <p className="account-quota-note is-warning">{row.error}</p>;
     return (
       <p className="account-quota-note">
         尚未查询额度
@@ -1070,6 +1143,8 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   };
 
   const currentQuota = (row: AccountRow) => {
+    if (row.account.disabled)
+      return <p className="account-current-message">已停用，不查询额度</p>;
     // Codex is signed in to this very account, so its live login repairs it.
     if (row.account.unreadable)
       return (
@@ -1109,14 +1184,20 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
               />
             ))}
           </div>
-          {typeof row.quota.queriedAt === "number" && (
-            <small className="account-current-checked">
-              查询于 {clockTime(row.quota.queriedAt)}
+          {row.error !== undefined ? (
+            <small className="account-quota-note is-warning">
+              {staleReading(row)}
             </small>
+          ) : (
+            typeof row.quota.queriedAt === "number" && (
+              <small className="account-current-checked">
+                查询于 {clockTime(row.quota.queriedAt)}
+              </small>
+            )
           )}
         </>
       ) : (
-        <p className="account-current-message">{NO_WINDOWS}</p>
+        <p className="account-current-message">{row.error ?? NO_WINDOWS}</p>
       );
     if (row.pending)
       return (
@@ -1161,6 +1242,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
             ? row.needsRelogin
             : Boolean(row.account.disabled),
     )
+    .filter((row) => quotaFilter === "all" || quotaState(row) === quotaFilter)
     .filter(
       (row) => groupFilter === "all" || row.account.groupName === groupFilter,
     )
@@ -1330,6 +1412,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                   size="sm"
                   disabled={
                     designPreview ||
+                    current.account.disabled ||
                     current.pending ||
                     current.needsRelogin ||
                     current.accessExpired ||
@@ -1550,7 +1633,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                   {(
                     [
                       ["all", "全部"],
-                      ["usable", "可用"],
+                      ["usable", "无需重登"],
                       ["relogin", "需重新登录"],
                       ["disabled", "已停用"],
                     ] as const
@@ -1582,6 +1665,19 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                     ))}
                   </select>
                 )}
+                <select
+                  className="accounts-select"
+                  aria-label="按额度筛选"
+                  value={quotaFilter}
+                  onChange={(event) => setQuotaFilter(event.target.value)}
+                >
+                  <option value="all">全部额度</option>
+                  <option value="failed">查询失败（{failedCount}）</option>
+                  <option value="limit">上次查询有额度用尽</option>
+                  <option value="measured">上次查询均有剩余</option>
+                  <option value="unknown">暂无读数</option>
+                  <option value="inactive">暂停查询</option>
+                </select>
                 <select
                   className="accounts-select"
                   aria-label="排序"
@@ -1651,7 +1747,9 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
               <p className="accounts-refresh-error" role="status">
                 <Warning size={13} aria-hidden="true" />
                 {quotaFailed
-                  ? "部分额度未更新，已显示的额度可能不是最新值。可手动刷新重试。"
+                  ? failedCount
+                    ? `部分额度未更新（${failedCount} 个可重试）。在全部账号中按“查询失败”筛选可单独重试。`
+                    : "部分额度未更新，请先检查账号的登录状态。"
                   : "账号状态未更新，显示的可能不是最新信息。可手动刷新重试。"}
               </p>
             )}
@@ -1846,6 +1944,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                     onClick={() => {
                       setFilter("all");
                       setGroupFilter("all");
+                      setQuotaFilter("all");
                       setSearch("");
                     }}
                   >

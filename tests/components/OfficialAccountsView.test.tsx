@@ -787,6 +787,66 @@ describe("official account Vault quotas", () => {
     expect(screen.queryByText(/部分额度未更新/)).not.toBeInTheDocument();
   });
 
+  it("isolates failed quota reads and retries only the chosen account", async () => {
+    vi.mocked(officialAccountsApi.list).mockResolvedValue([
+      account("offline"),
+      account("healthy"),
+      account("limited"),
+      account("unknown"),
+      { ...account("disabled"), disabled: true },
+    ]);
+    const read = vi.mocked(officialAccountsApi.getQuota);
+    read.mockImplementation(async (key) => {
+      if (key === "offline") throw "Network error: private-url";
+      if (key === "unknown") return { ...quota(), tiers: [] };
+      return quota(key === "limited" ? 95 : 25);
+    });
+    render(<OfficialAccountsView />);
+    await openAccountManagement();
+    expect(await screen.findByText("网络连接失败，请检查网络或代理后重试")).toBeVisible();
+    expect(screen.queryByText(/private-url/)).not.toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(4);
+    const filter = screen.getByLabelText("按额度筛选");
+    for (const [value, title] of [
+      ["inactive", "disabled"],
+      ["unknown", "unknown"],
+      ["limit", "limited"],
+      ["measured", "healthy"],
+      ["failed", "offline"],
+    ]) {
+      fireEvent.change(filter, { target: { value } });
+      expect(screen.getByRole("article")).toHaveTextContent(title);
+    }
+    read.mockClear().mockResolvedValue(quota());
+    fireEvent.click(screen.getByRole("button", { name: "重试查询 offline 的额度" }));
+    expect(await screen.findByText("没有符合筛选条件的账号。")).toBeVisible();
+    expect(read).toHaveBeenCalledExactlyOnceWith("offline", true);
+    fireEvent.click(screen.getByRole("button", { name: "查看全部" }));
+    expect(screen.getAllByRole("article")).toHaveLength(5);
+    expect(screen.queryByText(/部分额度未更新/)).not.toBeInTheDocument();
+  });
+
+  it("keeps an in-flight retry locked on focus and discards it after login replacement", async () => {
+    const original = account("saved");
+    const list = vi.mocked(officialAccountsApi.list).mockResolvedValue([original]);
+    const read = vi.mocked(officialAccountsApi.getQuota).mockRejectedValueOnce("offline");
+    render(<OfficialAccountsView />);
+    await openAccountManagement();
+    let finish!: (value: SubscriptionQuota) => void;
+    read.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const retry = await screen.findByRole("button", { name: "重试查询 saved 的额度" });
+    fireEvent.click(retry);
+    await act(async () => { fireEvent.focus(window); });
+    expect(retry).toBeDisabled();
+    expect(read).toHaveBeenCalledTimes(2);
+    list.mockResolvedValue([{ ...original, capturedAt: "2026-10-03" }]);
+    await act(async () => { fireEvent.focus(window); });
+    await act(async () => { finish(quota(75)); });
+    const row = screen.getByRole("article");
+    expect(within(row).getByText("尚未查询额度")).toBeVisible();
+    expect(within(row).queryByRole("progressbar")).not.toBeInTheDocument();
+  });
+
   it("shows a quota failure for one account without losing another account's result", async () => {
     vi.mocked(officialAccountsApi.list).mockResolvedValue([
       account("unreachable", true),
@@ -1072,6 +1132,8 @@ describe("official account automatic quota refresh", () => {
         screen.queryByRole("button", { name: "重新应用" }),
       ).not.toBeInTheDocument();
       expect(screen.getByText("使用中")).toBeVisible();
+      expect(screen.getAllByText(/更新失败 · 上次读数/)).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "重试查询 auto 的额度" })).toBeEnabled();
       vi.mocked(officialAccountsApi.getQuota).mockResolvedValue(quota(40));
       await advance(5);
       expect(screen.queryByText(/部分额度未更新/)).not.toBeInTheDocument();
