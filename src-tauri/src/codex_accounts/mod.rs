@@ -79,6 +79,7 @@ pub(crate) struct QuotaCredentials {
     pub account_id: String,
     /// Access-token expiry (unix seconds) when the token is a readable JWT.
     pub access_expires_at: Option<i64>,
+    pub captured_at: String,
 }
 
 /// A token this close to expiry would be rejected while the request is in
@@ -133,6 +134,7 @@ pub(crate) fn quota_credentials(
         access_token,
         account_id: slot.account_id().to_string(),
         access_expires_at: identity::access_token_expires_at(auth),
+        captured_at: slot.captured_at,
     })
 }
 

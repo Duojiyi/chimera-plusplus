@@ -1,9 +1,9 @@
 //! Cached quota readings for Codex official accounts, stored in SQLite
 //! (`official_account_quota`) instead of being fetched on every page visit.
 //!
-//! The shape of a reading is the existing [`SubscriptionQuota`], so a cached
-//! value and a live one are indistinguishable to the frontend and no second
-//! DTO is needed. Two timestamps are kept apart on purpose:
+//! The cached [`SubscriptionQuota`] is bound to its local Vault capture.
+//! The capture stamp is storage-only: the frontend uses the same DTO for
+//! cached and live reads. Two timestamps are kept apart on purpose:
 //!
 //! * `fetched_at` — the last *successful* reading. Only that ages into
 //!   "stale, please refresh"; it never moves backwards on a failure.
@@ -23,6 +23,7 @@
 use crate::database::OfficialQuotaRow;
 use crate::error::AppError;
 use crate::services::subscription::SubscriptionQuota;
+use serde::{Deserialize, Serialize};
 
 /// A reading younger than this is served from cache without a request
 /// (the Claude account page uses the same 5 minutes).
@@ -39,6 +40,7 @@ pub(crate) struct QuotaRecord {
     /// Last reading, successful or not; `None` when the account was never
     /// queried on this machine.
     pub(crate) payload: Option<SubscriptionQuota>,
+    pub(crate) capture: Option<String>,
     /// Milliseconds since the epoch of the last successful reading, 0 if none.
     pub(crate) fetched_at: i64,
     /// Milliseconds since the epoch of the last attempt, 0 if none.
@@ -54,6 +56,14 @@ fn within(now_ms: i64, at_ms: i64, window_ms: i64) -> bool {
     at_ms > 0 && (0..window_ms).contains(&now_ms.saturating_sub(at_ms))
 }
 
+// Pure cache metadata, not a token or an account ID. Store the binding in
+// the existing JSON field: ownerless older records are treated as a miss.
+#[derive(Serialize, Deserialize)]
+struct CapturedReading {
+    capture: String,
+    quota: SubscriptionQuota,
+}
+
 impl QuotaRecord {
     /// The record behind a stored row; the default (never queried) for none.
     /// An unparsable payload is treated as "never queried" rather than
@@ -62,8 +72,12 @@ impl QuotaRecord {
         let Some(row) = row else {
             return Self::default();
         };
+        let Ok(reading) = serde_json::from_str::<CapturedReading>(&row.payload) else {
+            return Self::default();
+        };
         Self {
-            payload: serde_json::from_str(&row.payload).ok(),
+            capture: Some(reading.capture),
+            payload: Some(reading.quota),
             fetched_at: row.fetched_at,
             last_attempt_at: row.last_attempt_at,
             access_expired: row.access_expired,
@@ -72,19 +86,40 @@ impl QuotaRecord {
 
     /// The row to store for this record.
     pub(crate) fn to_row(&self) -> Result<OfficialQuotaRow, AppError> {
-        let payload = self
-            .payload
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| AppError::Database(format!("序列化配额缓存失败: {e}")))?
-            .unwrap_or_default();
+        let payload = match (&self.capture, &self.payload) {
+            (Some(capture), Some(quota)) => serde_json::to_string(&CapturedReading {
+                capture: capture.clone(),
+                quota: quota.clone(),
+            })
+            .map_err(|e| AppError::Database(format!("序列化配额缓存失败: {e}")))?,
+            _ => String::new(),
+        };
         Ok(OfficialQuotaRow {
             payload,
             fetched_at: self.fetched_at,
             last_attempt_at: self.last_attempt_at,
             access_expired: self.access_expired,
         })
+    }
+
+    pub(crate) fn belongs_to(&self, capture: &str) -> bool {
+        !capture.is_empty() && self.capture.as_deref() == Some(capture)
+    }
+
+    pub(crate) fn for_capture(self, capture: &str) -> Self {
+        if self.belongs_to(capture) {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(crate) fn verify_current_capture(&self, current: Option<&str>) -> Result<(), String> {
+        if current.is_some_and(|stamp| self.belongs_to(stamp)) {
+            Ok(())
+        } else {
+            Err("账号登录已变更，请刷新后重新查询额度".to_string())
+        }
     }
 
     /// Whether the last reading (if any) came back usable.
@@ -179,10 +214,58 @@ mod tests {
     ) -> QuotaRecord {
         QuotaRecord {
             payload,
+            capture: Some("initial-capture".to_string()),
             fetched_at,
             last_attempt_at,
             access_expired: false,
         }
+    }
+
+    #[test]
+    fn cache_ownership_survives_storage_and_never_transfers_backoff() {
+        let now = 1000;
+        for quota in [ok_quota(), failed_quota()] {
+            let source = record(Some(quota), 999, 999);
+            let row = source.to_row().unwrap();
+            for force in [false, true] {
+                let same = QuotaRecord::from_row(Some(row.clone())).for_capture("initial-capture");
+                assert_eq!(decide(&same, now, force), QuotaQuery::ReuseCache);
+                let newer = QuotaRecord::from_row(Some(row.clone())).for_capture("replacement");
+                assert!(newer.cached().is_none());
+                assert_eq!(newer.fetched_at, 0);
+                assert_eq!(decide(&newer, now, force), QuotaQuery::Query);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_read_may_not_publish_after_replacement() {
+        let pending = record(Some(failed_quota()), 0, 999);
+        assert!(pending
+            .verify_current_capture(Some("initial-capture"))
+            .is_ok());
+        assert!(pending.verify_current_capture(None).is_err());
+        assert!(pending.verify_current_capture(Some("replacement")).is_err());
+        // If a process outside the mutation lock publishes just as the slot
+        // changes, even the persisted result cannot reattach to the new login.
+        let late = QuotaRecord::from_row(Some(pending.to_row().unwrap()));
+        assert_eq!(
+            decide(&late.for_capture("replacement"), 1000, false),
+            QuotaQuery::Query
+        );
+    }
+
+    #[test]
+    fn legacy_cache_is_unowned_and_ignored() {
+        let row = OfficialQuotaRow {
+            payload: serde_json::to_string(&ok_quota()).unwrap(),
+            fetched_at: 999,
+            last_attempt_at: 999,
+            access_expired: false,
+        };
+        let legacy = QuotaRecord::from_row(Some(row));
+        assert!(!legacy.belongs_to("initial-capture"));
+        assert_eq!(decide(&legacy, 1000, false), QuotaQuery::Query);
     }
 
     #[test]
