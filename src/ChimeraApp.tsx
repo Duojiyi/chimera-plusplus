@@ -4433,7 +4433,11 @@ export function NewProvidersView({
             </small>
           </div>
           <div className="route-update-banner-actions">
-            <button type="button" onClick={dismissUpdate}>
+            <button
+              type="button"
+              onClick={dismissUpdate}
+              disabled={isInstalling}
+            >
               稍后
             </button>
             <button
