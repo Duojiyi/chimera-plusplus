@@ -214,6 +214,7 @@ describe("UpdateProvider periodic checks", () => {
       await update.checkUpdate();
     });
     expect(stage.mock.calls.map(([, version]) => version)).toEqual(["3.0.0"]);
+    expect(update.updateInfo?.availableVersion).toBe("3.0.0");
     await act(async () => {
       finish(false);
       await done;
@@ -222,6 +223,7 @@ describe("UpdateProvider periodic checks", () => {
       "3.0.0",
       "3.0.1",
     ]);
+    expect(update.updateInfo?.availableVersion).toBe("3.0.1");
   });
 
   it("says once that an installed update waits for a Windows restart", async () => {

@@ -137,6 +137,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isChecking, setIsChecking] = useState(false);
   const [isInstalling, setIsInstalling] = useState(false);
+  const [installInfo, setInstallInfo] = useState<UpdateInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorOperation, setErrorOperation] =
     useState<UpdateErrorOperation | null>(null);
@@ -338,6 +339,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     if (isInstallingRef.current) return "busy";
 
     isInstallingRef.current = true;
+    setInstallInfo(updateInfo);
     setIsInstalling(true);
     try {
       // 便携版没有可用的 updater 安装器，跳到发布页手动下载，避免直接安装
@@ -394,8 +396,9 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setDownloadProgress(null);
       isInstallingRef.current = false;
       setIsInstalling(false);
+      setInstallInfo(null);
     }
-  }, [checkUpdate, updateInfo?.availableVersion]);
+  }, [checkUpdate, updateInfo]);
 
   // Check shortly after launch and periodically while the app remains open.
   useEffect(() => {
@@ -427,8 +430,8 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   }, [checkUpdate]);
 
   const value: UpdateContextValue = {
-    hasUpdate,
-    updateInfo,
+    hasUpdate: hasUpdate || installInfo !== null,
+    updateInfo: installInfo ?? updateInfo,
     isChecking,
     isInstalling,
     error,
