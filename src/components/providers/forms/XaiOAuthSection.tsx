@@ -96,7 +96,7 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
 
   return (
     <div className={`space-y-4 ${className ?? ""}`}>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/30 px-3 py-2">
         <Label>{t("xaiOauth.authStatus", "xAI OAuth 认证")}</Label>
         {isStatusError || isLoadingStatus || !authStatus ? (
           <Badge variant="secondary">
@@ -205,15 +205,15 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
             {accounts.map((account) => (
               <div
                 key={account.id}
-                className="flex items-center justify-between rounded-md border bg-muted/30 p-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
               >
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {account.requires_reauth ? (
                     <AlertTriangle className="h-5 w-5 shrink-0 text-amber-500" />
                   ) : (
                     <User className="h-5 w-5 shrink-0 text-muted-foreground" />
                   )}
-                  <span className="truncate text-sm font-medium">
+                  <span className="break-all text-sm font-medium">
                     {account.login}
                   </span>
                   {!isStatusError &&

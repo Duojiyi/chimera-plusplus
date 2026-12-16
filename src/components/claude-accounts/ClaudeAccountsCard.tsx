@@ -1216,109 +1216,145 @@ export function ClaudeAccountsCard({
               <p className="claude-accounts-note">
                 独立窗口有各自的登录和设置，可同时使用。
               </p>
-              <ul
-                className="claude-accounts-list"
-                aria-label="独立 Desktop 窗口"
-              >
-                {desktopRows.map((profile) => (
-                  <li key={profile.id} className="claude-account-row">
-                    <span className="claude-account-lead">
-                      <span
-                        className="claude-account-avatar"
-                        aria-hidden="true"
-                      >
-                        {Array.from(profile.name || "?")[0]?.toUpperCase()}
-                      </span>
-                    </span>
-                    <div className="claude-account-identity">
-                      <div className="claude-account-name">
-                        <strong>{profile.name}</strong>
-                        <span
-                          className="claude-account-tag"
-                          data-tone={profile.signedIn ? "success" : "muted"}
-                        >
-                          {profile.signedIn
-                            ? "已登录"
-                            : profile.initialized
-                              ? "未登录"
-                              : "尚未打开"}
-                        </span>
-                        {profile.signedIn && quota[profile.id]?.plan ? (
-                          <span className="claude-accounts-plan">
-                            {quota[profile.id]?.plan}
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className="claude-account-meta">
-                        {profile.signedIn
-                          ? (quota[profile.id]?.email ?? "可与其他账号同时打开")
-                          : "首次登录前请先完全退出 Claude Desktop（包括托盘图标）"}
-                      </span>
-                    </div>
-                    {profile.signedIn ? (
-                      <QuotaStrip
-                        state={quota[profile.id]}
-                        now={now}
-                        label={profile.name}
-                        statusText={DESKTOP_STATUS_TEXT}
-                        onRefresh={() => void readQuota(profile.id, true)}
-                      />
-                    ) : (
-                      <span aria-hidden="true" />
-                    )}
-                    <div className="claude-account-actions">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={disabled || !desktopPlatformSupported}
-                        onClick={() =>
-                          void run(`launch:${profile.id}`, () =>
-                            claudeAccountsApi.launchDesktop(profile.id),
-                          )
-                        }
-                      >
-                        {busy === `launch:${profile.id}` ? (
-                          <Loader2
-                            size={14}
-                            className="animate-spin"
+              <ul className={listClass} aria-label="独立 Desktop 窗口">
+                {desktopRows.map((profile) => {
+                  const displayName =
+                    hideEmail && profile.name.includes("@")
+                      ? maskEmail(profile.name)
+                      : profile.name;
+                  const email = quota[profile.id]?.email;
+                  return (
+                    <li
+                      key={profile.id}
+                      className={
+                        grid
+                          ? "claude-account-card claude-profile-card"
+                          : "claude-account-row claude-profile-row"
+                      }
+                    >
+                      <div className="claude-profile-head">
+                        <span className="claude-account-lead">
+                          <span
+                            className="claude-account-avatar"
                             aria-hidden="true"
+                          >
+                            {Array.from(profile.name || "?")[0]?.toUpperCase()}
+                          </span>
+                        </span>
+                        <div className="claude-account-identity">
+                          <div className="claude-account-name">
+                            <strong>{displayName}</strong>
+                            <span
+                              className="claude-account-tag"
+                              data-tone={profile.signedIn ? "success" : "muted"}
+                            >
+                              {profile.signedIn
+                                ? "已登录"
+                                : profile.initialized
+                                  ? "未登录"
+                                  : "尚未打开"}
+                            </span>
+                            {profile.signedIn && quota[profile.id]?.plan ? (
+                              <span className="claude-accounts-plan">
+                                {quota[profile.id]?.plan}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="claude-account-meta">
+                            {profile.signedIn
+                              ? email
+                                ? hideEmail
+                                  ? maskEmail(email)
+                                  : email
+                                : "可与其他账号同时打开"
+                              : "首次登录前请先完全退出 Claude Desktop（包括托盘图标）"}
+                          </span>
+                        </div>
+                      </div>
+                      {profile.signedIn ? (
+                        <div
+                          className={
+                            grid
+                              ? "claude-account-card-quota"
+                              : "claude-profile-quota"
+                          }
+                        >
+                          {grid ? (
+                            <span className="claude-account-quota-caption">
+                              用量与额度
+                            </span>
+                          ) : null}
+                          <QuotaStrip
+                            state={quota[profile.id]}
+                            now={now}
+                            label={displayName}
+                            statusText={DESKTOP_STATUS_TEXT}
+                            onRefresh={() => void readQuota(profile.id, true)}
                           />
-                        ) : (
-                          <AppWindow size={14} aria-hidden="true" />
-                        )}
-                        打开 Claude Desktop
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`重命名 ${profile.name}`}
-                        title="重命名"
-                        onClick={() =>
-                          openNameDialog({
-                            kind: "rename",
-                            id: profile.id,
-                            name: profile.name,
-                          })
+                        </div>
+                      ) : (
+                        <span aria-hidden="true" />
+                      )}
+                      <div
+                        className={
+                          grid
+                            ? "claude-account-actions claude-profile-actions"
+                            : "claude-account-actions"
                         }
                       >
-                        <Pencil size={14} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`删除 ${profile.name}`}
-                        title="删除"
-                        onClick={() =>
-                          setRemoving({ id: profile.id, name: profile.name })
-                        }
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </li>
-                ))}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={disabled || !desktopPlatformSupported}
+                          onClick={() =>
+                            void run(`launch:${profile.id}`, () =>
+                              claudeAccountsApi.launchDesktop(profile.id),
+                            )
+                          }
+                        >
+                          {busy === `launch:${profile.id}` ? (
+                            <Loader2
+                              size={14}
+                              className="animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <AppWindow size={14} aria-hidden="true" />
+                          )}
+                          打开 Claude Desktop
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          disabled={disabled}
+                          aria-label={`重命名 ${displayName}`}
+                          title="重命名"
+                          onClick={() =>
+                            openNameDialog({
+                              kind: "rename",
+                              id: profile.id,
+                              name: profile.name,
+                            })
+                          }
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          disabled={disabled}
+                          aria-label={`删除 ${displayName}`}
+                          title="删除"
+                          onClick={() =>
+                            setRemoving({ id: profile.id, name: profile.name })
+                          }
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
               <Button
                 size="sm"

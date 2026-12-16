@@ -365,8 +365,8 @@ export function AddAccountMenu({
           </header>
           <DialogDescription>
             {mode === "desktop"
-              ? "优先导入这台电脑已登录的账号，保存后会显示为账号卡片。"
-              : "登录只保存在本机，加密存放；添加不会改动 Claude Code 当前的登录。"}
+              ? "已在这台电脑登录？先检测并保存本机登录。"
+              : "优先使用浏览器授权。已有本机登录时可直接导入；添加不会改动 Claude Code 当前的登录。"}
           </DialogDescription>
           <div className="claude-add-tabs" role="tablist" aria-label="添加方式">
             {tabs.map((item, index) => (

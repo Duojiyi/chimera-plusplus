@@ -129,7 +129,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
   return (
     <div className={`space-y-4 ${className || ""}`}>
       {/* 认证状态标题 */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/30 px-3 py-2">
         <Label>{t("copilot.authStatus", "GitHub Copilot 认证")}</Label>
         {isStatusError || isLoadingStatus || !authStatus ? (
           <Badge variant="secondary">
@@ -263,11 +263,13 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
             {accounts.map((account) => (
               <div
                 key={account.id}
-                className="flex items-center justify-between p-2 rounded-md border bg-muted/30"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
               >
                 <div className="flex items-center gap-2">
                   {renderAvatar(account)}
-                  <span className="text-sm font-medium">{account.login}</span>
+                  <span className="break-all text-sm font-medium">
+                    {account.login}
+                  </span>
                   {!isStatusError &&
                     !accountActionPending &&
                     defaultAccountId === account.id && (

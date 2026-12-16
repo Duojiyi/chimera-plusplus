@@ -2008,3 +2008,31 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Keep dense rows compact; reserve the second surface for card readings. */
+.chimera-shell
+  .official-accounts-page
+  .accounts-list.is-grid
+  .account-row-quota {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--v3-hairline);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+.chimera-shell .official-accounts-page .account-quota-caption {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.chimera-shell .official-accounts-page .account-row:focus-within {
+  border-color: var(--accent-petrol);
+}
+.chimera-shell
+  .official-accounts-page
+  .accounts-list.is-grid
+  .account-card-foot {
+  flex-wrap: wrap;
+}

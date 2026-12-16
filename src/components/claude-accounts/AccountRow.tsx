@@ -487,7 +487,7 @@ export function AccountRow({
           {lead}
           <div className="claude-account-identity">
             <div className="claude-account-name">
-              <strong title={account.name}>{shownName}</strong>
+              <strong title={shownName}>{shownName}</strong>
             </div>
             {!desktop || shownName !== shownEmail || account.unreadable
               ? meta
@@ -508,7 +508,10 @@ export function AccountRow({
             <span>{account.note ?? "加备注"}</span>
           </button>
         ) : null}
-        <div className="claude-account-card-quota">{quotaBlock}</div>
+        <div className="claude-account-card-quota">
+          <span className="claude-account-quota-caption">用量与额度</span>
+          {quotaBlock}
+        </div>
         <footer className="claude-account-card-foot">
           <span className="claude-account-card-date">
             {desktop

@@ -2,7 +2,7 @@ import {
   AuthorizationLink,
   ManualAuthorization,
 } from "@/components/accounts/BrowserAuthorization";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   Copy,
   ArrowUpRight,
@@ -443,6 +443,7 @@ let loginStartupPending = false;
 export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
   onAccountSwitched,
 }) => {
+  const accountCardId = useId();
   const designPreview = isAccountsDesignPreview();
   const [accounts, setAccounts] = useState<OfficialAccountDto[]>([]);
   const [listLoading, setListLoading] = useState(true);
@@ -1916,9 +1917,10 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
               }
               aria-label="已保存的官方账号"
             >
-              {displayedRows.map((row) => {
+              {displayedRows.map((row, index) => {
                 const { account } = row;
                 const checked = selected.has(account.key);
+                const titleId = accountCardId + "-account-" + index;
                 const needsReapply =
                   !observationOld &&
                   liveState === "mismatch" &&
@@ -1926,6 +1928,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                 return (
                   <article
                     className="account-row"
+                    aria-labelledby={titleId}
                     key={account.providerId || account.key}
                     data-current={account.isCurrent}
                     data-attention={row.needsRelogin || undefined}
@@ -1946,7 +1949,9 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                       </div>
                       <div className="account-identity">
                         <div className="account-title">
-                          <strong title={row.title}>{row.title}</strong>
+                          <strong id={titleId} title={row.title}>
+                            {row.title}
+                          </strong>
                           {!managing && statusChip(row)}
                         </div>
                         <div className="account-meta">
@@ -2053,7 +2058,14 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
                     </div>
                     {managing && (
                       <>
-                        <div className="account-row-quota">{rowQuota(row)}</div>
+                        <div className="account-row-quota">
+                          {view === "grid" ? (
+                            <span className="account-quota-caption">
+                              用量与额度
+                            </span>
+                          ) : null}
+                          {rowQuota(row)}
+                        </div>
                         {account.note ? (
                           <p className="account-note" title={account.note}>
                             {account.note}
@@ -2278,7 +2290,7 @@ export const OfficialAccountsView: React.FC<OfficialAccountsViewProps> = ({
           </header>
           <DialogDescription className="account-dialog-description">
             {loginMethod === "browser"
-              ? "在浏览器中登录 ChatGPT，授权后自动添加账号。也可以复制授权链接，或手动粘贴浏览器返回的回调地址。"
+              ? "先在浏览器完成 ChatGPT 授权。授权完成后，账号会出现在本机的账号列表中。"
               : "在浏览器中登录 ChatGPT，输入下方一次性代码。授权完成后，账号会自动添加到本机。"}
           </DialogDescription>
           {startingLogin && (

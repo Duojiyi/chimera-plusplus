@@ -844,6 +844,43 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     expect(await screen.findByText("new@example.com")).toBeInTheDocument();
     expect(screen.queryByText("old@example.com")).toBeNull();
   });
+  it("uses the same view and privacy settings for independent Desktop profiles", async () => {
+    api.listDesktop.mockResolvedValue([
+      {
+        id: "p1",
+        name: "independent@example.com",
+        createdAt: "2026-10-30",
+        initialized: true,
+        signedIn: true,
+      },
+    ]);
+    api.desktopQuota.mockResolvedValue({
+      accountUuid: "local-fixture",
+      email: "secondary@example.com",
+      plan: "Pro",
+      quota,
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    fireEvent.click(
+      await screen.findByText(/^独立窗口/, { selector: "summary" }),
+    );
+    const list = screen.getByRole("list", { name: "独立 Desktop 窗口" });
+    expect(list).toHaveClass("claude-accounts-grid");
+    expect(
+      await within(list).findByText("secondary@example.com"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    expect(within(list).queryByText("secondary@example.com")).toBeNull();
+    expect(within(list).queryByText("independent@example.com")).toBeNull();
+    expect(
+      within(list).queryByRole("button", {
+        name: "删除 independent@example.com",
+      }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "列表视图" }));
+    expect(list).toHaveClass("claude-accounts-list");
+  });
+
   it("delete confirmation explains the independent window's scope", async () => {
     api.listDesktop.mockResolvedValue([
       {
@@ -1109,6 +1146,10 @@ describe("ClaudeAccountsCard · adding accounts and moving logins as files", () 
       .mockResolvedValueOnce();
     render(<ClaudeAccountsCard mode="code" />);
     await pickFromMenu(/^添加账号/, /从浏览器授权添加/);
+    const advanced = await screen.findByText("授权后没有自动返回？");
+    expect(advanced.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(advanced);
+    expect(advanced.closest("details")).toHaveAttribute("open");
     const field = await screen.findByRole(
       "textbox",
       { name: "授权码或回调地址" },

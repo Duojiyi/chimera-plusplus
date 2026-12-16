@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Codex 和 Claude 账号卡片强化身份、状态和额度的层次，Claude 独立窗口跟随卡片或列表视图，手动授权回调作为备用入口。
+
 - 应用更新界面统一显示下载进度与安装准备状态，并区分后台下载和当前确认的更新。支持在服务器满足续传条件时恢复中断的应用安装包下载；安装前仍会校验完整包签名。续传内容校验失败时清除不可信数据并尝试完整下载一次。便携版仍需从 GitHub Releases 手动更新。
 - Windows Codex Desktop 运行时下载增加本地分阶段计时，便于区分等待响应、数据传输和校验开销。不改变下载源或代理设置，也不代表下载速度已提升。
 
