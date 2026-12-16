@@ -1,3 +1,4 @@
+import { CodexOAuthSection } from "@/components/providers/forms/CodexOAuthSection";
 import {
   act,
   fireEvent,
@@ -85,7 +86,7 @@ describe.each(routes)("%s account removals", (provider, Section) => {
     return { client, onSave };
   }
   async function confirmOne() {
-    fireEvent.click(screen.getAllByTitle("移除账号")[0]);
+    fireEvent.click(screen.getByRole("button", { name: "移除账号 Account a" }));
     const dialog = await screen.findByRole("dialog", {
       name: "移除账号 Account a？",
     });
@@ -166,6 +167,8 @@ describe.each(routes)("%s account removals", (provider, Section) => {
     const { onSave } = setup(false);
     const notice = await screen.findByRole("alert");
     expect(notice).toHaveTextContent("无法读取最新账号状态");
+    expect(screen.getByText("账号状态待确认")).toBeVisible();
+    expect(screen.queryByText("未认证")).toBeNull();
     expect(notice).not.toHaveTextContent("private status error");
     const binding = screen.getByRole("combobox", { name: "此线路的账号" });
     expect(binding).toHaveTextContent("原绑定账号待确认");
@@ -188,6 +191,9 @@ describe.each(routes)("%s account removals", (provider, Section) => {
     const notice = await screen.findByRole("alert");
     expect(notice).toHaveTextContent("账号变更已保存");
     expect(notice).not.toHaveTextContent("private readback error");
+    expect(screen.getByText(/上次列表：2 个账号，状态待确认/)).not.toHaveClass(
+      "bg-green-500",
+    );
     expect(
       screen.queryByText("全局默认", { exact: true }),
     ).not.toBeInTheDocument();
@@ -318,4 +324,26 @@ describe.each(routes)("%s account removals", (provider, Section) => {
     fireEvent.click(screen.getByRole("button", { name: "Read draft binding" }));
     expect(onSave).toHaveBeenCalledExactlyOnceWith("a");
   });
+});
+
+it("keeps Codex OAuth binding when the account removal fails", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const data = status("codex_oauth");
+  client.setQueryData(["managed-auth-status", "codex_oauth"], data);
+  api.authGetStatus.mockResolvedValue(data);
+  api.authRemoveAccount.mockRejectedValue(new Error("private removal"));
+  const select = vi.fn();
+  render(
+    <QueryClientProvider client={client}>
+      <CodexOAuthSection selectedAccountId="a" onAccountSelect={select} />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "移除账号 Account a" }));
+  fireEvent.click(await screen.findByRole("button", { name: "确认移除" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "当前线路的选择未更改",
+  );
+  expect(select).not.toHaveBeenCalled();
 });

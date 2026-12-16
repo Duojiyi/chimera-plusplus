@@ -541,6 +541,18 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     expect(
       await within(current).findByText("读取成功，但未返回额度窗口"),
     ).toBeInTheDocument();
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: { status: "cached", windows: [], fetchedAt: Date.now() },
+    });
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    expect(
+      await within(current).findByText(/缓存中没有额度窗口 · 上次成功读取于/),
+    ).toBeVisible();
   });
 
   it("shows fractional remaining quota and time only for an identity-checked stale view", async () => {
@@ -777,6 +789,61 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     );
   });
 
+  it("forgets independent profile readings on refresh and rejects late results after sign-out", async () => {
+    const profile = {
+      id: "p1",
+      name: "个人号",
+      createdAt: "2026-10-30",
+      initialized: true,
+      signedIn: true,
+    };
+    const old = {
+      email: "old@example.com",
+      accountUuid: "u1",
+      plan: "OldPlan",
+      quota,
+    };
+    let resolve!: (v: typeof old) => void;
+    const delayed = new Promise<typeof old>((r) => {
+      resolve = r;
+    });
+    api.listDesktop.mockResolvedValue([profile]);
+    let reads = 0;
+    api.desktopQuota.mockImplementation(async (id) =>
+      id !== "p1"
+        ? { quota }
+        : ++reads === 1
+          ? old
+          : reads === 2
+            ? delayed
+            : {
+                ...old,
+                email: "new@example.com",
+                accountUuid: "u2",
+                plan: "NewPlan",
+              },
+    );
+    render(<ClaudeAccountsCard mode="desktop" />);
+    fireEvent.click(
+      await screen.findByText(/^独立窗口/, { selector: "summary" }),
+    );
+    expect(await screen.findByText("OldPlan")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "刷新 个人号 的额度" }));
+    expect(screen.queryByText("OldPlan")).toBeNull();
+    expect(screen.queryByText("old@example.com")).toBeNull();
+    api.listDesktop.mockResolvedValue([{ ...profile, signedIn: false }]);
+    fireEvent.focus(window);
+    await screen.findByText(/首次登录前请先完全退出/);
+    await act(async () => {
+      resolve(old);
+      await delayed;
+    });
+    expect(screen.queryByText("OldPlan")).toBeNull();
+    api.listDesktop.mockResolvedValue([profile]);
+    fireEvent.focus(window);
+    expect(await screen.findByText("new@example.com")).toBeInTheDocument();
+    expect(screen.queryByText("old@example.com")).toBeNull();
+  });
   it("delete confirmation explains the independent window's scope", async () => {
     api.listDesktop.mockResolvedValue([
       {

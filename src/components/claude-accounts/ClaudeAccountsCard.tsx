@@ -172,6 +172,7 @@ export function ClaudeAccountsCard({
   /** Monotonic sequence for listCode() calls so out-of-order parallel refreshes cannot revert state. */
   const codeRefreshSeq = useRef(0);
   const quotaSeq = useRef<Map<string, number>>(new Map());
+  const profileKeys = useRef(new Set<string>());
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const codeRef = useRef(code);
@@ -194,7 +195,13 @@ export function ClaudeAccountsCard({
       const key = vault && requestMode === "desktop" ? `vault:${id}` : id;
       const seq = (quotaSeq.current.get(key) ?? 0) + 1;
       quotaSeq.current.set(key, seq);
-      setQuota((all) => ({ ...all, [key]: { ...all[key], loading: true } }));
+      const independent =
+        requestMode === "desktop" && !vault && id !== DEFAULT_DESKTOP_ID;
+      if (independent && !profileKeys.current.has(key)) return;
+      setQuota((all) => ({
+        ...all,
+        [key]: { ...(independent ? {} : all[key]), loading: true },
+      }));
       const isCurrent = () =>
         mounted.current &&
         modeRef.current === requestMode &&
@@ -342,8 +349,22 @@ export function ClaudeAccountsCard({
         }
         if (result.supported) readQuotas(result.accounts, false);
       } else {
+        // Profile IDs outlive the login. Invalidate previous reads before awaiting a new list.
+        const previousKeys = profileKeys.current;
+        profileKeys.current = new Set();
+        for (const id of previousKeys)
+          quotaSeq.current.set(id, (quotaSeq.current.get(id) ?? 0) + 1);
+        if (previousKeys.size)
+          setQuota((all) =>
+            Object.fromEntries(
+              Object.entries(all).filter(([key]) => !previousKeys.has(key)),
+            ),
+          );
         const result = await claudeAccountsApi.listDesktop();
         if (stale()) return;
+        profileKeys.current = new Set(
+          result.filter((p) => p.signedIn).map((p) => p.id),
+        );
         setDesktop(result);
         void readQuota(DEFAULT_DESKTOP_ID, false);
         for (const profile of result)
@@ -1222,7 +1243,7 @@ export function ClaudeAccountsCard({
                               ? "未登录"
                               : "尚未打开"}
                         </span>
-                        {quota[profile.id]?.plan ? (
+                        {profile.signedIn && quota[profile.id]?.plan ? (
                           <span className="claude-accounts-plan">
                             {quota[profile.id]?.plan}
                           </span>

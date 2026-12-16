@@ -1,3 +1,4 @@
+import { useManagedAuthAccountActions } from "./ManagedAuthAccountActions";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -93,10 +94,14 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
     isRemovingAccount,
     isSettingDefaultAccount,
     addAccount,
-    removeAccount,
-    setDefaultAccount,
+    removeAccountAsync,
+    authStatus,
+    isStatusError,
+    isLoadingStatus,
+    refetchStatus,
+    setDefaultAccountAsync,
     cancelAuth,
-    logout,
+    logoutAsync,
   } = useCodexOauth();
 
   const copyUserCode = async () => {
@@ -111,35 +116,60 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
     onAccountSelect?.(value === "none" ? null : value);
   };
 
-  const handleRemoveAccount = (accountId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    e.preventDefault();
-    removeAccount(accountId);
-    if (selectedAccountId === accountId) {
-      onAccountSelect?.(null);
-    }
-  };
+  const actions = useManagedAuthAccountActions({
+    removeAccountAsync,
+    setDefaultAccountAsync,
+    logoutAsync,
+    refreshStatus: async () => {
+      await refetchStatus({ throwOnError: true });
+    },
+    statusReadFailed: isStatusError,
+  });
+  const selectionNotListed =
+    Boolean(selectedAccountId) &&
+    !accounts.some((account) => account.id === selectedAccountId);
+  const missingSelection =
+    selectionNotListed &&
+    Boolean(authStatus) &&
+    !isLoadingStatus &&
+    !isStatusError;
+  const selectionLabel = missingSelection
+    ? t("managedAuth.unavailableBinding", "原绑定账号已不可用")
+    : t("managedAuth.unverifiedBinding", "原绑定账号待确认");
+  const accountActionPending =
+    actions.pending || isRemovingAccount || isSettingDefaultAccount;
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("codexOauth.authStatus", "认证状态")}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
-          {hasAnyAccount
-            ? t("codexOauth.accountCount", {
-                count: accounts.length,
-                defaultValue: `${accounts.length} 个账号`,
-              })
-            : t("codexOauth.notAuthenticated", "未认证")}
-        </Badge>
+        {isStatusError || isLoadingStatus || !authStatus ? (
+          <Badge variant="secondary">
+            {authStatus
+              ? t(
+                  "managedAuth.staleCount",
+                  "上次列表：{{total}} 个账号，状态待确认",
+                  { total: accounts.length },
+                )
+              : t("managedAuth.unknown", "账号状态待确认")}
+          </Badge>
+        ) : (
+          <Badge
+            variant={hasAnyAccount ? "default" : "secondary"}
+            className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
+          >
+            {hasAnyAccount
+              ? t("codexOauth.accountCount", {
+                  count: accounts.length,
+                  defaultValue: `${accounts.length} 个账号`,
+                })
+              : t("codexOauth.notAuthenticated", "未认证")}
+          </Badge>
+        )}
       </div>
 
-      {/* 账号选择器 */}
-      {hasAnyAccount && onAccountSelect && (
+      {(accounts.length > 0 || selectionNotListed) && onAccountSelect && (
         <div className="space-y-2">
           <Label className="text-sm text-muted-foreground">
             {t("codexOauth.selectAccount", "选择账号")}
@@ -148,7 +178,10 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
             value={selectedAccountId || "none"}
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
+            <SelectTrigger
+              aria-label={t("managedAuth.lineAccount", "此线路的账号")}
+              aria-invalid={missingSelection || undefined}
+            >
               <SelectValue
                 placeholder={t(
                   "codexOauth.selectAccountPlaceholder",
@@ -157,9 +190,14 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
               />
             </SelectTrigger>
             <SelectContent>
+              {selectionNotListed && selectedAccountId && (
+                <SelectItem value={selectedAccountId} disabled>
+                  {selectionLabel}
+                </SelectItem>
+              )}
               <SelectItem value="none">
                 <span className="text-muted-foreground">
-                  {t("codexOauth.useDefaultAccount", "使用默认账号")}
+                  {t("managedAuth.followGlobalDefault", "此线路跟随全局默认")}
                 </span>
               </SelectItem>
               {accounts.map((account) => (
@@ -171,7 +209,15 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                 </SelectItem>
               ))}
             </SelectContent>
-          </Select>
+          </Select>{" "}
+          {missingSelection && (
+            <p className="text-sm text-destructive" role="status">
+              {t(
+                "managedAuth.selectReplacement",
+                "请为此线路重新选择账号，或明确选择跟随全局默认后再保存。",
+              )}
+            </p>
+          )}
         </div>
       )}
 
@@ -212,9 +258,9 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                   <div className="flex items-center gap-2">
                     <User className="h-5 w-5 text-muted-foreground" />
                     <span className="text-sm font-medium">{account.login}</span>
-                    {defaultAccountId === account.id && (
+                    {!isStatusError && defaultAccountId === account.id && (
                       <Badge variant="secondary" className="text-xs">
-                        {t("codexOauth.defaultAccount", "默认")}
+                        {t("managedAuth.globalDefault", "全局默认")}
                       </Badge>
                     )}
                     {selectedAccountId === account.id && (
@@ -235,10 +281,10 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                         variant="ghost"
                         size="sm"
                         className="h-7 px-2 text-xs text-muted-foreground"
-                        onClick={() => setDefaultAccount(account.id)}
-                        disabled={isSettingDefaultAccount}
+                        onClick={() => actions.setDefault(account.id)}
+                        disabled={accountActionPending || isStatusError}
                       >
-                        {t("codexOauth.setAsDefault", "设为默认")}
+                        {t("managedAuth.setGlobalDefault", "设为全局默认")}
                       </Button>
                     )}
                     <Button
@@ -246,8 +292,18 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                      onClick={(e) => handleRemoveAccount(account.id, e)}
-                      disabled={isRemovingAccount}
+                      onClick={(e) =>
+                        actions.confirm(
+                          { id: account.id, name: account.login },
+                          e.currentTarget,
+                        )
+                      }
+                      disabled={accountActionPending}
+                      aria-label={t(
+                        "managedAuth.removeNamed",
+                        "移除账号 {{name}}",
+                        { name: account.login },
+                      )}
                       title={t("codexOauth.removeAccount", "移除账号")}
                     >
                       <X className="h-4 w-4" />
@@ -373,12 +429,14 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
         </div>
       )}
 
+      {actions.controls}
       {/* 注销所有账号 */}
       {hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"
-          onClick={logout}
+          onClick={(e) => actions.confirm("all", e.currentTarget)}
+          disabled={accountActionPending}
           className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />

@@ -190,6 +190,11 @@ export function QuotaStrip({
             {lastSuccess ? ` · 上次成功读取于 ${lastSuccess}` : null}
             {hasReadings ? " · 显示上次读取的数据" : null}
           </span>
+        ) : view?.status === "cached" && !hasReadings ? (
+          <span className="claude-quota-note">
+            缓存中没有额度窗口
+            {lastSuccess ? ` · 上次成功读取于 ${lastSuccess}` : null}
+          </span>
         ) : view && !hasReadings ? (
           <span className="claude-quota-note">读取成功，但未返回额度窗口</span>
         ) : view?.fetchedAt ? (

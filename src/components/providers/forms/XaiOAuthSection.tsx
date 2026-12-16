@@ -98,25 +98,37 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
     <div className={`space-y-4 ${className ?? ""}`}>
       <div className="flex items-center justify-between">
         <Label>{t("xaiOauth.authStatus", "xAI OAuth 认证")}</Label>
-        <Badge
-          variant={isAuthenticated ? "default" : "secondary"}
-          className={
-            isAuthenticated
-              ? "bg-green-500 hover:bg-green-600"
+        {isStatusError || isLoadingStatus || !authStatus ? (
+          <Badge variant="secondary">
+            {authStatus
+              ? t(
+                  "managedAuth.staleCount",
+                  "上次列表：{{total}} 个账号，状态待确认",
+                  { total: accounts.length },
+                )
+              : t("managedAuth.unknown", "账号状态待确认")}
+          </Badge>
+        ) : (
+          <Badge
+            variant={isAuthenticated ? "default" : "secondary"}
+            className={
+              isAuthenticated
+                ? "bg-green-500 hover:bg-green-600"
+                : hasAnyAccount
+                  ? "border-amber-500 text-amber-600"
+                  : ""
+            }
+          >
+            {isAuthenticated
+              ? t("xaiOauth.accountCount", {
+                  count: usableAccounts.length,
+                  defaultValue: `${usableAccounts.length} 个可用账号`,
+                })
               : hasAnyAccount
-                ? "border-amber-500 text-amber-600"
-                : ""
-          }
-        >
-          {isAuthenticated
-            ? t("xaiOauth.accountCount", {
-                count: usableAccounts.length,
-                defaultValue: `${usableAccounts.length} 个可用账号`,
-              })
-            : hasAnyAccount
-              ? t("xaiOauth.reauthRequired", "需要重新登录")
-              : t("xaiOauth.notAuthenticated", "未认证")}
-        </Badge>
+                ? t("xaiOauth.reauthRequired", "需要重新登录")
+                : t("xaiOauth.notAuthenticated", "未认证")}
+          </Badge>
+        )}
       </div>
 
       {(accounts.length > 0 || selectionNotListed) && onAccountSelect && (
@@ -251,6 +263,11 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
                         event.currentTarget,
                       )
                     }
+                    aria-label={t(
+                      "managedAuth.removeNamed",
+                      "移除账号 {{name}}",
+                      { name: account.login },
+                    )}
                     title={t("xaiOauth.removeAccount", "移除账号")}
                   >
                     <X className="h-4 w-4" />

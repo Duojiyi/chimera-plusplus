@@ -131,17 +131,29 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("copilot.authStatus", "GitHub Copilot 认证")}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
-          {hasAnyAccount
-            ? t("copilot.accountCount", {
-                count: accounts.length,
-                defaultValue: `${accounts.length} 个账号`,
-              })
-            : t("copilot.notAuthenticated", "未认证")}
-        </Badge>
+        {isStatusError || isLoadingStatus || !authStatus ? (
+          <Badge variant="secondary">
+            {authStatus
+              ? t(
+                  "managedAuth.staleCount",
+                  "上次列表：{{total}} 个账号，状态待确认",
+                  { total: accounts.length },
+                )
+              : t("managedAuth.unknown", "账号状态待确认")}
+          </Badge>
+        ) : (
+          <Badge
+            variant={hasAnyAccount ? "default" : "secondary"}
+            className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
+          >
+            {hasAnyAccount
+              ? t("copilot.accountCount", {
+                  count: accounts.length,
+                  defaultValue: `${accounts.length} 个账号`,
+                })
+              : t("copilot.notAuthenticated", "未认证")}
+          </Badge>
+        )}
       </div>
 
       {/* GitHub 部署类型选择 */}
@@ -295,11 +307,32 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
                     onClick={(event) =>
                       actions.confirm(
-                        { id: account.id, name: account.login },
+                        {
+                          id: account.id,
+                          name:
+                            account.github_domain &&
+                            account.github_domain !== "github.com"
+                              ? account.login +
+                                " (" +
+                                account.github_domain +
+                                ")"
+                              : account.login,
+                        },
                         event.currentTarget,
                       )
                     }
                     disabled={accountActionPending}
+                    aria-label={t(
+                      "managedAuth.removeNamed",
+                      "移除账号 {{name}}",
+                      {
+                        name:
+                          account.github_domain &&
+                          account.github_domain !== "github.com"
+                            ? account.login + " (" + account.github_domain + ")"
+                            : account.login,
+                      },
+                    )}
                     title={t("copilot.removeAccount", "移除账号")}
                   >
                     <X className="h-4 w-4" />
