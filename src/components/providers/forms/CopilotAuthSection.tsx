@@ -265,7 +265,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                 key={account.id}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
               >
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {renderAvatar(account)}
                   <span className="break-all text-sm font-medium">
                     {account.login}

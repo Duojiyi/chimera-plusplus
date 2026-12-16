@@ -444,10 +444,15 @@ export function ClaudeAccountsCard({
       });
     });
 
+  const displayAccountName = (name: string) =>
+    hideEmail && name.includes("@") ? maskEmail(name) : name;
+
   const openNameDialog = (dialog: NameDialog) => {
     setNameValue(
       dialog.kind === "rename"
-        ? dialog.name
+        ? hideEmail && dialog.name.includes("@")
+          ? ""
+          : dialog.name
         : dialog.kind === "note"
           ? dialog.note
           : "",
@@ -533,7 +538,7 @@ export function ClaudeAccountsCard({
         await claudeAccountsApi.deleteCode(target.id);
       else await claudeAccountsApi.deleteDesktop(target.id);
       setRemoving(null);
-      toast.success(`已删除「${target.name}」`);
+      toast.success(`已删除「${displayAccountName(target.name)}」`);
     });
   };
 
@@ -1393,7 +1398,11 @@ export function ClaudeAccountsCard({
                 ? "把 Claude Code 当前的登录加密保存到本机。名称可留空，默认使用登录邮箱。"
                 : nameDialog?.kind === "add-desktop"
                   ? "创建后会立即用这个账号的独立目录打开 Claude Desktop，在新窗口中登录即可。"
-                  : "只修改在 Chimera 中显示的名称。"}
+                  : nameDialog?.kind === "rename" &&
+                      hideEmail &&
+                      nameDialog.name.includes("@")
+                    ? "已隐藏原名称中的邮箱。输入新名称后才会更改。"
+                    : "只修改在 Chimera 中显示的名称。"}
           </DialogDescription>
           <form
             className="claude-accounts-form"
@@ -1485,11 +1494,11 @@ export function ClaudeAccountsCard({
       <ConfirmDialog
         isOpen={removing !== null}
         busy={busy?.startsWith("delete:") ?? false}
-        title={`删除「${removing?.name ?? ""}」？`}
+        title={`删除「${displayAccountName(removing?.name ?? "")}」？`}
         message={
           mode === "code" || removing?.vault
-            ? `只删除 Chimera 保存的这份登录${removing?.email ? `（${removing.email}）` : ""}。不会退出 Claude Code，不影响其他账号；它的并行会话目录和已保存的 Desktop 登录（包括暂存区里属于它的）也会一起删除，并行会话里的对话记录会移到保险库的 sessions-removed 文件夹里保留，绑定到它的目录会显示为失效。以后要再用这个账号需重新登录并保存。`
-            : `将删除「${removing?.name ?? ""}」在本机的 Claude Desktop 独立目录：登录状态、设置、MCP 配置与缓存。不影响系统默认的 Claude Desktop 和其他账号，也不会删除服务器上的对话。此操作不可撤销。`
+            ? `只删除 Chimera 保存的这份登录${removing?.email ? `（${hideEmail ? maskEmail(removing.email) : removing.email}）` : ""}。不会退出 Claude Code，不影响其他账号；它的并行会话目录和已保存的 Desktop 登录（包括暂存区里属于它的）也会一起删除，并行会话里的对话记录会移到保险库的 sessions-removed 文件夹里保留，绑定到它的目录会显示为失效。以后要再用这个账号需重新登录并保存。`
+            : `将删除「${displayAccountName(removing?.name ?? "")}」在本机的 Claude Desktop 独立目录：登录状态、设置、MCP 配置与缓存。不影响系统默认的 Claude Desktop 和其他账号，也不会删除服务器上的对话。此操作不可撤销。`
         }
         confirmText="确认删除"
         cancelText="取消"

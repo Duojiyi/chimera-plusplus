@@ -421,6 +421,35 @@ describe("ClaudeAccountsCard · Claude Code", () => {
     await waitFor(() => expect(api.deleteCode).toHaveBeenCalledWith("me"));
   });
 
+  it("keeps saved-account actions and deletion copy masked in privacy mode", async () => {
+    api.listCode.mockResolvedValue({
+      ...accounts,
+      accounts: accounts.accounts.map((account) =>
+        account.id === "me"
+          ? { ...account, name: "sensitive@example.com" }
+          : account,
+      ),
+    });
+    api.deleteCode.mockResolvedValue();
+    render(<ClaudeAccountsCard mode="code" />);
+    await screen.findByRole("button", {
+      name: "sensitive@example.com 的更多操作",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    expect(
+      screen.queryByRole("button", { name: /sensitive@example.com/ }),
+    ).toBeNull();
+    await pickFromMenu("se***@example.com 的更多操作", /^删除$/);
+    const dialog = await screen.findByRole("dialog", {
+      name: "删除「se***@example.com」？",
+    });
+    expect(dialog).toHaveTextContent("me***@example.com");
+    expect(dialog).not.toHaveTextContent("me@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(api.deleteCode).toHaveBeenCalledWith("me"));
+    expect(toast.success).toHaveBeenCalledWith("已删除「se***@example.com」");
+  });
+
   it("saves the live login first before guiding a new sign-in", async () => {
     api.listCode.mockResolvedValue({
       ...structuredClone(accounts),
@@ -869,6 +898,18 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     expect(
       await within(list).findByText("secondary@example.com"),
     ).toBeVisible();
+    api.renameDesktop.mockResolvedValue();
+    api.deleteDesktop.mockResolvedValue();
+    fireEvent.click(
+      within(list).getByRole("button", {
+        name: "重命名 independent@example.com",
+      }),
+    );
+    let dialog = await screen.findByRole("dialog", { name: "重命名账号" });
+    expect(
+      within(dialog).getByRole("textbox", { name: "账号名称" }),
+    ).toHaveValue("independent@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
     expect(within(list).queryByText("secondary@example.com")).toBeNull();
     expect(within(list).queryByText("independent@example.com")).toBeNull();
@@ -877,6 +918,31 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
         name: "删除 independent@example.com",
       }),
     ).toBeNull();
+    fireEvent.click(
+      within(list).getByRole("button", { name: "重命名 in***@example.com" }),
+    );
+    dialog = await screen.findByRole("dialog", { name: "重命名账号" });
+    const name = within(dialog).getByRole("textbox", { name: "账号名称" });
+    expect(name).toHaveValue("");
+    expect(dialog).not.toHaveTextContent("independent@example.com");
+    expect(within(dialog).getByRole("button", { name: "确定" })).toBeDisabled();
+    fireEvent.change(name, { target: { value: "新名称" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "确定" }));
+    await waitFor(() =>
+      expect(api.renameDesktop).toHaveBeenCalledWith("p1", "新名称"),
+    );
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(toast.success).toHaveBeenCalledWith("已重命名");
+    fireEvent.click(
+      within(list).getByRole("button", { name: "删除 in***@example.com" }),
+    );
+    dialog = await screen.findByRole("dialog", {
+      name: "删除「in***@example.com」？",
+    });
+    expect(dialog).not.toHaveTextContent("independent@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(api.deleteDesktop).toHaveBeenCalledWith("p1"));
+    expect(toast.success).toHaveBeenCalledWith("已删除「in***@example.com」");
     fireEvent.click(screen.getByRole("button", { name: "列表视图" }));
     expect(list).toHaveClass("claude-accounts-list");
   });

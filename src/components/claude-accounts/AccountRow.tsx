@@ -169,7 +169,7 @@ export function AccountRow({
         <button
           type="button"
           className="claude-account-grip"
-          aria-label={`移动 ${account.name}：拖动，或按上下方向键`}
+          aria-label={`移动 ${shownName}：拖动，或按上下方向键`}
           title="拖动排序，或按上下方向键"
           disabled={disabled}
           onKeyDown={gripKey}
@@ -252,7 +252,7 @@ export function AccountRow({
     <QuotaStrip
       state={quota}
       now={now}
-      label={account.name}
+      label={shownName}
       remaining={Boolean(desktop)}
       statusText={desktop ? DESKTOP_STATUS_TEXT : undefined}
       onRefresh={onRefresh}
@@ -276,7 +276,7 @@ export function AccountRow({
             ? `claude-relogin-${account.id}`
             : undefined
         }
-        aria-label={`切换到此账号 ${account.name}`}
+        aria-label={`切换到此账号 ${shownName}`}
         onClick={onSwitch}
       >
         {busy === `switch:${account.id}` ? (
@@ -295,7 +295,7 @@ export function AccountRow({
         variant="ghost"
         disabled={disabled}
         title="并行打开：在新终端里用这个账号运行 claude，不影响当前登录"
-        aria-label={`并行打开 ${account.name}`}
+        aria-label={`并行打开 ${shownName}`}
         onClick={onOpenSession}
       >
         {busy === `session:${account.id}` ? (
@@ -322,7 +322,7 @@ export function AccountRow({
             size="sm"
             variant="default"
             disabled={disabled}
-            aria-label={`切换到此账号 ${account.name}`}
+            aria-label={`切换到此账号 ${shownName}`}
             aria-busy={busy === `desktop:${account.id}`}
             onClick={onSwitchDesktop}
           >
@@ -339,7 +339,7 @@ export function AccountRow({
             variant="outline"
             disabled={disabled}
             onClick={onOpenDesktop}
-            aria-label={"打开 Desktop " + account.name}
+            aria-label={"打开 Desktop " + shownName}
           >
             {desktopIcon}打开 Desktop
           </Button>
@@ -350,7 +350,7 @@ export function AccountRow({
           variant="outline"
           disabled={disabled}
           title="把默认 Claude Desktop 现在的登录保存下来，以后可以切换回来"
-          aria-label={`保存 Desktop 登录 ${account.name}`}
+          aria-label={`保存 Desktop 登录 ${shownName}`}
           onClick={onSaveDesktop}
         >
           {desktopIcon}
@@ -362,7 +362,7 @@ export function AccountRow({
           variant="outline"
           disabled={disabled}
           title="让默认 Claude Desktop 回到登录页，原来的登录先保存起来，不会被退出"
-          aria-label={`用此账号登录 Desktop ${account.name}`}
+          aria-label={`用此账号登录 Desktop ${shownName}`}
           onClick={onPrepareDesktop}
         >
           {desktopIcon}
@@ -378,7 +378,7 @@ export function AccountRow({
           size="icon"
           variant="ghost"
           disabled={disabled}
-          aria-label={`${account.name} 的更多操作`}
+          aria-label={`${shownName} 的更多操作`}
           title="更多操作"
         >
           <Ellipsis size={16} aria-hidden="true" />
