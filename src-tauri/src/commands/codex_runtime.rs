@@ -2441,7 +2441,7 @@ fn install_runtime_release_with_observer(
     let started = Instant::now();
     let cached = match std::fs::symlink_metadata(&package_path) {
         Ok(meta) if meta.is_file() => {
-            if verify_staged_runtime_package(plan, &package_path).is_ok() {
+            if verify_staged_runtime_package_with_timing(plan, &package_path, true).is_ok() {
                 on_progress(plan.size_bytes);
                 true
             } else {
@@ -2463,6 +2463,7 @@ fn install_runtime_release_with_observer(
             plan.size_bytes,
             crate::services::bounded_download::DownloadOptions {
                 resume_verified_package: true,
+                log_phase_timings: true,
                 ..Default::default()
             },
             on_progress,
@@ -2473,7 +2474,7 @@ fn install_runtime_release_with_observer(
                 crate::proxy::http_client::describe_network_mode()
             )
         })?;
-        if let Err(error) = verify_staged_runtime_package(plan, &package_path) {
+        if let Err(error) = verify_staged_runtime_package_with_timing(plan, &package_path, false) {
             // Corrupt prefixes or inconsistent server responses cannot enter
             // the validated cache. The next attempt starts from byte zero.
             let _ = std::fs::remove_file(&package_path);
@@ -2535,14 +2536,37 @@ fn install_runtime_release_with_observer(
             }
             return Err("Codex MSIX 安装完成但启动健康检查未通过；为避免无程序包标识符错误，未回退到免安装版。请在“Codex 管理”中运行诊断或由管理员修复 MSIX。".to_string());
         }
+        let staging_started = Instant::now();
+        let mut reached_swap_boundary = false;
+        let mut timed_observer = |boundary: codex_win_engine::PortableBoundary| {
+            if matches!(
+                &boundary,
+                codex_win_engine::PortableBoundary::BeforeMoveOld { .. }
+            ) {
+                reached_swap_boundary = true;
+                // Includes extraction and the engine's other staging work;
+                // the pinned engine has no extraction-only callback.
+                log::debug!(
+                    "[codex-install] portable_staging_including_unpack_ms={}",
+                    staging_started.elapsed().as_millis(),
+                );
+            }
+            observer(boundary)
+        };
         let report = codex_win_engine::install_portable_from_msix_with_observer(
             &package_path,
             portable_root,
             true,
             false,
-            observer,
-        )
-        .map_err(|error| {
+            &mut timed_observer,
+        );
+        if !reached_swap_boundary {
+            log::debug!(
+                "[codex-install] portable_staging_including_unpack_ms=unknown before_swap_elapsed_ms={}",
+                staging_started.elapsed().as_millis(),
+            );
+        }
+        let report = report.map_err(|error| {
             let raw = error.to_string();
             log::warn!("安装 Codex 免安装版失败：{raw}");
             format!("安装 Codex 免安装版失败：{}", engine_error_message(&raw))
@@ -2563,6 +2587,21 @@ fn install_runtime_release_with_observer(
         mode_label(install_mode),
         result.is_ok(),
         install_started.elapsed().as_millis()
+    );
+    result
+}
+
+fn verify_staged_runtime_package_with_timing(
+    plan: &WindowsReleasePlan,
+    package_path: &Path,
+    from_cache: bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let result = verify_staged_runtime_package(plan, package_path);
+    log::debug!(
+        "[codex-install] verify_package from_cache={from_cache} success={} elapsed_ms={}",
+        result.is_ok(),
+        started.elapsed().as_millis()
     );
     result
 }
