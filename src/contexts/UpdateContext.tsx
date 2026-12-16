@@ -295,8 +295,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setIsStaging(false);
       return;
     }
-    if (stageAttemptedRef.current === version || isInstallingRef.current)
-      return;
+    if (stageAttemptedRef.current === version) return;
 
     stageAttemptedRef.current = version;
     const seq = ++stageSeqRef.current;
@@ -304,17 +303,16 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     setIsStaging(true);
     setDownloadProgress(null);
     stagingTask.current = observeTransfer(
-      version,
       (progress) => {
         if (!cancelled && mountedRef.current && stageSeqRef.current === seq)
           setDownloadProgress(progress);
       },
-      (attempt) => settingsApi.stageUpdateDownload(attempt),
+      (attempt) => settingsApi.stageUpdateDownload(attempt, version),
     )
       .then((staged) => {
         if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
           return;
-        setStagedVersion(staged);
+        setStagedVersion(staged === version ? staged : null);
       })
       .catch((err) => {
         if (cancelled || !mountedRef.current || stageSeqRef.current !== seq)
@@ -355,6 +353,8 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         return "opened_releases";
       }
 
+      const requestedVersion = updateInfo?.availableVersion;
+      if (!requestedVersion) return "unavailable";
       setIsInstalling(true);
       setError(null);
       setErrorOperation(null);
@@ -365,11 +365,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       if (!mountedRef.current) return "unavailable";
       setDownloadProgress(null);
       const installed = await observeTransfer(
-        updateInfo?.availableVersion,
         (progress) => {
           if (mountedRef.current) setDownloadProgress(progress);
         },
-        (attempt) => settingsApi.installUpdateAndRestart(attempt),
+        (attempt) =>
+          settingsApi.installUpdateAndRestart(attempt, requestedVersion),
       );
       if (!installed) {
         setHasUpdate(false);
@@ -381,6 +381,12 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       }
       return "started";
     } catch (err) {
+      if (extractErrorMessage(err) === "app-update-version-changed") {
+        setDownloadProgress(null);
+        setStagedVersion(null);
+        await checkUpdate();
+        return "unavailable";
+      }
       console.error("安装应用更新失败:", err);
       setError(extractErrorMessage(err) || "应用更新失败");
       setErrorOperation("install");

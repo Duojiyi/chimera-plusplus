@@ -108,12 +108,12 @@ describe("UpdateProvider periodic checks", () => {
       });
     act(() => {
       send({ attempt: "older" });
-      send({ version: "other" });
     });
     expect(update.downloadProgress).toBeNull();
     act(() => {
-      send({});
-      send({ downloaded: 25 });
+      send({ version: "3.0.1" });
+      send({ version: "3.0.1", downloaded: 25 });
+      send({ version: "3.0.2", downloaded: 80 });
     });
     expect(update.downloadProgress?.downloaded).toBe(40);
     expect(progressPercent(update.downloadProgress)).toBeNull();
@@ -122,7 +122,7 @@ describe("UpdateProvider periodic checks", () => {
       done = update.installUpdate();
     });
     expect(settingsApi.installUpdateAndRestart).not.toHaveBeenCalled();
-    act(() => send({ downloaded: 100, total: 100 }));
+    act(() => send({ version: "3.0.1", downloaded: 100, total: 100 }));
     expect(progressPercent(update.downloadProgress)).toBe(99);
     const late = deliver;
     await act(async () => {
@@ -143,6 +143,39 @@ describe("UpdateProvider periodic checks", () => {
       }),
     );
     expect(update.downloadProgress).toBeNull();
+  });
+
+  it("refreshes version after native mismatch without resubmitting install", async () => {
+    const install = vi.mocked(settingsApi.installUpdateAndRestart);
+    install.mockClear();
+    install.mockRejectedValueOnce("app-update-version-changed");
+    checkForUpdateMock
+      .mockResolvedValueOnce({
+        status: "available",
+        info: { availableVersion: "3.0.0" },
+      })
+      .mockResolvedValueOnce({
+        status: "available",
+        info: { availableVersion: "3.0.1" },
+      });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(update.stagedVersion).toBeNull();
+    await act(async () => {
+      await expect(update.installUpdate()).resolves.toBe("unavailable");
+    });
+    expect(install).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      "3.0.0",
+    );
+    expect(update.updateInfo?.availableVersion).toBe("3.0.1");
+    expect(update.stagedVersion).toBeNull();
   });
 
   it("says once that an installed update waits for a Windows restart", async () => {

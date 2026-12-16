@@ -686,6 +686,7 @@ pub async fn stage_update_download(
     app: AppHandle,
     staged: tauri::State<'_, StagedUpdateState>,
     attempt: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<Option<String>, String> {
     if !crate::product_policy::app_update_channel_configured() {
         return Ok(None);
@@ -702,6 +703,12 @@ pub async fn stage_update_download(
         *staged.0.lock().await = StagedUpdate::default();
         return Ok(None);
     };
+    if expected_version
+        .as_deref()
+        .is_some_and(|expected| expected != update.version)
+    {
+        return Err("app-update-version-changed".to_string());
+    }
     update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
 
     // future 是惰性的：版本已暂存时 stage_update_bytes 直接返回，不会开始下载。
@@ -734,6 +741,7 @@ pub async fn install_update_and_restart(
     app: AppHandle,
     staged: tauri::State<'_, StagedUpdateState>,
     attempt: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<bool, String> {
     // 便携版（绿色版）没有 updater 安装器，直接安装会把正在运行的可执行
     // 文件替换掉。这里在后端兜底拒绝，前端再负责把用户引导到发布页。
@@ -753,6 +761,12 @@ pub async fn install_update_and_restart(
     else {
         return Ok(false);
     };
+    if expected_version
+        .as_deref()
+        .is_some_and(|expected| expected != update.version)
+    {
+        return Err("app-update-version-changed".to_string());
+    }
     update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
 
     // 复用后台暂存的字节（如果版本对得上）。持锁等待意味着：若暂存正在进行，

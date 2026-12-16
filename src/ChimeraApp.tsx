@@ -4418,9 +4418,13 @@ export function NewProvidersView({
               {isInstalling
                 ? downloadProgress?.phase === "preparing"
                   ? "正在准备安装，完成后应用将自动重启。"
-                  : progressPercent(downloadProgress) !== null
-                    ? `正在下载 ${progressPercent(downloadProgress)}%，完成后将自动安装并重启。`
-                    : "正在准备更新，完成后将自动安装并重启。"
+                  : isStaging
+                    ? "正在完成后台下载，完成后自动安装并重启。"
+                    : progressPercent(downloadProgress) !== null
+                      ? `正在下载 ${progressPercent(downloadProgress)}%，完成后将自动安装并重启。`
+                      : downloadProgress?.phase === "transfer"
+                        ? "正在下载更新包，完成后将自动安装并重启。"
+                        : "正在准备更新，完成后将自动安装并重启。"
                 : isStaging
                   ? "正在后台下载更新包，可在设置中查看进度。"
                   : stagedVersion === updateInfo.availableVersion

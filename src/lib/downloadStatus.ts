@@ -11,13 +11,13 @@ export interface DownloadStatus {
 let serial = 0;
 
 export async function observeTransfer<T>(
-  version: string | undefined,
   accept: (status: DownloadStatus) => void,
   start: (attempt: string) => Promise<T>,
 ): Promise<T> {
   const attempt = `${Date.now()}-${++serial}`;
   let active = true;
   let received = -1;
+  let version: string | undefined;
   let stop: (() => void) | undefined;
   try {
     // Failure to subscribe must not prevent a signed upgrade.
@@ -28,12 +28,16 @@ export async function observeTransfer<T>(
           if (
             !active ||
             payload.attempt !== attempt ||
-            payload.version !== version ||
+            typeof payload.version !== "string" ||
+            !payload.version ||
+            (version !== undefined && payload.version !== version) ||
+            (payload.phase !== "transfer" && payload.phase !== "preparing") ||
             payload.downloaded < received ||
             !Number.isSafeInteger(payload.downloaded) ||
             payload.downloaded < 0
           )
             return;
+          version = payload.version;
           received = payload.downloaded;
           if (payload.phase === "preparing") active = false;
           accept(payload);

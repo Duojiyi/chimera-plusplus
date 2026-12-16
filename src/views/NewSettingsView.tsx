@@ -570,7 +570,9 @@ export function NewSettingsView({
       : appUpdatePercent === null
         ? finishingBackgroundDownload
           ? "后台下载中"
-          : "准备中"
+          : appUpdateProgress?.phase === "transfer"
+            ? "下载中"
+            : "准备中"
         : appUpdatePercent >= 100
           ? "准备安装"
           : `${appUpdatePercent}%`;
