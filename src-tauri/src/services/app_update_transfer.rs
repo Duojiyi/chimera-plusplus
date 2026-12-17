@@ -35,12 +35,14 @@ impl Cache {
             return Ok(None);
         }
         let dir = root.join("self-update-v1");
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         match builder.create(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Ok(None),
             _ => {}
@@ -160,7 +162,7 @@ fn response_key(url: &Url) -> String {
     )
 }
 
-fn header<'a>(response: &'a Response, name: h::HeaderName) -> Option<&'a str> {
+fn header(response: &Response, name: h::HeaderName) -> Option<&str> {
     let values = response.headers().get_all(name);
     let mut values = values.iter();
     let first = values.next()?.to_str().ok()?;
