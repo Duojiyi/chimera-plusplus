@@ -175,7 +175,7 @@ describe("providers update banner", () => {
     ).toBeInTheDocument();
   });
 
-  it("disables the action and shows progress while installing", () => {
+  it("disables both actions and shows progress while installing", () => {
     useUpdateMock.mockReturnValue({
       hasUpdate: true,
       isDismissed: false,
@@ -188,6 +188,7 @@ describe("providers update banner", () => {
 
     renderView();
 
+    expect(screen.getByRole("button", { name: /稍后/ })).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent("正在下载 60%");
     expect(screen.getByRole("button", { name: /正在更新…/ })).toBeDisabled();
   });

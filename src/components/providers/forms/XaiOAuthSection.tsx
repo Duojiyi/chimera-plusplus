@@ -22,6 +22,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useManagedAuthAccountActions } from "./ManagedAuthAccountActions";
 import { copyText } from "@/lib/clipboard";
 import { isSafeHttpUrl, openSafeExternalUrl } from "@/lib/schemas/provider";
 import { useXaiOauth } from "./hooks/useXaiOauth";
@@ -50,13 +51,39 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
     isPolling,
     isAddingAccount,
     isRemovingAccount,
+    isLoadingStatus,
+    isStatusError,
+    authStatus,
     isSettingDefaultAccount,
     addAccount,
-    removeAccount,
-    setDefaultAccount,
+    removeAccountAsync,
+    setDefaultAccountAsync,
     cancelAuth,
-    logout,
+    logoutAsync,
+    refetchStatus,
   } = useXaiOauth();
+  const actions = useManagedAuthAccountActions({
+    removeAccountAsync,
+    setDefaultAccountAsync,
+    logoutAsync,
+    refreshStatus: async () => {
+      await refetchStatus({ throwOnError: true });
+    },
+    statusReadFailed: isStatusError,
+  });
+  const selectionNotListed =
+    Boolean(selectedAccountId) &&
+    !accounts.some((account) => account.id === selectedAccountId);
+  const missingSelection =
+    selectionNotListed &&
+    Boolean(authStatus) &&
+    !isLoadingStatus &&
+    !isStatusError;
+  const selectionLabel = missingSelection
+    ? t("managedAuth.unavailableBinding", "原绑定账号已不可用")
+    : t("managedAuth.unverifiedBinding", "原绑定账号待确认");
+  const accountActionPending =
+    actions.pending || isRemovingAccount || isSettingDefaultAccount;
 
   const usableAccounts = accounts.filter((account) => !account.requires_reauth);
 
@@ -67,39 +94,44 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
     setTimeout(() => setCopied(false), 2_000);
   };
 
-  const remove = (accountId: string, event: React.MouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    removeAccount(accountId);
-    if (selectedAccountId === accountId) onAccountSelect?.(null);
-  };
-
   return (
     <div className={`space-y-4 ${className ?? ""}`}>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/30 px-3 py-2">
         <Label>{t("xaiOauth.authStatus", "xAI OAuth 认证")}</Label>
-        <Badge
-          variant={isAuthenticated ? "default" : "secondary"}
-          className={
-            isAuthenticated
-              ? "bg-green-500 hover:bg-green-600"
+        {isStatusError || isLoadingStatus || !authStatus ? (
+          <Badge variant="secondary">
+            {authStatus
+              ? t(
+                  "managedAuth.staleCount",
+                  "上次列表：{{total}} 个账号，状态待确认",
+                  { total: accounts.length },
+                )
+              : t("managedAuth.unknown", "账号状态待确认")}
+          </Badge>
+        ) : (
+          <Badge
+            variant={isAuthenticated ? "default" : "secondary"}
+            className={
+              isAuthenticated
+                ? "bg-green-500 hover:bg-green-600"
+                : hasAnyAccount
+                  ? "border-amber-500 text-amber-600"
+                  : ""
+            }
+          >
+            {isAuthenticated
+              ? t("xaiOauth.accountCount", {
+                  count: usableAccounts.length,
+                  defaultValue: `${usableAccounts.length} 个可用账号`,
+                })
               : hasAnyAccount
-                ? "border-amber-500 text-amber-600"
-                : ""
-          }
-        >
-          {isAuthenticated
-            ? t("xaiOauth.accountCount", {
-                count: usableAccounts.length,
-                defaultValue: `${usableAccounts.length} 个可用账号`,
-              })
-            : hasAnyAccount
-              ? t("xaiOauth.reauthRequired", "需要重新登录")
-              : t("xaiOauth.notAuthenticated", "未认证")}
-        </Badge>
+                ? t("xaiOauth.reauthRequired", "需要重新登录")
+                : t("xaiOauth.notAuthenticated", "未认证")}
+          </Badge>
+        )}
       </div>
 
-      {accounts.length > 0 && onAccountSelect && (
+      {(accounts.length > 0 || selectionNotListed) && onAccountSelect && (
         <div className="space-y-2">
           <Label className="text-sm text-muted-foreground">
             {t("xaiOauth.selectAccount", "选择账号")}
@@ -110,7 +142,10 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
               onAccountSelect(value === "none" ? null : value)
             }
           >
-            <SelectTrigger>
+            <SelectTrigger
+              aria-label={t("managedAuth.lineAccount", "此线路的账号")}
+              aria-invalid={missingSelection || undefined}
+            >
               <SelectValue
                 placeholder={t(
                   "xaiOauth.selectAccountPlaceholder",
@@ -119,8 +154,13 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
               />
             </SelectTrigger>
             <SelectContent>
+              {selectionNotListed && selectedAccountId && (
+                <SelectItem value={selectedAccountId} disabled>
+                  {selectionLabel}
+                </SelectItem>
+              )}
               <SelectItem value="none">
-                {t("xaiOauth.useDefaultAccount", "使用默认账号")}
+                {t("managedAuth.followGlobalDefault", "此线路跟随全局默认")}
               </SelectItem>
               {accounts.map((account) => (
                 <SelectItem
@@ -145,6 +185,14 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
               ))}
             </SelectContent>
           </Select>
+          {missingSelection && (
+            <p className="text-sm text-destructive" role="status">
+              {t(
+                "managedAuth.selectReplacement",
+                "请为此线路重新选择账号，或明确选择跟随全局默认后再保存。",
+              )}
+            </p>
+          )}
         </div>
       )}
 
@@ -157,20 +205,27 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
             {accounts.map((account) => (
               <div
                 key={account.id}
-                className="flex items-center justify-between rounded-md border bg-muted/30 p-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"
               >
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   {account.requires_reauth ? (
                     <AlertTriangle className="h-5 w-5 shrink-0 text-amber-500" />
                   ) : (
                     <User className="h-5 w-5 shrink-0 text-muted-foreground" />
                   )}
-                  <span className="truncate text-sm font-medium">
+                  <span className="break-all text-sm font-medium">
                     {account.login}
                   </span>
-                  {defaultAccountId === account.id && (
-                    <Badge variant="secondary" className="text-xs">
-                      {t("xaiOauth.defaultAccount", "默认")}
+                  {!isStatusError &&
+                    !accountActionPending &&
+                    defaultAccountId === account.id && (
+                      <Badge variant="secondary" className="text-xs">
+                        {t("managedAuth.globalDefault", "全局默认")}
+                      </Badge>
+                    )}
+                  {selectedAccountId === account.id && (
+                    <Badge variant="outline" className="text-xs">
+                      {t("managedAuth.lineSelection", "此线路已选择")}
                     </Badge>
                   )}
                   {account.requires_reauth && (
@@ -190,10 +245,10 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
                         variant="ghost"
                         size="sm"
                         className="h-7 px-2 text-xs"
-                        disabled={isSettingDefaultAccount}
-                        onClick={() => setDefaultAccount(account.id)}
+                        disabled={accountActionPending || isStatusError}
+                        onClick={() => actions.setDefault(account.id)}
                       >
-                        {t("xaiOauth.setAsDefault", "设为默认")}
+                        {t("managedAuth.setGlobalDefault", "设为全局默认")}
                       </Button>
                     )}
                   <Button
@@ -201,8 +256,18 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    disabled={isRemovingAccount}
-                    onClick={(event) => remove(account.id, event)}
+                    disabled={accountActionPending}
+                    onClick={(event) =>
+                      actions.confirm(
+                        { id: account.id, name: account.login },
+                        event.currentTarget,
+                      )
+                    }
+                    aria-label={t(
+                      "managedAuth.removeNamed",
+                      "移除账号 {{name}}",
+                      { name: account.login },
+                    )}
                     title={t("xaiOauth.removeAccount", "移除账号")}
                   >
                     <X className="h-4 w-4" />
@@ -312,12 +377,14 @@ export const XaiOAuthSection: React.FC<XaiOAuthSectionProps> = ({
         </div>
       )}
 
+      {actions.controls}
       {hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"
           className="w-full text-red-500 hover:text-red-600"
-          onClick={logout}
+          disabled={accountActionPending}
+          onClick={(event) => actions.confirm("all", event.currentTarget)}
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("xaiOauth.logoutAll", "移除所有 xAI 账号")}

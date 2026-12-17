@@ -95,27 +95,30 @@ function swapMessage(
   target: DesktopSwapTarget,
   outcome: ClaudeDesktopSwapOutcome,
   nameOf: (id: string) => string,
+  displayAccountName: (name: string) => string,
 ) {
   const notes: string[] = [];
   if (outcome.restarted) notes.push("Claude Desktop 已重新打开。");
   else if (outcome.wasRunning)
     notes.push("Claude Desktop 已被关闭，没能自动重新打开，请手动打开。");
   if (outcome.savedOutgoingFor)
-    notes.push(`原来的登录已保存到「${nameOf(outcome.savedOutgoingFor)}」。`);
+    notes.push(
+      `原来的登录已保存到「${displayAccountName(nameOf(outcome.savedOutgoingFor))}」。`,
+    );
   if (outcome.stashedOutgoing)
     notes.push(
       "原来的登录不属于已保存的账号，已暂存在保险库的 desktop-auth/.stash 里（保留最近 5 份，目前只能手动取回）。",
     );
   if (target.kind === "prepare")
     notes.unshift(
-      `在里面登录「${target.account.name}」，再回到这里点这一行的「保存 Desktop 登录」。`,
+      `在里面登录「${displayAccountName(target.account.name)}」，再回到这里点这一行的「保存 Desktop 登录」。`,
     );
   toast.success(
     target.kind === "switch"
-      ? `默认 Claude Desktop 已切换到「${target.account.name}」`
+      ? `默认 Claude Desktop 已切换到「${displayAccountName(target.account.name)}」`
       : target.kind === "prepare"
         ? "默认 Claude Desktop 已回到登录页"
-        : `已保存默认 Claude Desktop 的登录，属于「${target.account.name}」`,
+        : `已保存默认 Claude Desktop 的登录，属于「${displayAccountName(target.account.name)}」`,
     {
       description: notes.join("") || undefined,
       // Read it through: some of these say where a login went.
@@ -164,6 +167,8 @@ export function ClaudeAccountsCard({
     "chimera.claude.accounts.hideEmail",
     false,
   );
+  const hideEmailRef = useRef(hideEmail);
+  hideEmailRef.current = hideEmail;
   const [refreshingAll, setRefreshingAll] = useState(false);
   const mounted = useRef(true);
   const pending = useRef(false);
@@ -172,6 +177,7 @@ export function ClaudeAccountsCard({
   /** Monotonic sequence for listCode() calls so out-of-order parallel refreshes cannot revert state. */
   const codeRefreshSeq = useRef(0);
   const quotaSeq = useRef<Map<string, number>>(new Map());
+  const profileKeys = useRef(new Set<string>());
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const codeRef = useRef(code);
@@ -194,7 +200,13 @@ export function ClaudeAccountsCard({
       const key = vault && requestMode === "desktop" ? `vault:${id}` : id;
       const seq = (quotaSeq.current.get(key) ?? 0) + 1;
       quotaSeq.current.set(key, seq);
-      setQuota((all) => ({ ...all, [key]: { ...all[key], loading: true } }));
+      const independent =
+        requestMode === "desktop" && !vault && id !== DEFAULT_DESKTOP_ID;
+      if (independent && !profileKeys.current.has(key)) return;
+      setQuota((all) => ({
+        ...all,
+        [key]: { ...(independent ? {} : all[key]), loading: true },
+      }));
       const isCurrent = () =>
         mounted.current &&
         modeRef.current === requestMode &&
@@ -275,14 +287,17 @@ export function ClaudeAccountsCard({
           setQuota((all) => ({
             ...all,
             [key]: {
-              view: all[key]?.view
-                ? { ...all[key].view!, status: "unavailable" }
-                : {
-                    status: "unavailable",
-                    windows: [],
-                    extraUsage: null,
-                    fetchedAt: null,
-                  },
+              // Without Desktop's verified UUID response a stored view
+              // cannot be assumed to belong to the current profile login.
+              view:
+                requestMode === "code" && all[key]?.view
+                  ? { ...all[key].view!, status: "unavailable" }
+                  : {
+                      status: "unavailable",
+                      windows: [],
+                      extraUsage: null,
+                      fetchedAt: null,
+                    },
               loading: false,
             },
           }));
@@ -339,8 +354,22 @@ export function ClaudeAccountsCard({
         }
         if (result.supported) readQuotas(result.accounts, false);
       } else {
+        // Profile IDs outlive the login. Invalidate previous reads before awaiting a new list.
+        const previousKeys = profileKeys.current;
+        profileKeys.current = new Set();
+        for (const id of previousKeys)
+          quotaSeq.current.set(id, (quotaSeq.current.get(id) ?? 0) + 1);
+        if (previousKeys.size)
+          setQuota((all) =>
+            Object.fromEntries(
+              Object.entries(all).filter(([key]) => !previousKeys.has(key)),
+            ),
+          );
         const result = await claudeAccountsApi.listDesktop();
         if (stale()) return;
+        profileKeys.current = new Set(
+          result.filter((p) => p.signedIn).map((p) => p.id),
+        );
         setDesktop(result);
         void readQuota(DEFAULT_DESKTOP_ID, false);
         for (const profile of result)
@@ -410,20 +439,25 @@ export function ClaudeAccountsCard({
       }
       setRunningSwitch(null);
       if (outcome.status === "already_current") {
-        toast.success(`「${account.name}」已经是当前账号`);
+        toast.success(`「${displayAccountName(account.name)}」已经是当前账号`);
         return;
       }
-      toast.success(`已切换到「${account.name}」`, {
+      toast.success(`已切换到「${displayAccountName(account.name)}」`, {
         description: outcome.autoSavedId
           ? "原来的登录还没保存，已自动保存为新账号。新开的 Claude Code 会话将使用新账号，会话记录不受影响。"
           : "新开的 Claude Code 会话将使用新账号，会话记录不受影响。",
       });
     });
 
+  const displayAccountName = (name: string) =>
+    hideEmailRef.current && name.includes("@") ? maskEmail(name) : name;
+
   const openNameDialog = (dialog: NameDialog) => {
     setNameValue(
       dialog.kind === "rename"
-        ? dialog.name
+        ? hideEmail && dialog.name.includes("@")
+          ? ""
+          : dialog.name
         : dialog.kind === "note"
           ? dialog.note
           : "",
@@ -448,20 +482,26 @@ export function ClaudeAccountsCard({
       } else if (dialog.kind === "save-code") {
         const saved = await claudeAccountsApi.saveCurrentCode(name);
         if (dialog.afterLoginFrom && saved.id === dialog.afterLoginFrom) {
-          toast.warning(`仍是「${saved.name}」，未检测到新的登录`, {
-            description: "请确认已在 Claude Code 中用 /login 登录新账号。",
-          });
+          toast.warning(
+            `仍是「${displayAccountName(saved.name)}」，未检测到新的登录`,
+            {
+              description: "请确认已在 Claude Code 中用 /login 登录新账号。",
+            },
+          );
         } else {
-          toast.success(`已保存为「${saved.name}」`);
+          toast.success(`已保存为「${displayAccountName(saved.name)}」`);
         }
       } else {
         const profile = await claudeAccountsApi.createDesktop(name);
         // The profile exists now: close the dialog before launching so a
         // failed launch cannot lead to a second profile on retry.
         setNameDialog(null);
-        toast.success(`已添加「${profile.name}」，正在打开 Claude Desktop…`, {
-          description: "新窗口打开后，用这个账号登录即可。",
-        });
+        toast.success(
+          `已添加「${displayAccountName(profile.name)}」，正在打开 Claude Desktop…`,
+          {
+            description: "新窗口打开后，用这个账号登录即可。",
+          },
+        );
         await claudeAccountsApi.launchDesktop(profile.id);
         return;
       }
@@ -478,7 +518,9 @@ export function ClaudeAccountsCard({
       if (code?.live.signedIn) {
         const saved = await claudeAccountsApi.saveCurrentCode();
         if (!code.live.savedId)
-          toast.success(`已先保存当前登录为「${saved.name}」`);
+          toast.success(
+            `已先保存当前登录为「${displayAccountName(saved.name)}」`,
+          );
         from = saved.id;
       }
       setGuideFrom(from);
@@ -509,7 +551,7 @@ export function ClaudeAccountsCard({
         await claudeAccountsApi.deleteCode(target.id);
       else await claudeAccountsApi.deleteDesktop(target.id);
       setRemoving(null);
-      toast.success(`已删除「${target.name}」`);
+      toast.success(`已删除「${displayAccountName(target.name)}」`);
     });
   };
 
@@ -518,8 +560,8 @@ export function ClaudeAccountsCard({
       await claudeAccountsApi.setDisabled(account.id, !account.disabled);
       toast.success(
         account.disabled
-          ? `已启用「${account.name}」`
-          : `已停用「${account.name}」`,
+          ? `已启用「${displayAccountName(account.name)}」`
+          : `已停用「${displayAccountName(account.name)}」`,
         {
           description: account.disabled
             ? undefined
@@ -535,11 +577,14 @@ export function ClaudeAccountsCard({
       const base = launch.usesDefaultLogin
         ? "它就是 Claude Code 当前的登录，打开的是普通终端。"
         : "这个终端只用这个账号，Claude Code 当前的登录不受影响。它有自己的对话记录，看不到别的登录下的对话；设置、技能等每次启动都以默认登录的为准，在这个终端里改的不保留。";
-      toast.success(`已在新终端打开「${launch.accountName ?? account.name}」`, {
-        description:
-          warnings.length > 0 ? `${base}${warnings.join("；")}。` : base,
-        duration: warnings.length > 0 ? 15_000 : undefined,
-      });
+      toast.success(
+        `已在新终端打开「${displayAccountName(launch.accountName ?? account.name)}」`,
+        {
+          description:
+            warnings.length > 0 ? `${base}${warnings.join("；")}。` : base,
+          duration: warnings.length > 0 ? 15_000 : undefined,
+        },
+      );
     });
 
   const copyCommands = (
@@ -555,7 +600,7 @@ export function ClaudeAccountsCard({
         throw new Error("无法写入剪贴板，请手动复制：" + text);
       }
       toast.success("已复制启动命令", {
-        description: `在${shell === "cmd" ? " cmd " : " PowerShell "}里粘贴运行，就会用「${account.name}」启动 claude。`,
+        description: `在${shell === "cmd" ? " cmd " : " PowerShell "}里粘贴运行，就会用「${displayAccountName(account.name)}」启动 claude。`,
       });
     });
 
@@ -564,9 +609,12 @@ export function ClaudeAccountsCard({
       const folder = await claudeAccountsApi.pickFolder();
       if (!folder) return;
       await claudeAccountsApi.setBinding(folder, account.id);
-      toast.success(`已把 ${folder} 绑定到「${account.name}」`, {
-        description: "从 Chimera 在这个目录打开 Claude 时，会用这个账号。",
-      });
+      toast.success(
+        `已把 ${folder} 绑定到「${displayAccountName(account.name)}」`,
+        {
+          description: "从 Chimera 在这个目录打开 Claude 时，会用这个账号。",
+        },
+      );
     });
 
   const nameOf = (id: string) =>
@@ -599,7 +647,7 @@ export function ClaudeAccountsCard({
             detail: { appId: "claude-desktop" },
           }),
         );
-      swapMessage(target, outcome, nameOf);
+      swapMessage(target, outcome, nameOf, displayAccountName);
     });
 
   /** The backend saves the account and its Desktop sign-in as one operation. */
@@ -633,6 +681,7 @@ export function ClaudeAccountsCard({
             { kind: "capture", account: outcome.account },
             outcome,
             nameOf,
+            displayAccountName,
           );
         }
       } catch (cause) {
@@ -830,7 +879,9 @@ export function ClaudeAccountsCard({
   const saveLiveCode = () =>
     run("save-code", async () => {
       const saved = await claudeAccountsApi.saveCurrentCode();
-      toast.success(`已导入本机 Claude Code 登录「${saved.name}」`);
+      toast.success(
+        `已导入本机 Claude Code 登录「${displayAccountName(saved.name)}」`,
+      );
     });
   const detectedLogins: DetectedLogin[] = [
     ...(mode === "desktop" &&
@@ -878,6 +929,7 @@ export function ClaudeAccountsCard({
     mode === "code" ? (
       code?.supported ? (
         <AddAccountMenu
+          displayAccountName={displayAccountName}
           disabled={disabled}
           browserSupported={code.browserLoginSupported}
           exportable={exportable}
@@ -891,6 +943,7 @@ export function ClaudeAccountsCard({
       ) : null
     ) : (
       <AddAccountMenu
+        displayAccountName={displayAccountName}
         disabled={disabled || !native}
         browserSupported={code?.browserLoginSupported === true}
         exportable={exportable}
@@ -1192,109 +1245,145 @@ export function ClaudeAccountsCard({
               <p className="claude-accounts-note">
                 独立窗口有各自的登录和设置，可同时使用。
               </p>
-              <ul
-                className="claude-accounts-list"
-                aria-label="独立 Desktop 窗口"
-              >
-                {desktopRows.map((profile) => (
-                  <li key={profile.id} className="claude-account-row">
-                    <span className="claude-account-lead">
-                      <span
-                        className="claude-account-avatar"
-                        aria-hidden="true"
-                      >
-                        {Array.from(profile.name || "?")[0]?.toUpperCase()}
-                      </span>
-                    </span>
-                    <div className="claude-account-identity">
-                      <div className="claude-account-name">
-                        <strong>{profile.name}</strong>
-                        <span
-                          className="claude-account-tag"
-                          data-tone={profile.signedIn ? "success" : "muted"}
-                        >
-                          {profile.signedIn
-                            ? "已登录"
-                            : profile.initialized
-                              ? "未登录"
-                              : "尚未打开"}
-                        </span>
-                        {quota[profile.id]?.plan ? (
-                          <span className="claude-accounts-plan">
-                            {quota[profile.id]?.plan}
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className="claude-account-meta">
-                        {profile.signedIn
-                          ? (quota[profile.id]?.email ?? "可与其他账号同时打开")
-                          : "首次登录前请先完全退出 Claude Desktop（包括托盘图标）"}
-                      </span>
-                    </div>
-                    {profile.signedIn ? (
-                      <QuotaStrip
-                        state={quota[profile.id]}
-                        now={now}
-                        label={profile.name}
-                        statusText={DESKTOP_STATUS_TEXT}
-                        onRefresh={() => void readQuota(profile.id, true)}
-                      />
-                    ) : (
-                      <span aria-hidden="true" />
-                    )}
-                    <div className="claude-account-actions">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={disabled || !desktopPlatformSupported}
-                        onClick={() =>
-                          void run(`launch:${profile.id}`, () =>
-                            claudeAccountsApi.launchDesktop(profile.id),
-                          )
-                        }
-                      >
-                        {busy === `launch:${profile.id}` ? (
-                          <Loader2
-                            size={14}
-                            className="animate-spin"
+              <ul className={listClass} aria-label="独立 Desktop 窗口">
+                {desktopRows.map((profile) => {
+                  const displayName =
+                    hideEmail && profile.name.includes("@")
+                      ? maskEmail(profile.name)
+                      : profile.name;
+                  const email = quota[profile.id]?.email;
+                  return (
+                    <li
+                      key={profile.id}
+                      className={
+                        grid
+                          ? "claude-account-card claude-profile-card"
+                          : "claude-account-row claude-profile-row"
+                      }
+                    >
+                      <div className="claude-profile-head">
+                        <span className="claude-account-lead">
+                          <span
+                            className="claude-account-avatar"
                             aria-hidden="true"
+                          >
+                            {Array.from(profile.name || "?")[0]?.toUpperCase()}
+                          </span>
+                        </span>
+                        <div className="claude-account-identity">
+                          <div className="claude-account-name">
+                            <strong>{displayName}</strong>
+                            <span
+                              className="claude-account-tag"
+                              data-tone={profile.signedIn ? "success" : "muted"}
+                            >
+                              {profile.signedIn
+                                ? "已登录"
+                                : profile.initialized
+                                  ? "未登录"
+                                  : "尚未打开"}
+                            </span>
+                            {profile.signedIn && quota[profile.id]?.plan ? (
+                              <span className="claude-accounts-plan">
+                                {quota[profile.id]?.plan}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="claude-account-meta">
+                            {profile.signedIn
+                              ? email
+                                ? hideEmail
+                                  ? maskEmail(email)
+                                  : email
+                                : "可与其他账号同时打开"
+                              : "首次登录前请先完全退出 Claude Desktop（包括托盘图标）"}
+                          </span>
+                        </div>
+                      </div>
+                      {profile.signedIn ? (
+                        <div
+                          className={
+                            grid
+                              ? "claude-account-card-quota"
+                              : "claude-profile-quota"
+                          }
+                        >
+                          {grid ? (
+                            <span className="claude-account-quota-caption">
+                              用量与额度
+                            </span>
+                          ) : null}
+                          <QuotaStrip
+                            state={quota[profile.id]}
+                            now={now}
+                            label={displayName}
+                            statusText={DESKTOP_STATUS_TEXT}
+                            onRefresh={() => void readQuota(profile.id, true)}
                           />
-                        ) : (
-                          <AppWindow size={14} aria-hidden="true" />
-                        )}
-                        打开 Claude Desktop
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`重命名 ${profile.name}`}
-                        title="重命名"
-                        onClick={() =>
-                          openNameDialog({
-                            kind: "rename",
-                            id: profile.id,
-                            name: profile.name,
-                          })
+                        </div>
+                      ) : (
+                        <span aria-hidden="true" />
+                      )}
+                      <div
+                        className={
+                          grid
+                            ? "claude-account-actions claude-profile-actions"
+                            : "claude-account-actions"
                         }
                       >
-                        <Pencil size={14} aria-hidden="true" />
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        disabled={disabled}
-                        aria-label={`删除 ${profile.name}`}
-                        title="删除"
-                        onClick={() =>
-                          setRemoving({ id: profile.id, name: profile.name })
-                        }
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </li>
-                ))}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={disabled || !desktopPlatformSupported}
+                          onClick={() =>
+                            void run(`launch:${profile.id}`, () =>
+                              claudeAccountsApi.launchDesktop(profile.id),
+                            )
+                          }
+                        >
+                          {busy === `launch:${profile.id}` ? (
+                            <Loader2
+                              size={14}
+                              className="animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <AppWindow size={14} aria-hidden="true" />
+                          )}
+                          打开 Claude Desktop
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          disabled={disabled}
+                          aria-label={`重命名 ${displayName}`}
+                          title="重命名"
+                          onClick={() =>
+                            openNameDialog({
+                              kind: "rename",
+                              id: profile.id,
+                              name: profile.name,
+                            })
+                          }
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                        </Button>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          disabled={disabled}
+                          aria-label={`删除 ${displayName}`}
+                          title="删除"
+                          onClick={() =>
+                            setRemoving({ id: profile.id, name: profile.name })
+                          }
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
               <Button
                 size="sm"
@@ -1333,7 +1422,11 @@ export function ClaudeAccountsCard({
                 ? "把 Claude Code 当前的登录加密保存到本机。名称可留空，默认使用登录邮箱。"
                 : nameDialog?.kind === "add-desktop"
                   ? "创建后会立即用这个账号的独立目录打开 Claude Desktop，在新窗口中登录即可。"
-                  : "只修改在 Chimera 中显示的名称。"}
+                  : nameDialog?.kind === "rename" &&
+                      hideEmail &&
+                      nameDialog.name.includes("@")
+                    ? "已隐藏原名称中的邮箱。输入新名称后才会更改。"
+                    : "只修改在 Chimera 中显示的名称。"}
           </DialogDescription>
           <form
             className="claude-accounts-form"
@@ -1425,11 +1518,11 @@ export function ClaudeAccountsCard({
       <ConfirmDialog
         isOpen={removing !== null}
         busy={busy?.startsWith("delete:") ?? false}
-        title={`删除「${removing?.name ?? ""}」？`}
+        title={`删除「${displayAccountName(removing?.name ?? "")}」？`}
         message={
           mode === "code" || removing?.vault
-            ? `只删除 Chimera 保存的这份登录${removing?.email ? `（${removing.email}）` : ""}。不会退出 Claude Code，不影响其他账号；它的并行会话目录和已保存的 Desktop 登录（包括暂存区里属于它的）也会一起删除，并行会话里的对话记录会移到保险库的 sessions-removed 文件夹里保留，绑定到它的目录会显示为失效。以后要再用这个账号需重新登录并保存。`
-            : `将删除「${removing?.name ?? ""}」在本机的 Claude Desktop 独立目录：登录状态、设置、MCP 配置与缓存。不影响系统默认的 Claude Desktop 和其他账号，也不会删除服务器上的对话。此操作不可撤销。`
+            ? `只删除 Chimera 保存的这份登录${removing?.email ? `（${hideEmail ? maskEmail(removing.email) : removing.email}）` : ""}。不会退出 Claude Code，不影响其他账号；它的并行会话目录和已保存的 Desktop 登录（包括暂存区里属于它的）也会一起删除，并行会话里的对话记录会移到保险库的 sessions-removed 文件夹里保留，绑定到它的目录会显示为失效。以后要再用这个账号需重新登录并保存。`
+            : `将删除「${displayAccountName(removing?.name ?? "")}」在本机的 Claude Desktop 独立目录：登录状态、设置、MCP 配置与缓存。不影响系统默认的 Claude Desktop 和其他账号，也不会删除服务器上的对话。此操作不可撤销。`
         }
         confirmText="确认删除"
         cancelText="取消"

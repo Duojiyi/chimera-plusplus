@@ -32,6 +32,7 @@ export function useManagedAuth(
   const {
     data: authStatus,
     isLoading: isLoadingStatus,
+    isError: isStatusError,
     refetch: refetchStatus,
   } = useQuery<ManagedAuthStatus>({
     queryKey,
@@ -186,10 +187,12 @@ export function useManagedAuth(
     onSuccess: async () => {
       attemptGenRef.current += 1;
       stopPolling();
-      if (!mountedRef.current) return;
-      setPollingState("idle");
-      setDeviceCode(null);
-      setError(null);
+      if (mountedRef.current) {
+        setPollingState("idle");
+        setDeviceCode(null);
+        setError(null);
+      }
+      await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, {
         provider: authProvider,
         authenticated: false,
@@ -198,31 +201,44 @@ export function useManagedAuth(
       });
       await queryClient.invalidateQueries({ queryKey });
     },
-    onError: async (e) => {
-      if (!mountedRef.current) return;
-      console.error("[ManagedAuth] Failed to logout:", e);
-      setError(e instanceof Error ? e.message : String(e));
-      await refetchStatus();
+    onError: () => {
+      console.warn("[ManagedAuth] Failed to logout");
     },
   });
 
   const removeAccountMutation = useMutation({
     mutationFn: (accountId: string) =>
       authApi.authRemoveAccount(authProvider, accountId),
-    onSuccess: async () => {
+    onSuccess: async (_, accountId) => {
       attemptGenRef.current += 1;
       stopPolling();
-      if (!mountedRef.current) return;
-      setPollingState("idle");
-      setDeviceCode(null);
-      setError(null);
-      await refetchStatus();
+      if (mountedRef.current) {
+        setPollingState("idle");
+        setDeviceCode(null);
+        setError(null);
+      }
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<ManagedAuthStatus>(queryKey, (previous) => {
+        if (!previous) return previous;
+        const accounts = previous.accounts.filter(
+          (account) => account.id !== accountId,
+        );
+        return {
+          ...previous,
+          accounts,
+          authenticated:
+            previous.authenticated &&
+            accounts.some((account) => !account.requires_reauth),
+          default_account_id:
+            previous.default_account_id === accountId
+              ? null
+              : previous.default_account_id,
+        };
+      });
       await queryClient.invalidateQueries({ queryKey });
     },
-    onError: (e) => {
-      if (!mountedRef.current) return;
-      console.error("[ManagedAuth] Failed to remove account:", e);
-      setError(e instanceof Error ? e.message : String(e));
+    onError: () => {
+      console.warn("[ManagedAuth] Failed to remove account");
     },
   });
 
@@ -230,13 +246,11 @@ export function useManagedAuth(
     mutationFn: (accountId: string) =>
       authApi.authSetDefaultAccount(authProvider, accountId),
     onSuccess: async () => {
-      await refetchStatus();
+      // One shared readback. A read failure must not reject a successful write.
       await queryClient.invalidateQueries({ queryKey });
     },
-    onError: (e) => {
-      if (!mountedRef.current) return;
-      console.error("[ManagedAuth] Failed to set default account:", e);
-      setError(e instanceof Error ? e.message : String(e));
+    onError: () => {
+      console.warn("[ManagedAuth] Failed to set default account");
     },
   });
 
@@ -277,8 +291,15 @@ export function useManagedAuth(
 
   const accounts = authStatus?.accounts ?? [];
 
+  // mutateAsync resolves only after the shared cache readback completes. A
+  // successful write can still have an unverified readback; that is not a
+  // failed mutation and must not encourage repeating the write.
+  const readbackConfirmed = () =>
+    queryClient.getQueryState(queryKey)?.status === "success";
+
   return {
     authStatus,
+    isStatusError,
     isLoadingStatus,
     accounts,
     hasAnyAccount: accounts.length > 0,
@@ -290,7 +311,20 @@ export function useManagedAuth(
     error,
     isPolling: pollingState === "polling",
     isAddingAccount: startLoginMutation.isPending || pollingState === "polling",
-    isRemovingAccount: removeAccountMutation.isPending,
+    isRemovingAccount:
+      removeAccountMutation.isPending || logoutMutation.isPending,
+    removeAccountAsync: async (id: string) => {
+      await removeAccountMutation.mutateAsync(id);
+      return readbackConfirmed();
+    },
+    logoutAsync: async () => {
+      await logoutMutation.mutateAsync();
+      return readbackConfirmed();
+    },
+    setDefaultAccountAsync: async (id: string) => {
+      await setDefaultAccountMutation.mutateAsync(id);
+      return readbackConfirmed();
+    },
     isSettingDefaultAccount: setDefaultAccountMutation.isPending,
     startAuth,
     addAccount: startAuth,

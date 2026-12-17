@@ -1,3 +1,7 @@
+import { settingsApi } from "@/lib/api/settings";
+import { progressPercent, type DownloadStatus } from "@/lib/downloadStatus";
+import { listen } from "@tauri-apps/api/event";
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -29,6 +33,8 @@ vi.mock("@/lib/updater", () => ({
 
 vi.mock("@/lib/api/settings", () => ({
   settingsApi: {
+    isPortable: vi.fn().mockResolvedValue(false),
+    installUpdateAndRestart: vi.fn().mockResolvedValue(true),
     stageUpdateDownload: vi.fn().mockResolvedValue("2.0.0"),
     takeUnfinishedUpdate: takeUnfinishedUpdateMock,
   },
@@ -59,6 +65,172 @@ describe("UpdateProvider periodic checks", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("joins the pre-download, ignores unrelated/stale progress, and waits for verification", async () => {
+    let deliver!: (event: { payload: DownloadStatus }) => void;
+    vi.mocked(listen).mockImplementation(async (_, cb) => {
+      deliver = cb as typeof deliver;
+      return () => {};
+    });
+    let finish!: (version: string) => void;
+    const stage = vi.mocked(settingsApi.stageUpdateDownload);
+    stage.mockClear();
+    stage.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.0" },
+    });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(stage).toHaveBeenCalledTimes(1);
+    const attempt = stage.mock.calls[0][0];
+    const send = (delta: Partial<DownloadStatus>) =>
+      deliver({
+        payload: {
+          downloaded: 40,
+          total: null,
+          phase: "transfer",
+          version: "3.0.0",
+          attempt,
+          ...delta,
+        },
+      });
+    act(() => {
+      send({ attempt: "older" });
+    });
+    expect(update.downloadProgress).toBeNull();
+    act(() => {
+      send({ version: "3.0.1" });
+      send({ version: "3.0.1", downloaded: 25 });
+      send({ version: "3.0.2", downloaded: 80 });
+    });
+    expect(update.downloadProgress?.downloaded).toBe(40);
+    expect(progressPercent(update.downloadProgress)).toBeNull();
+    act(() => {
+      send({ version: "3.0.1", generation: 1, downloaded: 0 });
+      send({ version: "3.0.1", generation: 0, downloaded: 100, total: 100 });
+    });
+    expect(update.downloadProgress?.downloaded).toBe(0);
+    let done!: ReturnType<UpdateContextValue["installUpdate"]>;
+    await act(async () => {
+      done = update.installUpdate();
+    });
+    expect(settingsApi.installUpdateAndRestart).not.toHaveBeenCalled();
+    act(() =>
+      send({ version: "3.0.1", generation: 1, downloaded: 100, total: 100 }),
+    );
+    expect(progressPercent(update.downloadProgress)).toBe(99);
+    const late = deliver;
+    await act(async () => {
+      finish("3.0.0");
+      await done;
+    });
+    expect(settingsApi.installUpdateAndRestart).toHaveBeenCalledTimes(1);
+    expect(stage).toHaveBeenCalledTimes(1);
+    act(() =>
+      late({
+        payload: {
+          attempt,
+          version: "3.0.0",
+          phase: "transfer",
+          downloaded: 100,
+          total: 100,
+        },
+      }),
+    );
+    expect(update.downloadProgress).toBeNull();
+  });
+
+  it("refreshes version after native mismatch without resubmitting install", async () => {
+    const install = vi.mocked(settingsApi.installUpdateAndRestart);
+    install.mockClear();
+    install.mockRejectedValueOnce("app-update-version-changed");
+    checkForUpdateMock
+      .mockResolvedValueOnce({
+        status: "available",
+        info: { availableVersion: "3.0.0" },
+      })
+      .mockResolvedValueOnce({
+        status: "available",
+        info: { availableVersion: "3.0.1" },
+      });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(update.stagedVersion).toBeNull();
+    await act(async () => {
+      await expect(update.installUpdate()).resolves.toBe("unavailable");
+    });
+    expect(install).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      "3.0.0",
+    );
+    expect(update.updateInfo?.availableVersion).toBe("3.0.1");
+    expect(update.stagedVersion).toBeNull();
+  });
+
+  it("defers newly discovered B until ongoing install A settles", async () => {
+    let finish!: (result: boolean) => void;
+    const install = vi.mocked(settingsApi.installUpdateAndRestart);
+    install.mockClear();
+    install.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const stage = vi.mocked(settingsApi.stageUpdateDownload);
+    stage.mockClear();
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.0" },
+    });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    let done!: ReturnType<UpdateContextValue["installUpdate"]>;
+    await act(async () => {
+      done = update.installUpdate();
+    });
+    expect(install).toHaveBeenCalledTimes(1);
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.1" },
+    });
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(stage.mock.calls.map(([, version]) => version)).toEqual(["3.0.0"]);
+    expect(update.updateInfo?.availableVersion).toBe("3.0.0");
+    await act(async () => {
+      finish(false);
+      await done;
+    });
+    expect(stage.mock.calls.map(([, version]) => version)).toEqual([
+      "3.0.0",
+      "3.0.1",
+    ]);
+    expect(update.updateInfo?.availableVersion).toBe("3.0.1");
   });
 
   it("says once that an installed update waits for a Windows restart", async () => {

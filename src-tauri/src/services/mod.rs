@@ -1,4 +1,5 @@
 pub mod agy_account;
+pub(crate) mod app_update_transfer;
 pub mod auto_sync_suppression;
 pub mod balance;
 pub mod bounded_download;

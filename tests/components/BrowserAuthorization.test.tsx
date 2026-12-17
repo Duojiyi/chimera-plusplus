@@ -54,6 +54,10 @@ describe("browser authorization fallback", () => {
     const view = render(
       <ManualAuthorization key="old" mode="claude" onSubmit={oldSubmit} />,
     );
+    const advanced = await screen.findByText("授权后没有自动返回？");
+    expect(advanced.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(advanced);
+    expect(advanced.closest("details")).toHaveAttribute("open");
     const field = screen.getByRole("textbox", { name: "授权码或回调地址" });
     fireEvent.change(field, { target: { value: "code#old" } });
     const submit = screen.getByRole("button", { name: "提交授权结果" });
@@ -68,6 +72,7 @@ describe("browser authorization fallback", () => {
       rejectOld(new Error("old flow cancelled"));
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("授权后没有自动返回？"));
     expect(
       screen.getByRole("textbox", { name: "授权码或回调地址" }),
     ).toHaveValue("");

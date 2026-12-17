@@ -1,3 +1,4 @@
+import { progressPercent } from "@/lib/downloadStatus";
 import { RetainedToolPage } from "@/components/RetainedToolPage";
 import { AlertConfirmDialog } from "@/components/AlertConfirmDialog";
 import { ViewErrorBoundary } from "@/components/ViewErrorBoundary";
@@ -4171,6 +4172,7 @@ export function NewProvidersView({
     isDismissed,
     dismissUpdate,
     stagedVersion,
+    isStaging,
     isInstalling,
     downloadProgress,
     installUpdate,
@@ -4414,22 +4416,28 @@ export function NewProvidersView({
             <b>Chimera++ {updateInfo.availableVersion} 可用</b>
             <small>
               {isInstalling
-                ? downloadProgress?.total
-                  ? `正在下载 ${Math.min(
-                      100,
-                      Math.round(
-                        (downloadProgress.downloaded / downloadProgress.total) *
-                          100,
-                      ),
-                    )}%，完成后将自动安装并重启。`
-                  : "正在准备更新，完成后将自动安装并重启。"
-                : stagedVersion === updateInfo.availableVersion
-                  ? "安装包已下载并通过验证，点击即可安装并重启。"
-                  : "发现新版本，下载并验证后安装。"}
+                ? downloadProgress?.phase === "preparing"
+                  ? "正在准备安装，完成后应用将自动重启。"
+                  : isStaging
+                    ? "正在完成后台下载，完成后自动安装并重启。"
+                    : progressPercent(downloadProgress) !== null
+                      ? `正在下载 ${progressPercent(downloadProgress)}%，完成后将自动安装并重启。`
+                      : downloadProgress?.phase === "transfer"
+                        ? "正在下载更新包，完成后将自动安装并重启。"
+                        : "正在准备更新，完成后将自动安装并重启。"
+                : isStaging
+                  ? "正在后台下载更新包，可在设置中查看进度。"
+                  : stagedVersion === updateInfo.availableVersion
+                    ? "安装包已下载并通过验证，点击即可安装并重启。"
+                    : "发现新版本，下载并验证后安装。"}
             </small>
           </div>
           <div className="route-update-banner-actions">
-            <button type="button" onClick={dismissUpdate}>
+            <button
+              type="button"
+              onClick={dismissUpdate}
+              disabled={isInstalling}
+            >
               稍后
             </button>
             <button

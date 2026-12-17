@@ -147,6 +147,10 @@ describe("official account onboarding", () => {
       .mockResolvedValueOnce();
     render(<OfficialAccountsView />);
     fireEvent.click(await screen.findByRole("button", { name: "浏览器登录" }));
+    const advanced = await screen.findByText("授权后没有自动返回？");
+    expect(advanced.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(advanced);
+    expect(advanced.closest("details")).toHaveAttribute("open");
     const field = await screen.findByRole("textbox", { name: "回调地址" });
     expect(screen.getByRole("button", { name: "复制授权链接" })).toBeVisible();
     expect(
@@ -1417,6 +1421,7 @@ describe("official account identity", () => {
     await openAccountManagement();
     await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(2));
     const [main, work] = screen.getAllByRole("article");
+    expect(main).toHaveAccessibleName("OpenAI 官方 · 主力");
     expect(within(main).getByText("OpenAI 官方 · 主力")).toBeVisible();
     expect(within(main).getByText("li***@gmail.com")).toBeVisible();
     expect(within(main).getByText("Plus")).toBeVisible();

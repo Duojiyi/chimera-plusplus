@@ -1380,3 +1380,45 @@
     margin-left: auto;
   }
 }
+
+.claude-account-quota-caption {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+.claude-account-card-quota {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+}
+.claude-account-card:focus-within {
+  border-color: var(--glass-accent, var(--brand));
+}
+.claude-profile-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.claude-profile-head .claude-account-identity {
+  min-width: 0;
+}
+.claude-profile-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+.claude-profile-quota {
+  min-width: 0;
+}
+.claude-account-card > .claude-profile-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+@media (max-width: 720px) {
+  .claude-profile-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

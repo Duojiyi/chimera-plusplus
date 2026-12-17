@@ -125,6 +125,33 @@ describe("settings application update", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows background bytes without inventing a percentage or disabling installation", () => {
+    useUpdateMock.mockReturnValue({
+      hasUpdate: true,
+      updateInfo: { currentVersion: "2.0.12", availableVersion: "2.0.13" },
+      isChecking: false,
+      error: null,
+      lastCheckedAt: Date.now(),
+      stagedVersion: null,
+      isStaging: true,
+      checkUpdate: checkUpdateMock,
+      installUpdate: installUpdateMock,
+      isInstalling: false,
+      downloadProgress: { downloaded: 1048576, total: null, phase: "transfer" },
+    });
+    render(
+      <ThemeProvider>
+        <NewSettingsView />
+      </ThemeProvider>,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "更新" }));
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute(
+      "aria-valuenow",
+    );
+    expect(screen.getByText("已下载 1.0 MiB")).toBeVisible();
+    expect(screen.getByRole("button", { name: "下载并安装" })).toBeEnabled();
+  });
+
   it("shows progress from the shared update context", () => {
     useUpdateMock.mockReturnValue({
       hasUpdate: true,

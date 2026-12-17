@@ -48,6 +48,8 @@ pub struct DownloadOptions {
     /// Only for an exclusive, content-addressed path whose caller verifies
     /// the complete SHA-256 and publisher signature before any use.
     pub resume_verified_package: bool,
+    /// Emit local debug-only timings with no request metadata.
+    pub log_phase_timings: bool,
 }
 
 impl Default for DownloadOptions {
@@ -61,6 +63,7 @@ impl Default for DownloadOptions {
             progress_interval: Duration::from_millis(200),
             require_https: true,
             resume_verified_package: false,
+            log_phase_timings: false,
         }
     }
 }
@@ -401,8 +404,22 @@ pub async fn download_to_file(
     let elapsed = Instant::now();
     loop {
         let started = Instant::now();
-        let attempt =
-            download_attempt(client, &url, &part, expected_size, options, on_progress).await;
+        let mut timing = options
+            .log_phase_timings
+            .then(|| AttemptTiming::new(retries + 1));
+        let attempt = download_attempt(
+            client,
+            &url,
+            &part,
+            expected_size,
+            options,
+            on_progress,
+            timing.as_mut(),
+        )
+        .await;
+        if let Some(timing) = timing {
+            timing.log(attempt.is_ok());
+        }
         let Err(error) = attempt else {
             break;
         };
@@ -449,6 +466,46 @@ pub async fn download_to_file(
     Ok(())
 }
 
+struct AttemptTiming {
+    attempt: u32,
+    started: Instant,
+    headers: Option<Instant>,
+    first_body_chunk: Option<Instant>,
+    accepted_offset: Option<u64>,
+}
+
+impl AttemptTiming {
+    fn new(attempt: u32) -> Self {
+        Self {
+            attempt,
+            started: Instant::now(),
+            headers: None,
+            first_body_chunk: None,
+            accepted_offset: None,
+        }
+    }
+
+    fn duration_ms(value: Option<Duration>) -> String {
+        value.map_or_else(|| "unknown".into(), |value| value.as_millis().to_string())
+    }
+
+    fn log(&self, success: bool) {
+        // Reqwest gives us final response headers and application body reads,
+        // not isolated DNS/TCP/TLS timings. A first chunk may already have
+        // been buffered while opening the local file, so this isn't wire TTFB.
+        let now = Instant::now();
+        log::debug!(
+            "[codex-download] attempt={} success={success} response_headers_ms={} first_body_chunk_ms={} body_stream_and_write_ms={} accepted_offset={} attempt_ms={}",
+            self.attempt,
+            Self::duration_ms(self.headers.map(|instant| instant.duration_since(self.started))),
+            Self::duration_ms(self.first_body_chunk.map(|instant| instant.duration_since(self.started))),
+            Self::duration_ms(self.first_body_chunk.map(|instant| now.duration_since(instant))),
+            self.accepted_offset.map_or_else(|| "unknown".into(), |offset| offset.to_string()),
+            now.duration_since(self.started).as_millis(),
+        );
+    }
+}
+
 async fn download_attempt(
     client: &reqwest::Client,
     url: &reqwest::Url,
@@ -456,6 +513,7 @@ async fn download_attempt(
     expected: u64,
     options: &DownloadOptions,
     on_progress: &(dyn Fn(u64) + Sync),
+    mut timing: Option<&mut AttemptTiming>,
 ) -> Result<(), DownloadError> {
     let requested = if options.resume_verified_package {
         resume_offset(part, expected)
@@ -476,6 +534,9 @@ async fn download_attempt(
         Ok(Err(error)) => return Err(DownloadError::transport(&error)),
         Ok(Ok(response)) => response,
     };
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.headers = Some(Instant::now());
+    }
     if options.require_https && response.url().scheme() != "https" {
         return Err(DownloadError::InsecureUrl);
     }
@@ -491,6 +552,9 @@ async fn download_attempt(
     }
 
     let file = open_partial(part, offset).await?;
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.accepted_offset = Some(offset);
+    }
     if requested > 0 {
         log::info!("[download] 续传 requested={requested} accepted={offset}");
         on_progress(offset);
@@ -508,6 +572,11 @@ async fn download_attempt(
             Ok(Ok(Some(chunk))) => chunk,
         };
         let length = chunk.len() as u64;
+        if length != 0 {
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.first_body_chunk.get_or_insert_with(Instant::now);
+            }
+        }
         if length > expected.saturating_sub(received) {
             return Err(DownloadError::TooLarge { expected });
         }
@@ -675,6 +744,7 @@ mod tests {
             progress_interval: Duration::ZERO,
             require_https: false,
             resume_verified_package: false,
+            log_phase_timings: false,
         }
     }
 
@@ -690,6 +760,45 @@ mod tests {
             format!("HTTP/1.1 206 Partial Content\r\nconnection: close\r\n{headers}\r\n\r\n{body}")
                 .into_bytes(),
         )
+    }
+
+    #[tokio::test]
+    async fn attempt_timing_distinguishes_headers_from_a_missing_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = loopback_client();
+        let options = test_options();
+        for (reply, expected_headers, expected_body) in [
+            (Reply::Hangup, false, false),
+            (Reply::Send(http_response("200 OK", None, b"")), true, false),
+            (
+                Reply::Send(http_response("200 OK", Some(4), b"test")),
+                true,
+                true,
+            ),
+        ] {
+            let server = serve(vec![reply]);
+            let url = reqwest::Url::parse(&server.url).unwrap();
+            let mut timing = AttemptTiming::new(1);
+            let result = download_attempt(
+                &client,
+                &url,
+                &dir.path().join("package.part"),
+                4,
+                &options,
+                &|_| {},
+                Some(&mut timing),
+            )
+            .await;
+            assert_eq!(result.is_ok(), expected_body);
+            assert_eq!(timing.headers.is_some(), expected_headers);
+            assert_eq!(timing.first_body_chunk.is_some(), expected_body);
+            if let (Some(headers), Some(body)) = (timing.headers, timing.first_body_chunk) {
+                assert!(timing.started <= headers && headers <= body);
+                assert_eq!(timing.accepted_offset, Some(0));
+            }
+        }
+        assert_eq!(AttemptTiming::duration_ms(None), "unknown");
+        assert_eq!(AttemptTiming::duration_ms(Some(Duration::ZERO)), "0");
     }
 
     #[tokio::test]

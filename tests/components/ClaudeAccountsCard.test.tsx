@@ -421,6 +421,62 @@ describe("ClaudeAccountsCard · Claude Code", () => {
     await waitFor(() => expect(api.deleteCode).toHaveBeenCalledWith("me"));
   });
 
+  it("keeps saved-account actions and deletion copy masked in privacy mode", async () => {
+    api.listCode.mockResolvedValue({
+      ...accounts,
+      accounts: accounts.accounts.map((account) =>
+        account.id === "me"
+          ? { ...account, name: "sensitive@example.com" }
+          : account,
+      ),
+    });
+    api.deleteCode.mockResolvedValue();
+    render(<ClaudeAccountsCard mode="code" />);
+    await screen.findByRole("button", {
+      name: "sensitive@example.com 的更多操作",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    expect(
+      screen.queryByRole("button", { name: /sensitive@example.com/ }),
+    ).toBeNull();
+    await pickFromMenu("se***@example.com 的更多操作", /^删除$/);
+    const dialog = await screen.findByRole("dialog", {
+      name: "删除「se***@example.com」？",
+    });
+    expect(dialog).toHaveTextContent("me***@example.com");
+    expect(dialog).not.toHaveTextContent("me@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(api.deleteCode).toHaveBeenCalledWith("me"));
+    expect(toast.success).toHaveBeenCalledWith("已删除「se***@example.com」");
+  });
+
+  it("masks an email-shaped name in the switch success notification", async () => {
+    api.listCode.mockResolvedValue({
+      ...accounts,
+      accounts: accounts.accounts.map((account) =>
+        account.id === "me"
+          ? { ...account, name: "sensitive@example.com" }
+          : account,
+      ),
+    });
+    api.switchCode.mockResolvedValue({ status: "switched" });
+    render(<ClaudeAccountsCard mode="code" />);
+    await screen.findByRole("button", {
+      name: "切换到此账号 sensitive@example.com",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "切换到此账号 se***@example.com" }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "已切换到「se***@example.com」",
+        expect.anything(),
+      ),
+    );
+    expect(api.switchCode).toHaveBeenCalledWith("me", false);
+  });
+
   it("saves the live login first before guiding a new sign-in", async () => {
     api.listCode.mockResolvedValue({
       ...structuredClone(accounts),
@@ -501,6 +557,145 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
       expect(api.desktopAccountQuota).toHaveBeenCalledWith("me", true),
     );
   });
+
+  it("separates an empty success from a failed Free login lookup", async () => {
+    api.desktopSwapStatus.mockResolvedValue({
+      supported: true,
+      running: false,
+      signedIn: true,
+      currentAccountId: "me",
+      snapshots: [],
+    });
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: { status: "unavailable", windows: [], extraUsage: null },
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    const current = (await screen.findByText("Desktop 当前使用")).closest(
+      "li",
+    )!;
+    expect(
+      await within(current).findByText("暂时无法读取额度"),
+    ).toBeInTheDocument();
+    expect(within(current).queryByText("Free 账号无订阅额度窗口")).toBeNull();
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: {
+        status: "fresh",
+        windows: [],
+        extraUsage: null,
+        fetchedAt: Date.now(),
+      },
+    });
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    expect(
+      await within(current).findByText("读取成功，但未返回额度窗口"),
+    ).toBeInTheDocument();
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Free",
+      quota: { status: "cached", windows: [], fetchedAt: Date.now() },
+    });
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    expect(
+      await within(current).findByText(/缓存中没有额度窗口 · 上次成功读取于/),
+    ).toBeVisible();
+  });
+
+  it("shows fractional remaining quota and time only for an identity-checked stale view", async () => {
+    api.desktopSwapStatus.mockResolvedValue({
+      supported: true,
+      running: false,
+      signedIn: true,
+      currentAccountId: "me",
+      snapshots: [],
+    });
+    api.desktopAccountQuota.mockResolvedValue({
+      accountUuid: "uuid-me",
+      email: null,
+      plan: "Pro",
+      quota: {
+        ...quota,
+        status: "unavailable",
+        windows: [{ ...quota.windows[0], utilization: 99.6 }],
+      },
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    const current = (await screen.findByText("Desktop 当前使用")).closest(
+      "li",
+    )!;
+    const meter = await within(current).findByRole("meter", {
+      name: "5 小时剩余",
+    });
+    expect(Number(meter.getAttribute("aria-valuenow"))).toBeCloseTo(0.4);
+    expect(within(current).getByText("<1%")).toBeInTheDocument();
+    expect(within(current).getByText(/上次成功读取于/)).toBeInTheDocument();
+    api.desktopAccountQuota.mockRejectedValue(
+      new Error("read did not return a verified identity"),
+    );
+    fireEvent.click(
+      within(current).getByRole("button", { name: "刷新 个人 的额度" }),
+    );
+    await waitFor(() =>
+      expect(within(current).queryByRole("meter")).toBeNull(),
+    );
+    expect(within(current).getByText("暂时无法读取额度")).toBeInTheDocument();
+  });
+
+  it.each(["code", "desktop"] as const)(
+    "keeps observed %s quota when the previous reset deadline has passed",
+    async (mode) => {
+      const stale: ClaudeQuota = {
+        ...quota,
+        status: "unavailable",
+        windows: [
+          { ...quota.windows[0], utilization: 80, resetsAt: future(-60) },
+        ],
+      };
+      if (mode === "desktop") {
+        api.desktopSwapStatus.mockResolvedValue({
+          supported: true,
+          running: false,
+          signedIn: true,
+          currentAccountId: "me",
+          snapshots: [],
+        });
+        api.desktopAccountQuota.mockResolvedValue({
+          accountUuid: "uuid-me",
+          email: null,
+          plan: "Pro",
+          quota: stale,
+        });
+      } else {
+        api.codeQuota.mockResolvedValue(stale);
+      }
+      render(<ClaudeAccountsCard mode={mode} />);
+      const name = mode === "desktop" ? "个人" : "工作";
+      const group = await screen.findByRole("group", {
+        name: `${name} 的额度`,
+      });
+      const meter = await within(group).findByRole("meter", {
+        name: mode === "desktop" ? "5 小时剩余" : "5 小时已用",
+      });
+      expect(meter).toHaveAttribute(
+        "aria-valuenow",
+        mode === "desktop" ? "20" : "80",
+      );
+      expect(
+        within(group).getByText("已过预计重置时间，待刷新确认"),
+      ).toBeInTheDocument();
+      expect(within(group).queryByText(/^已重置/)).toBeNull();
+    },
+  );
 
   it("renders full and exhausted model quotas as separate remaining bars with reset details", async () => {
     api.desktopSwapStatus.mockResolvedValue({
@@ -648,6 +843,141 @@ describe("ClaudeAccountsCard · Claude Desktop", () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith("Claude Desktop 正在运行。"),
     );
+  });
+
+  it("forgets independent profile readings on refresh and rejects late results after sign-out", async () => {
+    const profile = {
+      id: "p1",
+      name: "个人号",
+      createdAt: "2026-10-30",
+      initialized: true,
+      signedIn: true,
+    };
+    const old = {
+      email: "old@example.com",
+      accountUuid: "u1",
+      plan: "OldPlan",
+      quota,
+    };
+    let resolve!: (v: typeof old) => void;
+    const delayed = new Promise<typeof old>((r) => {
+      resolve = r;
+    });
+    api.listDesktop.mockResolvedValue([profile]);
+    let reads = 0;
+    api.desktopQuota.mockImplementation(async (id) =>
+      id !== "p1"
+        ? { quota }
+        : ++reads === 1
+          ? old
+          : reads === 2
+            ? delayed
+            : {
+                ...old,
+                email: "new@example.com",
+                accountUuid: "u2",
+                plan: "NewPlan",
+              },
+    );
+    render(<ClaudeAccountsCard mode="desktop" />);
+    fireEvent.click(
+      await screen.findByText(/^独立窗口/, { selector: "summary" }),
+    );
+    expect(await screen.findByText("OldPlan")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "刷新 个人号 的额度" }));
+    expect(screen.queryByText("OldPlan")).toBeNull();
+    expect(screen.queryByText("old@example.com")).toBeNull();
+    api.listDesktop.mockResolvedValue([{ ...profile, signedIn: false }]);
+    fireEvent.focus(window);
+    await screen.findByText(/首次登录前请先完全退出/);
+    await act(async () => {
+      resolve(old);
+      await delayed;
+    });
+    expect(screen.queryByText("OldPlan")).toBeNull();
+    api.listDesktop.mockResolvedValue([profile]);
+    fireEvent.focus(window);
+    expect(await screen.findByText("new@example.com")).toBeInTheDocument();
+    expect(screen.queryByText("old@example.com")).toBeNull();
+  });
+  it("uses the same view and privacy settings for independent Desktop profiles", async () => {
+    api.listDesktop.mockResolvedValue([
+      {
+        id: "p1",
+        name: "independent@example.com",
+        createdAt: "2026-10-30",
+        initialized: true,
+        signedIn: true,
+      },
+    ]);
+    api.desktopQuota.mockResolvedValue({
+      accountUuid: "local-fixture",
+      email: "secondary@example.com",
+      plan: "Pro",
+      quota,
+    });
+    render(<ClaudeAccountsCard mode="desktop" />);
+    fireEvent.click(
+      await screen.findByText(/^独立窗口/, { selector: "summary" }),
+    );
+    const list = screen.getByRole("list", { name: "独立 Desktop 窗口" });
+    expect(list).toHaveClass("claude-accounts-grid");
+    expect(
+      await within(list).findByText("secondary@example.com"),
+    ).toBeVisible();
+    api.renameDesktop.mockResolvedValue({
+      id: "p1",
+      name: "新名称",
+      createdAt: "2026-10-30",
+      initialized: true,
+      signedIn: true,
+    });
+    api.deleteDesktop.mockResolvedValue();
+    fireEvent.click(
+      within(list).getByRole("button", {
+        name: "重命名 independent@example.com",
+      }),
+    );
+    let dialog = await screen.findByRole("dialog", { name: "重命名账号" });
+    expect(
+      within(dialog).getByRole("textbox", { name: "账号名称" }),
+    ).toHaveValue("independent@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+    expect(within(list).queryByText("secondary@example.com")).toBeNull();
+    expect(within(list).queryByText("independent@example.com")).toBeNull();
+    expect(
+      within(list).queryByRole("button", {
+        name: "删除 independent@example.com",
+      }),
+    ).toBeNull();
+    fireEvent.click(
+      within(list).getByRole("button", { name: "重命名 in***@example.com" }),
+    );
+    dialog = await screen.findByRole("dialog", { name: "重命名账号" });
+    const name = within(dialog).getByRole("textbox", { name: "账号名称" });
+    expect(name).toHaveValue("");
+    expect(dialog).not.toHaveTextContent("independent@example.com");
+    expect(within(dialog).getByRole("button", { name: "确定" })).toBeDisabled();
+    fireEvent.change(name, { target: { value: "新名称" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "确定" }));
+    await waitFor(() =>
+      expect(api.renameDesktop).toHaveBeenCalledWith("p1", "新名称"),
+    );
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(toast.success).toHaveBeenCalledWith("已重命名");
+    fireEvent.click(
+      within(list).getByRole("button", { name: "删除 in***@example.com" }),
+    );
+    dialog = await screen.findByRole("dialog", {
+      name: "删除「in***@example.com」？",
+    });
+    expect(dialog).not.toHaveTextContent("independent@example.com");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(api.deleteDesktop).toHaveBeenCalledWith("p1"));
+    expect(toast.success).toHaveBeenCalledWith("已删除「in***@example.com」");
+    fireEvent.click(screen.getByRole("button", { name: "列表视图" }));
+    expect(list).toHaveClass("claude-accounts-list");
   });
 
   it("delete confirmation explains the independent window's scope", async () => {
@@ -915,6 +1245,10 @@ describe("ClaudeAccountsCard · adding accounts and moving logins as files", () 
       .mockResolvedValueOnce();
     render(<ClaudeAccountsCard mode="code" />);
     await pickFromMenu(/^添加账号/, /从浏览器授权添加/);
+    const advanced = await screen.findByText("授权后没有自动返回？");
+    expect(advanced.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(advanced);
+    expect(advanced.closest("details")).toHaveAttribute("open");
     const field = await screen.findByRole(
       "textbox",
       { name: "授权码或回调地址" },

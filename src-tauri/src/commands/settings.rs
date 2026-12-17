@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 /// 应用更新下载进度（通过 `update-download-progress` 事件发给前端）。
@@ -8,6 +8,107 @@ use tauri_plugin_updater::UpdaterExt;
 struct UpdateDownloadProgress {
     downloaded: u64,
     total: Option<u64>,
+    attempt: Option<String>,
+    version: String,
+    phase: &'static str,
+    generation: Option<u32>,
+}
+
+struct TransferMeter {
+    downloaded: u64,
+    last: Option<std::time::Instant>,
+}
+
+impl TransferMeter {
+    fn sample(&mut self, len: usize, now: std::time::Instant) -> Option<u64> {
+        self.downloaded = self.downloaded.saturating_add(len as u64);
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(250))
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(self.downloaded)
+    }
+}
+
+// Keep the unscoped legacy channel exclusively for DatabaseUpgrade.
+fn emit_transfer(
+    app: &AppHandle,
+    attempt: &Option<String>,
+    version: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    phase: &'static str,
+    generation: Option<u32>,
+) {
+    let event = if attempt.is_some() {
+        "app-update-transfer"
+    } else {
+        "update-download-progress"
+    };
+    let _ = app.emit(
+        event,
+        UpdateDownloadProgress {
+            downloaded,
+            total: total.filter(|n| *n > 0 && *n >= downloaded),
+            attempt: attempt.clone(),
+            version: version.to_owned(),
+            phase,
+            generation,
+        },
+    );
+}
+
+fn transfer_reporter(
+    app: &AppHandle,
+    attempt: &Option<String>,
+    version: &str,
+) -> impl FnMut(usize, Option<u64>, bool) + Send + 'static {
+    let app = app.clone();
+    let attempt = attempt.clone();
+    let version = version.to_owned();
+    let mut meter = TransferMeter {
+        downloaded: 0,
+        last: None,
+    };
+    let mut generation = 0;
+    move |len, total, restarted| {
+        if restarted {
+            generation += 1;
+            meter = TransferMeter {
+                downloaded: 0,
+                last: None,
+            };
+        }
+        if let Some(downloaded) = meter.sample(len, std::time::Instant::now()) {
+            emit_transfer(
+                &app,
+                &attempt,
+                &version,
+                downloaded,
+                total,
+                "transfer",
+                Some(generation),
+            );
+        }
+    }
+}
+
+#[test]
+fn transfer_meter_throttles_events_without_dropping_bytes() {
+    let now = std::time::Instant::now();
+    let mut meter = TransferMeter {
+        downloaded: 0,
+        last: None,
+    };
+    assert_eq!(meter.sample(5, now), Some(5));
+    assert_eq!(meter.sample(7, now), None);
+    assert_eq!(
+        meter.sample(3, now + std::time::Duration::from_millis(250)),
+        Some(15)
+    );
 }
 
 fn merge_settings_for_save(
@@ -454,9 +555,7 @@ pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
 
 /// 已下载并通过签名验证、但尚未安装的更新包。
 ///
-/// 存在内存里而不落盘：`tauri-plugin-updater` 只在 `download()` 过程中校验
-/// minisign 签名，落盘再读回就失去了这层保证，而重新实现验签风险更高。安装包
-/// 约 13 MB，常驻内存的代价可以接受。
+/// 仅保留本次进程内的完整包。插件在下载及安装时均会校验签名。
 #[derive(Default)]
 pub struct StagedUpdate {
     /// 已暂存字节对应的版本号，用于安装前比对，避免装上过期的包。
@@ -537,6 +636,22 @@ fn describe_updater_error(action: &str, error: &tauri_plugin_updater::Error) -> 
     }
 }
 
+async fn download_native_update(
+    app: &AppHandle,
+    update: &tauri_plugin_updater::Update,
+    on_chunk: impl FnMut(usize, Option<u64>, bool) + Send,
+) -> Result<Vec<u8>, String> {
+    crate::services::app_update_transfer::download_verified(
+        update,
+        app.path().app_cache_dir().ok(),
+        UPDATE_DOWNLOAD_TIMEOUT,
+        UPDATE_CONNECT_TIMEOUT,
+        UPDATE_STALL_TIMEOUT,
+        on_chunk,
+    )
+    .await
+}
+
 /// 给一次更新包下载加上外层时限。插件自身的超时之外再兜一层，保证无论下载
 /// 卡在哪一步，调用方都能在时限内拿到中文错误。
 async fn download_update_bytes<F>(
@@ -605,6 +720,8 @@ async fn acquire_runtime_lock_for_update() -> Result<chimera_platform::lock::Loc
 pub async fn stage_update_download(
     app: AppHandle,
     staged: tauri::State<'_, StagedUpdateState>,
+    attempt: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<Option<String>, String> {
     if !crate::product_policy::app_update_channel_configured() {
         return Ok(None);
@@ -621,21 +738,23 @@ pub async fn stage_update_download(
         *staged.0.lock().await = StagedUpdate::default();
         return Ok(None);
     };
+    if expected_version
+        .as_deref()
+        .is_some_and(|expected| expected != update.version)
+    {
+        return Err("app-update-version-changed".to_string());
+    }
     update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
 
     // future 是惰性的：版本已暂存时 stage_update_bytes 直接返回，不会开始下载。
     let download = async {
         log::info!("后台暂存应用更新: {}", update.version);
-        let bytes = update
-            .download(
-                // 故意不发进度事件：用户没触发这次下载，界面上也没有进度条在等它。
-                // 13 MB 会产生数千次回调，逐块发 IPC 给零个监听者纯属浪费。安装时
-                // 复用这份字节的那条路径会补发一次 100% 的 update-download-progress。
-                |_chunk_len, _content_len| {},
-                || {},
-            )
-            .await
-            .map_err(|e| describe_updater_error("下载更新", &e))?;
+        let bytes = download_native_update(
+            &app,
+            &update,
+            transfer_reporter(&app, &attempt, &update.version),
+        )
+        .await?;
         log::info!("✓ 更新包已暂存: {} ({} 字节)", update.version, bytes.len());
         Ok::<Vec<u8>, String>(bytes)
     };
@@ -658,6 +777,8 @@ pub async fn stage_update_download(
 pub async fn install_update_and_restart(
     app: AppHandle,
     staged: tauri::State<'_, StagedUpdateState>,
+    attempt: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<bool, String> {
     // 便携版（绿色版）没有 updater 安装器，直接安装会把正在运行的可执行
     // 文件替换掉。这里在后端兜底拒绝，前端再负责把用户引导到发布页。
@@ -677,55 +798,47 @@ pub async fn install_update_and_restart(
     else {
         return Ok(false);
     };
+    if expected_version
+        .as_deref()
+        .is_some_and(|expected| expected != update.version)
+    {
+        return Err("app-update-version-changed".to_string());
+    }
     update.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
 
     // 复用后台暂存的字节（如果版本对得上）。持锁等待意味着：若暂存正在进行，
     // 这里会等它下完再直接用，而不是并行下载第二份；暂存下载有时限，不会无限等待。
     let mut guard = staged.0.lock().await;
     let staged_bytes = take_staged_bytes(&mut guard, &update.version);
-    drop(guard);
 
-    let bytes = match staged_bytes {
+    let bytes = match staged_bytes.filter(|bytes| update.verify(bytes).is_ok()) {
         Some(bytes) => {
             log::info!(
                 "复用已暂存的更新包: {} ({} 字节)，跳过下载",
                 update.version,
                 bytes.len()
             );
-            // 补发一次"已下载完成"事件，否则前端进度条会停在暂存时的位置。
-            let total = bytes.len() as u64;
-            let _ = app.emit(
-                "update-download-progress",
-                UpdateDownloadProgress {
-                    downloaded: total,
-                    total: Some(total),
-                },
-            );
             bytes
         }
         None => {
             log::info!("开始下载应用更新: {}", update.version);
-            let progress_handle = app.clone();
-            let mut downloaded: u64 = 0;
-            let on_chunk = move |chunk_len: usize, content_len: Option<u64>| {
-                downloaded = downloaded.saturating_add(chunk_len as u64);
-                let _ = progress_handle.emit(
-                    "update-download-progress",
-                    UpdateDownloadProgress {
-                        downloaded,
-                        total: content_len,
-                    },
-                );
-            };
-            let download = async {
-                update
-                    .download(on_chunk, || {})
-                    .await
-                    .map_err(|e| describe_updater_error("下载更新", &e))
-            };
+            let on_chunk = transfer_reporter(&app, &attempt, &update.version);
+            let download = download_native_update(&app, &update, on_chunk);
             download_update_bytes(UPDATE_DOWNLOAD_TIMEOUT, download).await?
         }
     };
+
+    drop(guard);
+    let size = bytes.len() as u64;
+    emit_transfer(
+        &app,
+        &attempt,
+        &update.version,
+        size,
+        Some(size),
+        "preparing",
+        None,
+    );
 
     // 安装会结束当前进程：先取得 Codex 运行时操作锁并持有到进程退出，避免打断
     // 正在交换目录的 Codex 安装或皮肤操作。锁在安装包就绪后才取，下载期间不会
@@ -992,7 +1105,7 @@ mod update_tests {
         // The lock is taken once the bytes are ready, so a slow download never
         // blocks Codex runtime operations, and before every exit step.
         assert!(position("take_staged_bytes(") < lock);
-        assert!(position(".download(") < lock);
+        assert!(position("download_native_update(") < lock);
         for step in [
             "save_window_state_before_exit(",
             "cleanup_before_exit(",
