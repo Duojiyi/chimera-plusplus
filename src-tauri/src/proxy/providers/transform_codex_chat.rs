@@ -73,6 +73,7 @@ pub(crate) struct CodexToolSpec {
 pub(crate) struct CodexToolContext {
     chat_tools: Vec<Value>,
     seen_chat_names: HashSet<String>,
+    restricted: bool,
     chat_name_to_spec: HashMap<String, CodexToolSpec>,
     identity_to_chat_name: HashMap<(Option<String>, String), String>,
 }
@@ -302,8 +303,7 @@ fn collect_response_tool(
 }
 
 impl CodexToolContext {
-    /// Narrow declarations, but keep the full context for decoding historical calls.
-    /// Both the Chat and Anthropic bridges consume the same selection.
+    /// Both bridges advertise the same filtered declarations and choice.
     pub(crate) fn select_chat_tools(
         &self,
         choice: Option<&Value>,
@@ -314,12 +314,7 @@ impl CodexToolContext {
                 choice.map(|tc| responses_tool_choice_to_chat(tc, self)),
             ));
         };
-        let names = allowed_chat_names(allowed, self);
-        let tools: Vec<_> = self
-            .chat_tools
-            .iter()
-            .filter(|tool| chat_tool_name(tool).is_some_and(|name| names.contains(name)))
-            .collect();
+        let tools: Vec<_> = self.chat_tools.iter().collect();
         let required = allowed["mode"] == "required";
         let mapped = match tools.as_slice() {
             [] if required => {
@@ -335,6 +330,15 @@ impl CodexToolContext {
             _ => Some(json!("auto")),
         };
         Ok((tools, mapped))
+    }
+
+    pub(crate) fn validate_returned_tool(&self, name: &str) -> Result<(), ProxyError> {
+        if self.restricted && self.lookup_chat_name(name).is_none() {
+            return Err(ProxyError::TransformError(
+                "Upstream selected a tool outside the allowed_tools list".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn lookup_chat_name(&self, chat_name: &str) -> Option<&CodexToolSpec> {
@@ -502,8 +506,42 @@ pub(crate) fn build_codex_tool_context_from_request(body: &Value) -> CodexToolCo
     }
 
     context.register_pending_tools(pending);
+    if let Some(choice) = body
+        .get("tool_choice")
+        .filter(|tc| tc["type"] == "allowed_tools")
+    {
+        let names = allowed_chat_names(choice, &context);
+        // Keep the forward identity map for past calls. New replies must resolve
+        // only against names sent this turn, including bare default aliases.
+        context.restricted = true;
+        context
+            .chat_name_to_spec
+            .retain(|name, _| names.contains(name));
+        context
+            .chat_tools
+            .retain(|tool| chat_tool_name(tool).is_some_and(|name| names.contains(name)));
+    }
 
     context
+}
+
+#[cfg(test)]
+pub(super) fn restricted_edit_request() -> Value {
+    json!({
+        "model":"m", "input":[
+            {"role":"user","content":"Edit."},
+            {"type":"function_call","name":"edit","call_id":"old","arguments":"{}"},
+            {"type":"function_call_output","call_id":"old","output":"ok"}
+        ],
+        "tools":[
+            {"type":"function","name":"edit","parameters":{"type":"object"}},
+            {"type":"function","name":"read","parameters":{"type":"object"}},
+            {"type":"namespace","name":"functions","tools":[{"type":"custom","name":"edit"}]}
+        ],
+        "tool_choice":{"type":"allowed_tools","mode":"required","tools":[
+            {"type":"custom","namespace":"functions","name":"edit"}
+        ]}
+    })
 }
 
 /// Convert an OpenAI Responses request into an OpenAI Chat Completions request.
@@ -2504,14 +2542,13 @@ fn allowed_chat_names(tool_choice: &Value, tool_context: &CodexToolContext) -> H
                     requested.insert(chat_name);
                 }
             }
-            Some("tool_search") => {
+            Some("tool_search")
                 if tool_context
                     .chat_name_to_spec
                     .get(TOOL_SEARCH_PROXY_NAME)
-                    .is_some_and(|spec| spec.kind == CodexToolKind::ToolSearch)
-                {
-                    requested.insert(TOOL_SEARCH_PROXY_NAME.to_string());
-                }
+                    .is_some_and(|spec| spec.kind == CodexToolKind::ToolSearch) =>
+            {
+                requested.insert(TOOL_SEARCH_PROXY_NAME.to_string());
             }
             Some("namespace") => {
                 requested.extend(
@@ -2611,7 +2648,7 @@ pub(crate) fn chat_completion_to_response_with_context(
         reasoning.as_deref(),
         tool_context,
         finish_reason == Some("length"),
-    ));
+    )?);
 
     let mut response = json!({
         "id": response_id,
@@ -2738,7 +2775,7 @@ fn chat_tool_calls_to_response_output_items(
     reasoning: Option<&str>,
     tool_context: &CodexToolContext,
     truncated: bool,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, ProxyError> {
     let mut output = Vec::new();
 
     if let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
@@ -2751,6 +2788,7 @@ fn chat_tool_calls_to_response_output_items(
                 log::warn!("[Codex] Skipping tool call with missing name");
                 continue;
             }
+            tool_context.validate_returned_tool(name)?;
             output.push(chat_tool_call_to_response_item(
                 tool_call,
                 index,
@@ -2760,6 +2798,9 @@ fn chat_tool_calls_to_response_output_items(
             ));
         }
     } else if let Some(function_call) = message.get("function_call") {
+        if let Some(name) = function_call.get("name").and_then(Value::as_str) {
+            tool_context.validate_returned_tool(name)?;
+        }
         if let Some(item) = chat_legacy_function_call_to_response_item(
             function_call,
             reasoning,
@@ -2770,7 +2811,7 @@ fn chat_tool_calls_to_response_output_items(
         }
     }
 
-    output
+    Ok(output)
 }
 
 fn chat_tool_call_to_response_item(
@@ -6662,6 +6703,57 @@ late-b"
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn restricted_replies_resolve_only_against_selected_tools_and_keep_history() {
+        use super::super::transform_codex_anthropic::{
+            anthropic_response_to_responses_with_context, responses_request_to_anthropic,
+        };
+        let request = restricted_edit_request();
+        let context = build_codex_tool_context_from_request(&request);
+        let chat = responses_to_chat_completions(request.clone()).unwrap();
+        assert_eq!(chat_tool_names(&chat), ["functions__edit"]);
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["name"],
+            "edit"
+        );
+        let anthropic = responses_request_to_anthropic(request, 4096).unwrap();
+        assert_eq!(anthropic["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(anthropic["tools"][0]["name"], "functions__edit");
+        assert_eq!(
+            context.lookup_chat_name("edit").unwrap().kind,
+            CodexToolKind::Custom
+        );
+        let from_chat = |name: &str| {
+            chat_completion_to_response_with_context(
+                json!({
+                    "id":"r1", "model":"m", "choices":[{"message":{"role":"assistant","tool_calls":[
+                        {"id":"c1","type":"function","function":{"name":name,"arguments":r#"{"input":"test"}"#}}
+                    ]},"finish_reason":"tool_calls"}]
+                }),
+                &context,
+            )
+        };
+        let from_anthropic = |name: &str| {
+            anthropic_response_to_responses_with_context(
+                json!({
+                    "id":"r1","content":[{"type":"tool_use","id":"c1","name":name,"input":{"input":"test"}}]
+                }),
+                &context,
+            )
+        };
+        for name in ["functions__edit", "edit"] {
+            for response in [from_chat(name).unwrap(), from_anthropic(name).unwrap()] {
+                let call = &response["output"][0];
+                assert_eq!(call["type"], "custom_tool_call");
+                assert_eq!(call["namespace"], "functions");
+                assert_eq!(call["name"], "edit");
+                assert_eq!(call["input"], "test");
+            }
+        }
+        assert!(from_chat("read").is_err());
+        assert!(from_anthropic("read").is_err());
     }
 
     #[test]

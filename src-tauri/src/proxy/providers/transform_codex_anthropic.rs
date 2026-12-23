@@ -1278,6 +1278,7 @@ pub(crate) fn anthropic_response_to_responses_with_context(
                     flush_text(&mut output, &mut text_parts);
                     let call_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    tool_context.validate_returned_tool(name)?;
                     let input = block.get("input").cloned().unwrap_or(json!({}));
                     let input = sanitize_anthropic_tool_use_input(name, input);
                     let item_id =

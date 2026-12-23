@@ -45,6 +45,7 @@ struct ToolCallState {
     item_id: String,
     call_id: String,
     name: String,
+    fragmented_name: Option<String>,
     arguments: String,
     reasoning_content: String,
     /// Non-empty `extra_content` of the upstream call (Gemini thought
@@ -52,6 +53,37 @@ struct ToolCallState {
     extra_content: Option<Value>,
     added: bool,
     done: bool,
+}
+
+impl ToolCallState {
+    fn push_name(&mut self, fragment: &str, context: &CodexToolContext) {
+        if self.added || fragment.is_empty() {
+            return;
+        }
+        // Gateways send cumulative names or incremental fragments. A repeated
+        // prefix ("l", "l", "m_query") can mean either until a later frame.
+        let possible = |name: &str| {
+            context.has_longer_chat_name(name) || context.lookup_chat_name(name).is_some()
+        };
+        if !self.name.is_empty() && fragment.starts_with(&self.name) && possible(fragment) {
+            self.fragmented_name
+                .get_or_insert_with(|| self.name.clone());
+            self.name.clear();
+        }
+        self.name.push_str(fragment);
+        if let Some(alternate) = self.fragmented_name.as_mut() {
+            alternate.push_str(fragment);
+            if !possible(alternate) {
+                self.fragmented_name = None;
+            } else if !possible(&self.name)
+                || (context.lookup_chat_name(&self.name).is_none()
+                    && context.lookup_chat_name(alternate).is_some())
+            {
+                self.name = std::mem::take(alternate);
+                self.fragmented_name = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -322,10 +354,7 @@ impl ChatToResponsesState {
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let function = tool_call.get("function").unwrap_or(&Value::Null);
-        let name_delta = function
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let name_delta = function.get("name").and_then(Value::as_str);
         let args_delta = function
             .get("arguments")
             .and_then(|v| v.as_str())
@@ -343,20 +372,8 @@ impl ChatToResponsesState {
                     state.call_id.clone_from(id);
                 }
             }
-            if let Some(ref name) = name_delta {
-                if !state.added && !name.is_empty() {
-                    // Gateways send either a cumulative name or separate fragments.
-                    // Keep the whole identity until the first arguments arrive.
-                    if state.name.is_empty()
-                        || (name.starts_with(&state.name)
-                            && (self.tool_context.lookup_chat_name(name).is_some()
-                                || self.tool_context.has_longer_chat_name(name)))
-                    {
-                        state.name.clone_from(name);
-                    } else {
-                        state.name.push_str(name);
-                    }
-                }
+            if let Some(name) = name_delta {
+                state.push_name(name, &self.tool_context);
             }
             if !args_delta.is_empty() {
                 state.arguments.push_str(&args_delta);
@@ -409,6 +426,14 @@ impl ChatToResponsesState {
                 continue;
             }
             if state.call_id.is_empty() || state.name.is_empty() {
+                break;
+            }
+            if self
+                .tool_context
+                .validate_returned_tool(&state.name)
+                .is_err()
+            {
+                // A later fragment may complete a valid name. Validate again at EOF.
                 break;
             }
             if self.tool_context.has_longer_chat_name(&state.name)
@@ -494,6 +519,14 @@ impl ChatToResponsesState {
         events.extend(self.flush_inline_think_at_boundary());
         events.extend(self.finalize_reasoning());
         events.extend(self.finalize_text());
+        if let Some(error) = self
+            .tools
+            .values()
+            .find_map(|tool| self.tool_context.validate_returned_tool(&tool.name).err())
+        {
+            events.push(self.failed_event(error.to_string(), Some("invalid_tool_call".into())));
+            return events;
+        }
         events.extend(self.finalize_tools());
 
         let status = response_status_from_finish_reason(self.finish_reason.as_deref());
@@ -1283,6 +1316,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restricted_tool_stream_resolves_permitted_aliases_and_rejects_other_calls() {
+        use super::super::transform_codex_chat::{
+            build_codex_tool_context_from_request, restricted_edit_request,
+        };
+        let context = build_codex_tool_context_from_request(&restricted_edit_request());
+        for name in ["read", "edit", "functions__edit"] {
+            let chunk = json!({"id":"r1","choices":[{"delta":{"tool_calls":[
+                {"id":"c1","function":{"name":name,"arguments":r#"{"input":"test"}"#}}
+            ]}}]});
+            let output = collect_with_context(
+                vec![&format!("data: {chunk}\n\n"), "data: [DONE]\n\n"],
+                context.clone(),
+            )
+            .await;
+            if name == "read" {
+                assert_eq!(output.matches("event: response.failed").count(), 1);
+                assert!(output.contains("invalid_tool_call"));
+                assert!(!output.contains("response.output_item"));
+                assert!(!output.contains("response.completed"));
+            } else {
+                assert!(output.contains("event: response.completed"));
+                assert!(output.contains(r#""namespace":"functions""#));
+                assert!(output.contains(r#""type":"custom_tool_call""#));
+                assert!(output.contains(r#""input":"test""#));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn split_tool_names_keep_their_namespace_from_start_to_finish() {
         let request = json!({
             "tools": [
@@ -1297,16 +1359,34 @@ mod tests {
         let context =
             super::super::transform_codex_chat::build_codex_tool_context_from_request(&request);
         assert!(context.lookup_chat_name("exec").is_none());
-        for (prefix, suffix, ns, kind, name) in [
+        for (prefix, middle, suffix, ns, kind, name) in [
             (
                 "l",
+                "",
                 "lm_query",
                 "functions",
                 "custom_tool_call",
                 "llm_query",
             ),
             (
+                "l",
+                "l",
+                "m_query",
+                "functions",
+                "custom_tool_call",
+                "llm_query",
+            ),
+            (
+                "l",
+                "ll",
+                "llm_query",
+                "functions",
+                "custom_tool_call",
+                "llm_query",
+            ),
+            (
                 "apply",
+                "",
                 "_patch",
                 "functions",
                 "custom_tool_call",
@@ -1314,6 +1394,7 @@ mod tests {
             ),
             (
                 "apply",
+                "",
                 "apply_patch",
                 "functions",
                 "custom_tool_call",
@@ -1321,6 +1402,7 @@ mod tests {
             ),
             (
                 "mcp__server__",
+                "",
                 "exec",
                 "mcp__server",
                 "function_call",
@@ -1328,6 +1410,7 @@ mod tests {
             ),
             (
                 "functions__",
+                "",
                 "exec",
                 "functions",
                 "custom_tool_call",
@@ -1335,6 +1418,7 @@ mod tests {
             ),
             (
                 "functions__",
+                "",
                 "functions__exec",
                 "functions",
                 "custom_tool_call",
@@ -1342,6 +1426,7 @@ mod tests {
             ),
             (
                 "apply_",
+                "",
                 "patch",
                 "functions",
                 "custom_tool_call",
@@ -1349,6 +1434,7 @@ mod tests {
             ),
             (
                 "apply_",
+                "",
                 "apply_patch",
                 "functions",
                 "custom_tool_call",
@@ -1356,13 +1442,19 @@ mod tests {
             ),
         ] {
             let start = json!({"id":"c1", "function":{"name":prefix}});
+            let intermediate = json!({"function":{"name":middle}});
             let end = json!({"function":{"name":suffix, "arguments":r#"{"input":"sample"}"#}});
             let frame = |call: Value| {
                 let chunk = json!({"id":"r1","choices":[{"delta":{"tool_calls":[call]}}]});
                 format!("data: {chunk}\n\n")
             };
             let output = collect_with_context(
-                vec![&frame(start), &frame(end), "data: [DONE]\n\n"],
+                vec![
+                    &frame(start),
+                    &frame(intermediate),
+                    &frame(end),
+                    "data: [DONE]\n\n",
+                ],
                 context.clone(),
             )
             .await;

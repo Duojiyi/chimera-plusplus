@@ -81,6 +81,12 @@ struct OpenCodeMessageQueryResult {
     has_incomplete_usage: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct MixedCutoff {
+    v1_ms: i64,
+    v2_ms: i64,
+}
+
 /// 同步 OpenCode 使用数据
 pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     sync_opencode_usage_from_path(db, &get_opencode_db_path())
@@ -133,22 +139,34 @@ fn sync_opencode_usage_from_path(
     // 不回填旧版本漏算的历史，也避免明细已汇总删除的旧消息被重新导入而重复计数。
     // 必须在 mtime 提前返回之前固定，确保首次识别时就记下起点。
     let mut repaired_cutoff = false;
-    let mixed_cutoff_ms = if schema == OpenCodeSchema::Mixed {
+    let cutoff = if schema == OpenCodeSchema::Mixed {
         let cutoff_key = format!("{db_path_str}:mixed-v1-v2-since");
         let saved = cursors.get(&cutoff_key);
-        let mut cutoff_ms = saved.map_or(last_modified.max(0) / 1_000_000, |c| c.last_modified);
-        // Never permanently pin a future timestamp. Existing request IDs and
-        // rollup identities still guard against duplicate billing on recovery.
-        if cutoff_ms > now_ms {
-            cutoff_ms = 0;
+        let mut v1_ms = saved.map_or(last_modified.max(0) / 1_000_000, |c| c.last_modified);
+        // Prior versions read V2 when both schemas existed. After a clock
+        // rollback we can recover V2 by request ID, but must not import an
+        // entire previously ignored V1 archive. Pin its boundary to the last
+        // trustworthy sync, or the corrected file timestamp if none exists.
+        // On this special cursor offset 1 records that V2 uses ID dedup only.
+        let mut recover_v2 = saved.is_some_and(|c| c.last_line_offset == 1);
+        if v1_ms > now_ms {
+            v1_ms = cursors
+                .get(&db_path_str)
+                .map(|c| c.last_synced_at.saturating_mul(1000))
+                .filter(|time| *time > 0 && *time <= now_ms)
+                .unwrap_or_else(|| (file_modified / 1_000_000).min(now_ms));
+            recover_v2 = true;
             repaired_cutoff = true;
         }
         if saved.is_none() || repaired_cutoff {
-            update_sync_state(db, &cutoff_key, cutoff_ms, 0)?;
+            update_sync_state(db, &cutoff_key, v1_ms, i64::from(recover_v2))?;
         }
-        cutoff_ms
+        MixedCutoff {
+            v1_ms,
+            v2_ms: if recover_v2 { 0 } else { v1_ms },
+        }
     } else {
-        0
+        MixedCutoff::default()
     };
 
     // A clock correction can put the saved file cursor in the future. Session
@@ -185,13 +203,11 @@ fn sync_opencode_usage_from_path(
         let sess_last_modified = previous.map_or(0, |c| c.last_modified);
         // A pre-correction message can still hold the session's MAX(time_updated).
         // The row count uses the offset slot, unused by this SQLite reader until now.
-        let appended =
-            previous.is_some_and(|c| c.last_line_offset > 0 && *message_count > c.last_line_offset);
-        if *time_updated <= mixed_cutoff_ms
-            || (!repaired_cutoff
-                && !appended
-                && sess_last_modified <= now_ms
-                && *time_updated <= sess_last_modified)
+        // Older versions left the count at zero. Revisit those sessions once
+        // to establish the count, including appends below the old maximum.
+        let appended = previous.is_some_and(|c| *message_count > c.last_line_offset);
+        if *time_updated <= cutoff.v1_ms.min(cutoff.v2_ms)
+            || (!appended && sess_last_modified <= now_ms && *time_updated <= sess_last_modified)
         {
             continue; // 会话未更新（或混合布局下起点之后未更新），跳过
         }
@@ -200,7 +216,7 @@ fn sync_opencode_usage_from_path(
 
         // 查询该会话的所有 assistant 消息
         let mut session_has_incomplete_usage = false;
-        match query_assistant_messages(&opencode_conn, schema, session_id, mixed_cutoff_ms) {
+        match query_assistant_messages(&opencode_conn, schema, session_id, cutoff) {
             Ok(query_result) => {
                 session_has_incomplete_usage = query_result.has_incomplete_usage;
                 for (message_id, msg_data) in &query_result.messages {
@@ -321,7 +337,7 @@ fn query_assistant_messages(
     conn: &rusqlite::Connection,
     schema: OpenCodeSchema,
     session_id: &str,
-    mixed_cutoff_ms: i64,
+    cutoff: MixedCutoff,
 ) -> Result<OpenCodeMessageQueryResult, AppError> {
     let sql = match schema {
         OpenCodeSchema::V1 => {
@@ -338,7 +354,7 @@ fn query_assistant_messages(
                  SELECT id, data, type, time_updated, 0 AS layout_priority
                  FROM session_message
                  WHERE session_id = ?1 AND type IN ('assistant', 'compaction')
-                   AND time_updated > ?2
+                   AND time_updated > ?3
                  UNION ALL
                  SELECT id, data, NULL AS type, time_updated, 1 AS layout_priority
                  FROM message WHERE session_id = ?1 AND time_updated > ?2
@@ -346,7 +362,7 @@ fn query_assistant_messages(
         }
     };
     let params: &[&dyn rusqlite::ToSql] = match schema {
-        OpenCodeSchema::Mixed => &[&session_id, &mixed_cutoff_ms],
+        OpenCodeSchema::Mixed => &[&session_id, &cutoff.v1_ms, &cutoff.v2_ms],
         OpenCodeSchema::V1 | OpenCodeSchema::V2 => &[&session_id],
     };
     let mut stmt = conn
@@ -762,7 +778,9 @@ mod tests {
         )
         .unwrap();
 
-        let result = query_assistant_messages(&conn, OpenCodeSchema::V1, "s1", 0).unwrap();
+        let result =
+            query_assistant_messages(&conn, OpenCodeSchema::V1, "s1", MixedCutoff::default())
+                .unwrap();
         // 只返回已完成（带 time.completed）的消息，半截的被跳过
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].0, "done");
@@ -856,8 +874,13 @@ mod tests {
         )
         .unwrap();
 
-        let result =
-            query_assistant_messages(&conn, detect_schema(&conn).unwrap(), "s1", 0).unwrap();
+        let result = query_assistant_messages(
+            &conn,
+            detect_schema(&conn).unwrap(),
+            "s1",
+            MixedCutoff::default(),
+        )
+        .unwrap();
         let by_id: std::collections::BTreeMap<_, _> = result
             .messages
             .iter()
@@ -934,31 +957,101 @@ mod tests {
         assert!(same_session.errors.is_empty());
         assert_eq!(same_session.imported, 1);
 
+        // Older installations have no per-session row count. Even when the
+        // clock has caught up and MAX(time_updated) stays at 2000, initialize it.
+        let base = path.to_string_lossy();
+        let old_session = format!("{base}:old");
+        update_sync_state(&db, &old_session, 2000, 0).unwrap();
+        source
+            .execute(
+                "INSERT INTO session_message VALUES ('legacy', 'old', 'assistant', 100, 1600, ?1)",
+                [usage_message(40, true)],
+            )
+            .unwrap();
+        update_sync_state(&db, &base, i64::MAX, 0).unwrap();
+        let upgraded = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert!(upgraded.errors.is_empty());
+        assert_eq!(upgraded.imported, 1);
+        assert_eq!(
+            load_sync_cursors(&db).unwrap()[&old_session].last_line_offset,
+            3
+        );
+    }
+
+    #[test]
+    fn mixed_clock_recovery_preserves_legacy_boundary_and_accepts_new_usage() {
         // Introduce the V1 layout only after the clock correction. Both a newly
         // computed cutoff and an already-persisted future cutoff must recover.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let source = rusqlite::Connection::open(&path).unwrap();
+        let db = Database::memory().unwrap();
         source
             .execute_batch(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE session_message (
+                 id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                 time_created INTEGER, time_updated INTEGER, data TEXT
+             );
+             CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
              CREATE TABLE message (
                  id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
                  time_updated INTEGER, data TEXT
-             );",
+             );
+             INSERT INTO session VALUES ('archive', 500);",
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO message VALUES ('historical', 'archive', 100, 500, ?1)",
+                [usage_message(10, true)],
             )
             .unwrap();
         let base = path.to_string_lossy();
         let cutoff = format!("{base}:mixed-v1-v2-since");
         for (id, key) in [("mixed", base.as_ref()), ("pinned", cutoff.as_str())] {
             update_sync_state(&db, key, i64::MAX, 0).unwrap();
-            add(id, 1100);
+            source
+                .execute("INSERT INTO session_v2 VALUES (?1, 1100)", [id])
+                .unwrap();
+            source.execute(
+                "INSERT INTO session_message VALUES ('m-' || ?1, ?1, 'assistant', 100, 1100, ?2)",
+                rusqlite::params![id, usage_message(20, true)],
+            ).unwrap();
             let recovered = sync_opencode_usage_from_path(&db, &path).unwrap();
             assert!(recovered.errors.is_empty());
             assert_eq!(recovered.imported, 1);
-            assert_eq!(load_sync_cursors(&db).unwrap()[&cutoff].last_modified, 0);
+            assert!(load_sync_cursors(&db).unwrap()[&cutoff].last_modified > 500);
             assert_eq!(
                 sync_opencode_usage_from_path(&db, &path).unwrap().imported,
                 0
             );
         }
+        let boundary = load_sync_cursors(&db).unwrap()[&cutoff].last_modified;
+        // A V1 client can still append to an archived session. Keep its new
+        // message while filtering the older one even on a later scan.
+        source
+            .execute(
+                "INSERT INTO message VALUES ('later', 'archive', 100, ?1, ?2)",
+                rusqlite::params![boundary + 1, usage_message(30, true)],
+            )
+            .unwrap();
+        update_sync_state(&db, &base, 1, 0).unwrap();
+        let appended = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert!(appended.errors.is_empty());
+        assert_eq!(appended.imported, 1);
+        let ids = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT GROUP_CONCAT(request_id) FROM proxy_request_logs",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert!(ids.contains("opencode_session:archive:later"));
+        assert!(!ids.contains("historical"));
     }
 
     #[test]

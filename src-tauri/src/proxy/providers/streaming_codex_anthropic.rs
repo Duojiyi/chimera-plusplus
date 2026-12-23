@@ -200,9 +200,15 @@ impl AnthropicToResponsesState {
                 );
             }
             "tool_use" => {
-                let output_index = self.next_output_index();
                 let call_id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if let Err(error) = self.tool_context.validate_returned_tool(name) {
+                    events.extend(
+                        self.failed_event(error.to_string(), Some("invalid_tool_call".into())),
+                    );
+                    return events;
+                }
+                let output_index = self.next_output_index();
                 // Some gateways put the full tool input on content_block_start and emit
                 // no input_json_delta; capture it as a fallback (see close_block).
                 let start_input = block
@@ -606,7 +612,8 @@ fn process_anthropic_sse_block(
         }
         _ => Vec::new(),
     };
-    (events, false)
+    let failed = msg_type == "content_block_start" && state.completed;
+    (events, failed)
 }
 
 fn json_document_candidate(input: &str) -> Option<&str> {
@@ -651,6 +658,9 @@ pub(crate) fn responses_sse_events_from_anthropic_message(
                 "index": index,
                 "content_block": start_block
             })));
+            if state.completed {
+                return events;
+            }
 
             match block_type {
                 "text" => {
@@ -1188,6 +1198,36 @@ mod tests {
         );
         let merged = run(input).await;
         assert!(merged.contains("\"arguments\":\"{}\""));
+    }
+
+    #[tokio::test]
+    async fn restricted_calls_check_both_sse_and_buffered_json() {
+        use super::super::transform_codex_chat::{
+            build_codex_tool_context_from_request, restricted_edit_request,
+        };
+        let context = build_codex_tool_context_from_request(&restricted_edit_request());
+        for name in ["read", "edit", "functions__edit"] {
+            let block = json!({"type":"tool_use","id":"c1","name":name,"input":{"input":"test"}});
+            let body = json!({"id":"r1","type":"message","content":[block]});
+            let start = json!({"type":"content_block_start","index":0,"content_block":block});
+            let stream = format!(
+                "data: {start}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+            );
+            for input in [body.to_string(), stream] {
+                let output = run_with_context(&input, context.clone()).await;
+                if name == "read" {
+                    assert_eq!(output.matches("event: response.failed").count(), 1);
+                    assert!(output.contains("invalid_tool_call"));
+                    assert!(!output.contains("response.output_item"));
+                    assert!(!output.contains("response.completed"));
+                } else {
+                    assert!(output.contains("event: response.completed"));
+                    assert!(output.contains(r#""namespace":"functions""#));
+                    assert!(output.contains(r#""type":"custom_tool_call""#));
+                    assert!(output.contains(r#""input":"test""#));
+                }
+            }
+        }
     }
 
     #[tokio::test]
