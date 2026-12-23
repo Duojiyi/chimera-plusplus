@@ -9,12 +9,14 @@ use crate::services::{
     sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH,
     usage_stats::{find_model_pricing, has_recorded_request_id},
 };
-use rusqlite::{params, Connection, Statement, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Statement, Transaction};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
 const SETTLE_MS: i64 = 120_000;
+const LOOKBACK_MS: i64 = 600_000;
+const FORWARD_MS: i64 = 60_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +36,78 @@ struct Charge {
     created_ms: i64,
     details: Details,
     usage: TokenUsage,
+}
+
+// An unpaired receipt stores an indexed fingerprint, fixed-width end time
+// and optional provider. A paired receipt stores the exact native request ID.
+// The two states survive pruning and use the existing local-only receipt table.
+fn receipt_prefix(session: &str, usage: &TokenUsage) -> String {
+    let identity = serde_json::json!([
+        session,
+        usage.model,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens
+    ]);
+    format!("{identity}:")
+}
+
+fn native_is_paired(tx: &Transaction<'_>, request_id: &str) -> Result<bool, AppError> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_usage_dedup
+         WHERE data_source='mcode_advisor' AND semantic_id=?1 AND has_entry_id=1)",
+        )?
+        .query_row([request_id], |row| row.get(0))?)
+}
+
+/// Native usage can arrive after the advisor result, even after rollup.
+/// Bind at most one previously billed advisor call to this native row.
+pub(super) fn match_late_native(
+    tx: &Transaction<'_>,
+    request_id: &str,
+    session: &str,
+    usage: &TokenUsage,
+    provider: Option<&str>,
+    ts: i64,
+) -> Result<bool, AppError> {
+    if native_is_paired(tx, request_id)? {
+        return Ok(true);
+    }
+    let prefix = receipt_prefix(session, usage);
+    let start = ts.saturating_sub(FORWARD_MS).max(0);
+    let end = ts.saturating_add(LOOKBACK_MS + 1);
+    let mut query = tx.prepare_cached(
+        "SELECT request_id, semantic_id FROM session_usage_dedup
+         WHERE data_source='mcode_advisor' AND has_entry_id=0
+         AND semantic_id >= ?1 AND semantic_id < ?2 ORDER BY semantic_id, request_id",
+    )?;
+    let mut rows = query.query(params![
+        format!("{prefix}{start:019}:"),
+        format!("{prefix}{end:019}:")
+    ])?;
+    while let Some(row) = rows.next()? {
+        let receipt: String = row.get(1)?;
+        let Some((_, recorded_provider)) = receipt
+            .strip_prefix(&prefix)
+            .and_then(|key| key.split_once(':'))
+        else {
+            continue;
+        };
+        if !recorded_provider.is_empty() && provider.is_some_and(|id| id != recorded_provider) {
+            continue;
+        }
+        let id: String = row.get(0)?;
+        drop(rows);
+        tx.execute(
+            "UPDATE session_usage_dedup SET semantic_id=?1, has_entry_id=1
+             WHERE data_source='mcode_advisor' AND request_id=?2 AND has_entry_id=0",
+            params![request_id, id],
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn parse_call(
@@ -97,19 +171,24 @@ fn parse_call(
 impl Charge {
     // Some earlier versions also wrote the same request to the native usage
     // table. Its timestamp is the start, while the tool result marks the end.
-    fn in_native_usage(
+    fn native_candidates(
         &self,
         query: &mut Statement<'_>,
         history: &mut HistoryModels<'_>,
-    ) -> Result<bool, AppError> {
+        cursor: i64,
+    ) -> Result<Vec<String>, AppError> {
         let mut rows = query.query(params![
             self.session_id,
-            self.details.input_tokens.unwrap_or_default(),
+            self.usage.input_tokens,
             self.usage.output_tokens,
-            self.created_ms.saturating_sub(600_000),
-            self.created_ms.saturating_add(60_000),
+            self.created_ms.saturating_sub(LOOKBACK_MS),
+            self.created_ms.saturating_add(FORWARD_MS),
+            self.usage.cache_read_tokens,
+            self.usage.cache_creation_tokens,
+            cursor,
         ])?;
         let model = self.details.model_id.as_str();
+        let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
             let matches = match row.get::<_, Option<String>>(0)? {
                 None => history.lookup(&self.session_id, row.get(1)?).as_deref() == Some(model),
@@ -126,14 +205,35 @@ impl Charge {
                 }
             };
             if matches {
-                return Ok(true);
+                let id: i64 = row.get(2)?;
+                ids.push(format!("mcode:{}:{id}", self.session_id));
             }
         }
-        Ok(false)
+        Ok(ids)
     }
 
-    fn insert(&self, tx: &Transaction<'_>) -> Result<bool, AppError> {
-        if has_recorded_request_id(tx, &self.request_id)? {
+    fn insert(&self, tx: &Transaction<'_>, candidates: &[String]) -> Result<bool, AppError> {
+        let mut paired = None;
+        for id in candidates {
+            if !native_is_paired(tx, id)? {
+                paired = Some(id);
+                break;
+            }
+        }
+        let identity = paired.cloned().unwrap_or_else(|| {
+            format!(
+                "{}{:019}:{}",
+                receipt_prefix(&self.session_id, &self.usage),
+                self.created_ms,
+                self.details.provider_id.as_deref().unwrap_or_default()
+            )
+        });
+        let claimed = tx.execute(
+            "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
+             VALUES ('mcode_advisor', ?1, ?2, ?3)",
+            params![self.request_id, identity, paired.is_some()],
+        )?;
+        if claimed == 0 || paired.is_some() || has_recorded_request_id(tx, &self.request_id)? {
             return Ok(false);
         }
         let model = &self.details.model_id;
@@ -184,6 +284,7 @@ pub(super) fn sync(
     db: &Database,
     source: &Connection,
     key: &str,
+    native_cursor: i64,
 ) -> Result<SessionSyncResult, AppError> {
     let mut result = SessionSyncResult::default();
     let supported: bool = source.query_row(
@@ -195,39 +296,39 @@ pub(super) fn sync(
     if !supported {
         return Ok(result);
     }
-    let cursor: i64 = db.conn_guard()?.query_row(
-        "SELECT COALESCE(MAX(last_line_offset), 0) FROM session_log_sync WHERE file_path = ?1",
+    let (cursor, prior_pending): (i64, String) = db.conn_guard()?.query_row(
+        "SELECT last_line_offset, COALESCE(parser_state, '[]') FROM session_log_sync WHERE file_path = ?1",
         [key],
-        |r| r.get(0),
-    )?;
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?.unwrap_or_else(|| (0, "[]".into()));
     let mut messages = source.prepare(
         "SELECT id, session_id, created_at_ms,
                 CASE WHEN instr(data_json, 'advisor') > 0 THEN data_json END
-         FROM local_runtime_message_rows WHERE id > ?1 ORDER BY id",
+         FROM local_runtime_message_rows WHERE id > ?1 OR id IN (SELECT value FROM json_each(?2))
+         ORDER BY id",
     )?;
     let mut native = source.prepare(
-        "SELECT model, ts FROM local_runtime_token_usage WHERE session_id = ?1
+        "SELECT model, ts, id FROM local_runtime_token_usage WHERE session_id = ?1 AND id <= ?8
          AND ts BETWEEN ?4 AND ?5
-         AND input_tokens + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) = ?2
-         AND output_tokens + COALESCE(reasoning_tokens, 0) = ?3",
+         AND input_tokens = ?2 AND output_tokens + COALESCE(reasoning_tokens, 0) = ?3
+         AND COALESCE(cache_read_tokens, 0) = ?6 AND COALESCE(cache_write_tokens, 0) = ?7
+         ORDER BY ts DESC, id",
     )?;
     let mut history = HistoryModels::prepare(source);
-    let mut rows = messages.query([cursor])?;
+    let mut rows = messages.query(params![cursor, prior_pending])?;
     let mut mark = cursor;
-    let mut settled = true;
+    let mut pending = Vec::new();
     let cutoff = chrono::Utc::now().timestamp_millis() - SETTLE_MS;
     let mut charges = Vec::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let created_ms = row.get::<_, Option<i64>>(2)?.unwrap_or_default();
-        // A later ID can be an older backfill. Import it by identity, but
-        // never advance the cursor past the first potentially streaming row.
+        // Later IDs can be older backfills. Revisit only the unsettled IDs,
+        // without rescanning the entire tail after a long-running call.
+        mark = mark.max(id);
         if created_ms >= cutoff {
-            settled = false;
+            pending.push(id);
             continue;
-        }
-        if settled {
-            mark = id;
         }
         let (Some(session), Some(data)) = (
             row.get::<_, Option<String>>(1)?,
@@ -245,29 +346,46 @@ pub(super) fn sync(
             continue;
         };
         for (index, call) in calls.iter().enumerate() {
-            if let Some(charge) = parse_call(call, &session, created_ms, id, index) {
-                if charge.in_native_usage(&mut native, &mut history)? {
-                    result.skipped += 1;
-                } else {
-                    charges.push(charge);
+            if matches!(
+                call.get("tool_name").and_then(Value::as_str),
+                Some("advisor" | "advisor_review")
+            ) && call
+                .get("tool_call_result_data")
+                .and_then(Value::as_str)
+                .is_none_or(|raw| raw.trim().is_empty())
+            {
+                // Long-running calls can still be pending well past SETTLE_MS.
+                if pending.last() != Some(&id) {
+                    pending.push(id);
                 }
+                continue;
+            }
+            if let Some(charge) = parse_call(call, &session, created_ms, id, index) {
+                let candidates =
+                    charge.native_candidates(&mut native, &mut history, native_cursor)?;
+                charges.push((charge, candidates));
             }
         }
     }
-    if mark == cursor && charges.is_empty() {
+    let pending = serde_json::json!(pending).to_string();
+    if mark == cursor && pending == prior_pending && charges.is_empty() {
         return Ok(result);
     }
     // Keep the application database unlocked while reading and parsing MCode.
     let mut conn = db.conn_guard()?;
     let tx = conn.transaction()?;
-    for charge in charges {
-        if charge.insert(&tx)? {
+    for (charge, candidates) in charges {
+        if charge.insert(&tx, &candidates)? {
             result.imported += 1;
         } else {
             result.skipped += 1;
         }
     }
     save_watermark(&tx, key, mark)?;
+    tx.execute(
+        "UPDATE session_log_sync SET parser_state=?2 WHERE file_path=?1",
+        params![key, pending],
+    )?;
     tx.commit()?;
     Ok(result)
 }
@@ -381,7 +499,7 @@ mod tests {
             [json!({"tool_calls":[call("advisor", "settled")]}).to_string()],
         ).unwrap();
         let recovered = sync_from_database(&db, &source, "mcode").unwrap();
-        assert_eq!((recovered.imported, recovered.skipped), (1, 1));
+        assert_eq!((recovered.imported, recovered.skipped), (1, 0));
         assert_eq!(
             sync_from_database(&db, &source, "mcode").unwrap().imported,
             0
@@ -409,6 +527,108 @@ mod tests {
         assert!(!has_recorded_request_id(&conn, "mcode-advisor:s1:call:native").unwrap());
         assert!(has_recorded_request_id(&conn, "mcode-advisor:s2:call:other").unwrap());
         assert!(has_recorded_request_id(&conn, "mcode-advisor:s1:call:later").unwrap());
+    }
+
+    #[test]
+    fn native_rows_and_advisor_calls_match_one_to_one_even_across_syncs() {
+        for split in [false, true] {
+            let source = source();
+            let db = Database::memory().unwrap();
+            source
+                .execute_batch(
+                    "INSERT INTO local_runtime_token_usage VALUES
+                 (1, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
+                )
+                .unwrap();
+            message(
+                &source,
+                "s1",
+                101_000,
+                json!([call("advisor", "a"), call("advisor", "a")]),
+            );
+            if split {
+                assert_eq!(
+                    sync_from_database(&db, &source, "mcode").unwrap().imported,
+                    1
+                );
+            }
+            message(&source, "s1", 101_000, json!([call("advisor", "b")]));
+            let result = sync_from_database(&db, &source, "mcode").unwrap();
+            assert!(result.errors.is_empty());
+            assert_eq!(result.imported, if split { 1 } else { 2 });
+            let conn = db.conn.lock().unwrap();
+            assert!(!has_recorded_request_id(&conn, "mcode-advisor:s1:call:a").unwrap());
+            assert!(has_recorded_request_id(&conn, "mcode-advisor:s1:call:b").unwrap());
+        }
+    }
+
+    #[test]
+    fn late_native_usage_matches_one_advisor_after_pruning_and_cursor_reset() {
+        let source = source();
+        let db = Database::memory().unwrap();
+        message(&source, "s1", 101_000, json!([call("advisor", "a")]));
+        assert_eq!(
+            sync_from_database(&db, &source, "mcode").unwrap().imported,
+            1
+        );
+        assert_eq!(db.rollup_and_prune(1).unwrap(), 1);
+        source
+            .execute_batch(
+                "INSERT INTO local_runtime_token_usage VALUES
+             (1, 's1', 'p/vendor/model', 100000, 100, 30, 3, 0, 0, 0.1),
+             (2, 's1', 'other/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1),
+             (3, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1),
+             (4, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
+            )
+            .unwrap();
+        let result = sync_from_database(&db, &source, "mcode").unwrap();
+        assert_eq!((result.imported, result.skipped), (3, 1));
+        {
+            let conn = db.conn.lock().unwrap();
+            assert!(!has_recorded_request_id(&conn, "mcode:s1:3").unwrap());
+            assert!(has_recorded_request_id(&conn, "mcode:s1:4").unwrap());
+            conn.execute("DELETE FROM session_log_sync", []).unwrap();
+        }
+        assert_eq!(
+            sync_from_database(&db, &source, "mcode").unwrap().imported,
+            0
+        );
+    }
+
+    #[test]
+    fn long_running_advisor_retries_by_row_id_without_replaying_the_tail() {
+        let source = source();
+        let db = Database::memory().unwrap();
+        message(
+            &source,
+            "s1",
+            100_000,
+            json!([{"tool_name":"advisor","tool_call_id":"a"}]),
+        );
+        message(&source, "s1", 101_000, json!([call("advisor", "b")]));
+        assert_eq!(
+            sync_from_database(&db, &source, "mcode").unwrap().imported,
+            1
+        );
+        source
+            .execute(
+                "UPDATE local_runtime_message_rows SET data_json = ?1 WHERE id = 1",
+                [json!({"tool_calls":[call("advisor", "a")]}).to_string()],
+            )
+            .unwrap();
+        let result = sync_from_database(&db, &source, "mcode").unwrap();
+        assert_eq!((result.imported, result.skipped), (1, 0));
+        let state: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT parser_state FROM session_log_sync WHERE file_path='mcode#advisor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "[]");
     }
 
     #[test]

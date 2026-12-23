@@ -44,6 +44,11 @@ fn sync_from_database(
          FROM local_runtime_token_usage WHERE id > ?1 ORDER BY id",
     )?;
     let mut history = HistoryModels::prepare(source);
+    let has_advisor_receipts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_usage_dedup WHERE data_source='mcode_advisor')",
+        [],
+        |row| row.get(0),
+    )?;
     let mut rows = query.query([cursor])?;
     result.files_scanned = 1;
     while let Some(row) = rows.next()? {
@@ -70,6 +75,19 @@ fn sync_from_database(
             model: Some(model.into()),
             message_id: None,
         };
+        let request_id = format!("mcode:{session_id}:{id}");
+        let provider = native_model
+            .as_deref()
+            .and_then(|value| value.split_once('/'))
+            .map(|(id, _)| id);
+        if has_advisor_receipts
+            && (crate::services::usage_stats::has_recorded_request_id(&tx, &request_id)?
+                || advisor::match_late_native(&tx, &request_id, &session_id, &usage, provider, ts)?)
+        {
+            result.skipped += 1;
+            cursor = id;
+            continue;
+        }
         let native_cost: Option<f64> = row.get(9)?;
         let cost = match native_cost {
             Some(cost) if cost.is_finite() && cost >= 0.0 => cost.to_string(),
@@ -83,7 +101,6 @@ fn sync_from_database(
                 total
             }
         };
-        let request_id = format!("mcode:{session_id}:{id}");
         let changed = tx.execute(
             "INSERT OR IGNORE INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model,
@@ -109,7 +126,7 @@ fn sync_from_database(
     drop(conn);
     // The optional advisor projection has its own cursor. A malformed or
     // unavailable message store must not roll back ordinary usage.
-    match advisor::sync(db, source, &format!("{key}#advisor")) {
+    match advisor::sync(db, source, &format!("{key}#advisor"), cursor) {
         Ok(advisor) => result.merge(advisor),
         Err(error) => result
             .errors
