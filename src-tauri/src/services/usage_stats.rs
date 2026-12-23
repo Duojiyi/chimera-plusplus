@@ -254,6 +254,7 @@ pub(crate) fn provider_name_coalesce(log_alias: &str, provider_alias: &str) -> S
          WHEN '_dsh_session' THEN 'DeepSeek Harness (Session)' \
          WHEN '_dsh_account_session' THEN 'DeepSeek Harness (OAuth)' \
          WHEN '_mcode_session' THEN 'MiniMax Code (Session)' \
+         WHEN '_mcode_advisor' THEN 'MiniMax Code (Advisor)' \
          WHEN '_pi_session' THEN 'Pi (Session)' \
          WHEN '_omp_session' THEN 'Oh My Pi (Session)' \
          ELSE {log_alias}.provider_id END)"

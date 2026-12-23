@@ -1,4 +1,6 @@
 //! Import MCode's committed token-usage projection without modifying its database.
+mod advisor;
+
 #[cfg(test)]
 use crate::database::lock_conn;
 use crate::database::Database;
@@ -104,6 +106,15 @@ fn sync_from_database(
     save_watermark(&tx, key, cursor)?;
     fill_timings(&tx, source, key, cursor)?;
     tx.commit()?;
+    drop(conn);
+    // The optional advisor projection has its own cursor. A malformed or
+    // unavailable message store must not roll back ordinary usage.
+    match advisor::sync(db, source, &format!("{key}#advisor")) {
+        Ok(advisor) => result.merge(advisor),
+        Err(error) => result
+            .errors
+            .push(format!("MiniMax Code 顾问用量同步失败: {error}")),
+    }
     Ok(result)
 }
 
@@ -572,7 +583,7 @@ mod native_validation {
         let native = mcode::open_database()?;
         let expected=native.query_row("SELECT SUM(input_tokens), SUM(output_tokens + reasoning_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens) FROM local_runtime_token_usage",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?;
         let conn = lock_conn!(db.conn);
-        let actual=conn.query_row("SELECT SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens) FROM proxy_request_logs WHERE app_type='mcode'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?;
+        let actual=conn.query_row("SELECT SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens) FROM proxy_request_logs WHERE app_type='mcode' AND data_source='mcode_session'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?;
         assert_eq!(actual, expected);
         Ok(())
     }

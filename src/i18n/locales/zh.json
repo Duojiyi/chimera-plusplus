@@ -1576,6 +1576,7 @@
       "omp_session": "Oh My Pi 会话",
       "agy_session": "Antigravity 会话",
       "mcode_session": "MiniMax Code 会话",
+      "mcode_advisor": "MiniMax Code 顾问",
       "kimi_session": "Kimi Code 会话",
       "dsh_session": "DeepSeek Harness 会话",
       "copilot_session": "Copilot CLI 会话",

@@ -1576,6 +1576,7 @@
       "omp_session": "Oh My Pi セッション",
       "agy_session": "Antigravity セッション",
       "mcode_session": "MiniMax Code セッション",
+      "mcode_advisor": "MiniMax Code アドバイザー",
       "kimi_session": "Kimi Code セッション",
       "dsh_session": "DeepSeek Harness セッション",
       "copilot_session": "Copilot CLI セッション",

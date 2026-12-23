@@ -23,6 +23,7 @@ const DATA_SOURCE_ICONS: Record<string, React.ReactNode> = {
   omp_session: <FileText className="h-3.5 w-3.5" />,
   agy_session: <FileText className="h-3.5 w-3.5" />,
   mcode_session: <FileText className="h-3.5 w-3.5" />,
+  mcode_advisor: <FileText className="h-3.5 w-3.5" />,
   kimi_session: <FileText className="h-3.5 w-3.5" />,
   dsh_session: <FileText className="h-3.5 w-3.5" />,
   copilot_session: <FileText className="h-3.5 w-3.5" />,
