@@ -345,16 +345,16 @@ impl CodexToolContext {
         if let Some(spec) = self.chat_name_to_spec.get(chat_name) {
             return Some(spec);
         }
-        // A bare name can refer to a default-namespace tool. Never reinterpret the
-        // suffix of a different declared tool as a call to that tool.
+        // A bare name can refer to a default-namespace tool unless another
+        // selected namespace declares the same name. "bulk_edit" is not "edit".
         let qualified = self.identity_to_chat_name.get(&(
             Some(DEFAULT_TOOL_NAMESPACE.to_string()),
             chat_name.to_string(),
         ))?;
         if self
             .chat_name_to_spec
-            .keys()
-            .any(|other| other != qualified && other.ends_with(chat_name))
+            .iter()
+            .any(|(other, spec)| other != qualified && spec.name == chat_name)
         {
             return None;
         }
@@ -363,11 +363,23 @@ impl CodexToolContext {
 
     pub(crate) fn has_longer_chat_name(&self, prefix: &str) -> bool {
         let extends = |name: &str| name.len() > prefix.len() && name.starts_with(prefix);
-        self.chat_name_to_spec.iter().any(|(name, spec)| {
-            extends(name)
-                || (spec.namespace.as_deref() == Some(DEFAULT_TOOL_NAMESPACE)
-                    && extends(&spec.name))
-        })
+        // Include excluded names when assembling fragments. A gateway may
+        // start an unselected "read_file" with the permitted name "read".
+        self.seen_chat_names.iter().any(|name| extends(name))
+            || self.identity_to_chat_name.keys().any(|(namespace, name)| {
+                namespace.as_deref() == Some(DEFAULT_TOOL_NAMESPACE) && extends(name)
+            })
+    }
+
+    pub(crate) fn can_stream_tool(&self, name: &str, has_arguments: bool) -> bool {
+        if self.restricted {
+            // Wait for arguments and a complete identity. Ambiguous short
+            // names remain buffered until the final validation at EOF.
+            return has_arguments
+                && !self.has_longer_chat_name(name)
+                && self.lookup_chat_name(name).is_some();
+        }
+        !self.has_longer_chat_name(name) || (has_arguments && self.lookup_chat_name(name).is_some())
     }
 
     pub(crate) fn is_custom_tool_chat_name(&self, chat_name: &str) -> bool {
@@ -6754,6 +6766,21 @@ late-b"
         }
         assert!(from_chat("read").is_err());
         assert!(from_anthropic("read").is_err());
+    }
+
+    #[test]
+    fn shared_suffix_does_not_make_a_restricted_bare_name_ambiguous() {
+        let context = build_codex_tool_context_from_request(&json!({
+            "tools":[{"type":"namespace","name":"functions","tools":[
+                {"type":"custom","name":"edit"}, {"type":"custom","name":"bulk_edit"}
+            ]}],
+            "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[
+                {"type":"namespace","name":"functions"}
+            ]}
+        }));
+        assert_eq!(context.lookup_chat_name("edit").unwrap().name, "edit");
+        assert!(context.validate_returned_tool("edit").is_ok());
+        assert!(context.validate_returned_tool("bulk_edit").is_ok());
     }
 
     #[test]

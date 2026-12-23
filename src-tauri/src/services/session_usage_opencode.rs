@@ -19,7 +19,9 @@ use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
     load_sync_cursors, metadata_modified_nanos, update_sync_state, SessionSyncResult,
 };
-use crate::services::usage_stats::{find_model_pricing, should_skip_session_insert, DedupKey};
+use crate::services::usage_stats::{
+    find_model_pricing, has_recorded_request_id, should_skip_session_insert, DedupKey,
+};
 use rust_decimal::Decimal;
 use std::collections::HashSet;
 use std::fs;
@@ -87,6 +89,31 @@ struct MixedCutoff {
     v2_ms: i64,
 }
 
+/// Only needed when repairing a future cutoff. A session cursor alone is not
+/// enough: its V2 messages may have been imported while V1 was ignored. Look
+/// for a V1-only message in the live log or the archived request IDs.
+fn tracked_v1_session(
+    db: &Database,
+    source: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<bool, AppError> {
+    let mut query = source.prepare(
+        "SELECT m.id FROM message m WHERE m.session_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM session_message v WHERE v.session_id = m.session_id AND v.id = m.id
+        )",
+    )?;
+    let mut rows = query.query([session_id])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let request_id = format!("opencode_session:{session_id}:{id}");
+        let conn = db.conn_guard()?;
+        if has_recorded_request_id(&conn, &request_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 同步 OpenCode 使用数据
 pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     sync_opencode_usage_from_path(db, &get_opencode_db_path())
@@ -139,8 +166,8 @@ fn sync_opencode_usage_from_path(
     // 不回填旧版本漏算的历史，也避免明细已汇总删除的旧消息被重新导入而重复计数。
     // 必须在 mtime 提前返回之前固定，确保首次识别时就记下起点。
     let mut repaired_cutoff = false;
+    let cutoff_key = format!("{db_path_str}:mixed-v1-v2-since");
     let cutoff = if schema == OpenCodeSchema::Mixed {
-        let cutoff_key = format!("{db_path_str}:mixed-v1-v2-since");
         let saved = cursors.get(&cutoff_key);
         let mut v1_ms = saved.map_or(last_modified.max(0) / 1_000_000, |c| c.last_modified);
         // Prior versions read V2 when both schemas existed. After a clock
@@ -154,12 +181,12 @@ fn sync_opencode_usage_from_path(
                 .get(&db_path_str)
                 .map(|c| c.last_synced_at.saturating_mul(1000))
                 .filter(|time| *time > 0 && *time <= now_ms)
-                .unwrap_or_else(|| (file_modified / 1_000_000).min(now_ms));
+                .unwrap_or_else(|| (file_modified / 1_000_000).clamp(1, now_ms.max(1)));
             recover_v2 = true;
             repaired_cutoff = true;
         }
-        if saved.is_none() || repaired_cutoff {
-            update_sync_state(db, &cutoff_key, v1_ms, i64::from(recover_v2))?;
+        if saved.is_none() && !repaired_cutoff {
+            update_sync_state(db, &cutoff_key, v1_ms, 0)?;
         }
         MixedCutoff {
             v1_ms,
@@ -216,7 +243,17 @@ fn sync_opencode_usage_from_path(
 
         // 查询该会话的所有 assistant 消息
         let mut session_has_incomplete_usage = false;
-        match query_assistant_messages(&opencode_conn, schema, session_id, cutoff) {
+        // A tracked V1 session can have new rows predating the corrected file
+        // mtime. Rescan it by ID for this repair only. Keep the archive guard
+        // for untracked sessions, even if their V2 counterpart has a cursor.
+        let mut session_cutoff = cutoff;
+        if repaired_cutoff
+            && previous.is_some()
+            && tracked_v1_session(db, &opencode_conn, session_id)?
+        {
+            session_cutoff.v1_ms = 0;
+        }
+        match query_assistant_messages(&opencode_conn, schema, session_id, session_cutoff) {
             Ok(query_result) => {
                 session_has_incomplete_usage = query_result.has_incomplete_usage;
                 for (message_id, msg_data) in &query_result.messages {
@@ -264,6 +301,11 @@ fn sync_opencode_usage_from_path(
 
     // 仅在本轮完全成功且没有未完成用量记录时推进文件级状态；否则保留下次重试入口。
     if !has_sync_errors && !has_incomplete_sessions {
+        // Leave the future marker in place until even partially written rows
+        // have settled, so a failed recovery can safely retry by request ID.
+        if repaired_cutoff {
+            update_sync_state(db, &cutoff_key, cutoff.v1_ms, 1)?;
+        }
         update_sync_state(db, &db_path_str, file_modified, 0)?;
     }
 
@@ -1052,6 +1094,84 @@ mod tests {
             .unwrap();
         assert!(ids.contains("opencode_session:archive:later"));
         assert!(!ids.contains("historical"));
+    }
+
+    #[test]
+    fn mixed_recovery_reads_v1_appends_before_first_scan_but_skips_untracked_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let source = rusqlite::Connection::open(&path).unwrap();
+        let db = Database::memory().unwrap();
+        let base = path.to_string_lossy();
+        source
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                time_updated INTEGER, data TEXT
+             );
+             INSERT INTO session VALUES ('active', 2000);",
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO message VALUES ('prior', 'active', 100, 2000, ?1)",
+                [usage_message(20, true)],
+            )
+            .unwrap();
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            1
+        );
+        assert_eq!(db.rollup_and_prune(1).unwrap(), 1);
+        db.conn.lock().unwrap().execute(
+            "UPDATE session_log_sync SET last_modified = ?1, last_synced_at = ?1 WHERE file_path = ?2",
+            rusqlite::params![i64::MAX, base.as_ref()],
+        ).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+             );
+             INSERT INTO session VALUES ('archive', 500);",
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO message VALUES ('after', 'active', 100, 1500, ?1),
+                                        ('historical', 'archive', 100, 500, ?2)",
+                rusqlite::params![usage_message(30, false), usage_message(10, true)],
+            )
+            .unwrap();
+        // Keep recovery pending while the appended row is still streaming.
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            0
+        );
+        source
+            .execute(
+                "UPDATE message SET data = ?1 WHERE id = 'after'",
+                [usage_message(30, true)],
+            )
+            .unwrap();
+        let result = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.imported, 1);
+        let id: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT request_id FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(id, "opencode_session:active:after");
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            0
+        );
     }
 
     #[test]

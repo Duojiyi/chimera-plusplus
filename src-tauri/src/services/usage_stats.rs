@@ -464,21 +464,28 @@ pub(crate) struct DedupKey<'a> {
     pub created_at: i64,
 }
 
+pub(crate) fn has_recorded_request_id(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<bool, AppError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id = ?1
+                       UNION ALL
+                       SELECT 1 FROM usage_rollup_dedup WHERE request_id = ?1)",
+        [request_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(|e| AppError::Database(format!("查询 request_id 失败: {e}")))
+}
+
 pub(crate) fn should_skip_session_insert(
     conn: &Connection,
     request_id: &str,
     key: &DedupKey,
 ) -> Result<bool, AppError> {
-    let exists = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id = ?1
-                       UNION ALL
-                       SELECT 1 FROM usage_rollup_dedup WHERE request_id = ?1)",
-            [request_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| AppError::Database(format!("查询 request_id 失败: {e}")))?;
-    if exists || has_matching_proxy_usage_log(conn, request_id, key)? {
+    if has_recorded_request_id(conn, request_id)?
+        || has_matching_proxy_usage_log(conn, request_id, key)?
+    {
         return Ok(true);
     }
     // Older releases discarded the identities behind their rollups. Guessing

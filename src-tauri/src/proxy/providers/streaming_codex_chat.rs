@@ -428,17 +428,9 @@ impl ChatToResponsesState {
             if state.call_id.is_empty() || state.name.is_empty() {
                 break;
             }
-            if self
+            if !self
                 .tool_context
-                .validate_returned_tool(&state.name)
-                .is_err()
-            {
-                // A later fragment may complete a valid name. Validate again at EOF.
-                break;
-            }
-            if self.tool_context.has_longer_chat_name(&state.name)
-                && (state.arguments.is_empty()
-                    || self.tool_context.lookup_chat_name(&state.name).is_none())
+                .can_stream_tool(&state.name, !state.arguments.is_empty())
             {
                 break;
             }
@@ -1340,6 +1332,43 @@ mod tests {
                 assert!(output.contains(r#""namespace":"functions""#));
                 assert!(output.contains(r#""type":"custom_tool_call""#));
                 assert!(output.contains(r#""input":"test""#));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_prefix_cannot_turn_an_excluded_long_name_into_a_short_call() {
+        let context =
+            super::super::transform_codex_chat::build_codex_tool_context_from_request(&json!({
+                "tools":[{"type":"function","name":"read"},{"type":"function","name":"read_file"}],
+                "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[
+                    {"type":"function","name":"read"}
+                ]}
+            }));
+        for (first, last) in [
+            ("read_file", ""),
+            ("read", "_file"),
+            ("read", "read_file"),
+            ("read", ""),
+        ] {
+            let frame = |name: &str, args: &str| {
+                let part = json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"c1","function":{"name":name,"arguments":args}}
+                ]}}]});
+                format!("data: {part}\n\n")
+            };
+            let output = collect_with_context(
+                vec![&frame(first, ""), &frame(last, "{}"), "data: [DONE]\n\n"],
+                context.clone(),
+            )
+            .await;
+            if first == "read" && last.is_empty() {
+                assert!(output.contains("event: response.completed"));
+                assert!(output.contains(r#""name":"read""#));
+            } else {
+                assert_eq!(output.matches("event: response.failed").count(), 1);
+                assert!(!output.contains("response.output_item"));
+                assert!(!output.contains("response.completed"));
             }
         }
     }
