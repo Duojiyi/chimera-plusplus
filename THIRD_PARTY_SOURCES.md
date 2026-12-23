@@ -108,7 +108,7 @@ The three engine components above are the primary adoption targets. The outer ma
 | Field | Value |
 |---|---|
 | Source repo | https://github.com/Wangnov/Codex-App-Manager |
-| Source commit | `89b542b9299453dcd833757b10cdb15f6d14d527` |
+| Source commit | `61094c697f55a7acef5ac0de8d818bfdff3d4218` |
 | Source path | `crates/codex-win-engine` |
 | Local path | `Cargo.toml` pinned dependency; adapter in `crates/chimera-runtime/src/manager.rs` |
 | License | MIT |
@@ -119,7 +119,7 @@ The three engine components above are the primary adoption targets. The outer ma
 | Field | Value |
 |---|---|
 | Source repo | https://github.com/Wangnov/Codex-App-Manager |
-| Source commit | `89b542b9299453dcd833757b10cdb15f6d14d527` |
+| Source commit | `61094c697f55a7acef5ac0de8d818bfdff3d4218` |
 | Source path | `crates/codex-theme-engine` and catalog orchestration in `src-tauri/src/app/codex_theme.rs` |
 | Local path | `Cargo.toml` pinned dependency; adapter in `apps/chimera-desktop/src-tauri/src/skin_catalog.rs` |
 | License | MIT |

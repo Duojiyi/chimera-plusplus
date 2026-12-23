@@ -50,11 +50,11 @@ Copyright (c) 2025 Jason Young
 
 3.3 Codex-App-Manager engine
 
-Chimera++ uses the pinned `codex-win-engine` crate from
+Chimera++ uses the pinned `codex-win-engine` and `codex-theme-engine` crates from
 Wangnov/Codex-App-Manager under the MIT License.
 
 Project: https://github.com/Wangnov/Codex-App-Manager
-Source commit: 89b542b9299453dcd833757b10cdb15f6d14d527
+Source commit: 61094c697f55a7acef5ac0de8d818bfdff3d4218
 Copyright (c) 2026 Wangnov
 
 The MIT terms below apply independently to each work listed above.
