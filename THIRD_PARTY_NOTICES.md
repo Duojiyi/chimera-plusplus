@@ -64,9 +64,13 @@ Version 2.9.12 adapts OpenClaw SQLite sessions (`411687cdb2`), Responses
 compaction (`56ac21cf1a`, `8b57c574d6`), parallel tool results (`26ade86e84`),
 Codex MCP timeouts and runtime-managed servers (`e752202c93`, `dfb84fd597`),
 desktop SQLite discovery (`8fb0f4bca9`) and Astra base pricing (`fe60b3a3e4`).
-Anthropic model pagination (`1b6355fa88`), Claude 5.6 adaptive thinking
-(`da8ed8d18f`) and Claude 5.6 / Mistral 5 prices (`310b1c6ce4`) are adapted
-from subsequent commits on the same project's main branch.
+Further adaptations from CC Switch v4.0.61 include model pagination
+(`1b6355fa88`), Claude 5.6 adaptive thinking (`da8ed8d18f`), Claude 5.6 and
+Mistral 5 pricing (`310b1c6ce4`), namespaced custom tools (`a2ab4f4318`),
+Gemini replay matching (`50ebdaba7b`), Responses reasoning content
+(`335270b156`), blank model settings (`12c76c1839`), OpenRouter key usage
+(`9508d02945`), OpenCode clock correction (`029a67b85f`) and MiniMax Code
+advisor usage (`8ef5da9a4a55`).
 
 ## Codex App Manager
 
