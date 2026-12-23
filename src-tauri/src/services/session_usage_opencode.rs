@@ -122,33 +122,38 @@ fn sync_opencode_usage_from_path(
             .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
     let schema = detect_schema(&opencode_conn)?;
     let cursors = load_sync_cursors(db)?;
+    let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(i64::MAX);
 
     // Adapted from farion1231/cc-switch ad22d45a (MIT):
     // 混合布局只统计起点之后更新的消息（毫秒，与 time_updated 同单位）：
     // 不回填旧版本漏算的历史，也避免明细已汇总删除的旧消息被重新导入而重复计数。
     // 必须在 mtime 提前返回之前固定，确保首次识别时就记下起点。
+    let mut repaired_cutoff = false;
     let mixed_cutoff_ms = if schema == OpenCodeSchema::Mixed {
         let cutoff_key = format!("{db_path_str}:mixed-v1-v2-since");
-        match cursors.get(&cutoff_key) {
-            Some(cursor) => cursor.last_modified,
-            None => {
-                let cutoff_ms = match cursors.get(&db_path_str) {
-                    Some(cursor) if cursor.last_modified > 0 => cursor.last_modified / 1_000_000,
-                    _ => 0,
-                };
-                update_sync_state(db, &cutoff_key, cutoff_ms, 0)?;
-                cutoff_ms
-            }
+        let saved = cursors.get(&cutoff_key);
+        let mut cutoff_ms = saved.map_or(last_modified.max(0) / 1_000_000, |c| c.last_modified);
+        // Never permanently pin a future timestamp. Existing request IDs and
+        // rollup identities still guard against duplicate billing on recovery.
+        if cutoff_ms > now_ms {
+            cutoff_ms = 0;
+            repaired_cutoff = true;
         }
+        if saved.is_none() || repaired_cutoff {
+            update_sync_state(db, &cutoff_key, cutoff_ms, 0)?;
+        }
+        cutoff_ms
     } else {
         0
     };
 
-    let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
-
     // A clock correction can put the saved file cursor in the future. Session
     // cursors still prevent reimport of rolled-up records (CC Switch 029a67b85f, MIT).
-    if file_modified == last_modified {
+    if !repaired_cutoff && file_modified == last_modified {
         return Ok(SessionSyncResult {
             imported: 0,
             skipped: 0,
@@ -173,14 +178,21 @@ fn sync_opencode_usage_from_path(
     // 查询所有会话
     let sessions = query_sessions(&opencode_conn, schema)?;
 
-    for (session_id, time_updated) in &sessions {
+    for (session_id, time_updated, message_count) in &sessions {
         // 检查会话是否需要重新同步
         let sync_key = format!("{db_path_str}:{session_id}");
-        let sess_last_modified = cursors
-            .get(&sync_key)
-            .map_or(0, |c| c.last_modified)
-            .max(mixed_cutoff_ms);
-        if *time_updated <= sess_last_modified {
+        let previous = cursors.get(&sync_key);
+        let sess_last_modified = previous.map_or(0, |c| c.last_modified);
+        // A pre-correction message can still hold the session's MAX(time_updated).
+        // The row count uses the offset slot, unused by this SQLite reader until now.
+        let appended =
+            previous.is_some_and(|c| c.last_line_offset > 0 && *message_count > c.last_line_offset);
+        if *time_updated <= mixed_cutoff_ms
+            || (!repaired_cutoff
+                && !appended
+                && sess_last_modified <= now_ms
+                && *time_updated <= sess_last_modified)
+        {
             continue; // 会话未更新（或混合布局下起点之后未更新），跳过
         }
 
@@ -226,7 +238,7 @@ fn sync_opencode_usage_from_path(
         }
 
         // 更新会话级同步状态。失败时不要推进文件级状态，确保下次可重试。
-        if let Err(e) = update_sync_state(db, &sync_key, *time_updated, 0) {
+        if let Err(e) = update_sync_state(db, &sync_key, *time_updated, *message_count) {
             let msg = format!("OpenCode 会话同步状态更新失败 {session_id}: {e}");
             log::warn!("[OPENCODE-SYNC] {msg}");
             result.errors.push(msg);
@@ -251,12 +263,12 @@ fn sync_opencode_usage_from_path(
     Ok(result)
 }
 
-/// 查询所有会话的 (id, sync_watermark)
+/// 查询所有会话的 (id, sync_watermark, message_count)
 /// Adapted from farion1231/cc-switch ad22d45a (MIT).
 fn query_sessions(
     conn: &rusqlite::Connection,
     schema: OpenCodeSchema,
-) -> Result<Vec<(String, i64)>, AppError> {
+) -> Result<Vec<(String, i64, i64)>, AppError> {
     let tables: &[(&str, &str)] = match schema {
         OpenCodeSchema::V1 => &[("session", "message")],
         OpenCodeSchema::V2 => &[("session_v2", "session_message")],
@@ -267,7 +279,8 @@ fn query_sessions(
         .map(|(sessions_table, messages_table)| {
             format!(
                 "SELECT s.id,
-                 MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS sync_watermark
+                 MAX(s.time_updated, COALESCE(MAX(m.time_updated), s.time_updated)) AS sync_watermark,
+                 COUNT(m.id) AS message_count
           FROM {sessions_table} s
           LEFT JOIN {messages_table} m ON m.session_id = s.id
           GROUP BY s.id"
@@ -276,7 +289,7 @@ fn query_sessions(
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     let sql = format!(
-        "SELECT id, MAX(sync_watermark) AS sync_watermark FROM ({queries})
+        "SELECT id, MAX(sync_watermark) AS sync_watermark, SUM(message_count) FROM ({queries})
          GROUP BY id ORDER BY sync_watermark, id"
     );
     let mut stmt = conn
@@ -285,7 +298,11 @@ fn query_sessions(
 
     let rows = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(|e| AppError::Database(format!("查询会话失败: {e}")))?;
 
@@ -770,7 +787,7 @@ mod tests {
         .unwrap();
 
         let sessions = query_sessions(&conn, OpenCodeSchema::V1).unwrap();
-        assert_eq!(sessions, vec![("s1".to_string(), 200)]);
+        assert_eq!(sessions, vec![("s1".to_string(), 200, 1)]);
     }
 
     fn mixed_database() -> rusqlite::Connection {
@@ -886,11 +903,7 @@ mod tests {
             sync_opencode_usage_from_path(&db, &path).unwrap().imported,
             1
         );
-        db.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM proxy_request_logs", [])
-            .unwrap();
+        assert_eq!(db.rollup_and_prune(1).unwrap(), 1);
         update_sync_state(&db, &path.to_string_lossy(), i64::MAX, 0).unwrap();
         add("new", 1000);
         let result = sync_opencode_usage_from_path(&db, &path).unwrap();
@@ -909,6 +922,43 @@ mod tests {
             sync_opencode_usage_from_path(&db, &path).unwrap().imported,
             0
         );
+
+        source
+            .execute(
+                "INSERT INTO session_message VALUES ('after', 'old', 'assistant', 100, 1500, ?1)",
+                [usage_message(30, true)],
+            )
+            .unwrap();
+        update_sync_state(&db, &path.to_string_lossy(), i64::MAX, 0).unwrap();
+        let same_session = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert!(same_session.errors.is_empty());
+        assert_eq!(same_session.imported, 1);
+
+        // Introduce the V1 layout only after the clock correction. Both a newly
+        // computed cutoff and an already-persisted future cutoff must recover.
+        source
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE message (
+                 id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                 time_updated INTEGER, data TEXT
+             );",
+            )
+            .unwrap();
+        let base = path.to_string_lossy();
+        let cutoff = format!("{base}:mixed-v1-v2-since");
+        for (id, key) in [("mixed", base.as_ref()), ("pinned", cutoff.as_str())] {
+            update_sync_state(&db, key, i64::MAX, 0).unwrap();
+            add(id, 1100);
+            let recovered = sync_opencode_usage_from_path(&db, &path).unwrap();
+            assert!(recovered.errors.is_empty());
+            assert_eq!(recovered.imported, 1);
+            assert_eq!(load_sync_cursors(&db).unwrap()[&cutoff].last_modified, 0);
+            assert_eq!(
+                sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+                0
+            );
+        }
     }
 
     #[test]

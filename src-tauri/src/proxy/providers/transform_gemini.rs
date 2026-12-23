@@ -863,10 +863,14 @@ fn matches_shadow_text(content: Option<&Value>, shadow: &Value) -> bool {
             let Some(text) = part.get("text").and_then(Value::as_str) else {
                 return false;
             };
-            visible.push(text);
+            // The outbound conversion omits empty text parts. A trailing part
+            // can carry the signature and must remain in the replayed shadow.
+            if !text.is_empty() {
+                visible.push(text);
+            }
         }
     }
-    if !visible.iter().any(|text| !text.is_empty()) {
+    if visible.is_empty() {
         return false;
     }
     match content {
@@ -2290,6 +2294,25 @@ mod tests {
             result["contents"][3]["parts"],
             json!([{"text":"Same answer","thoughtSignature":"main"}])
         );
+    }
+
+    #[test]
+    fn positional_replay_keeps_signatures_on_empty_parts_after_a_round_trip() {
+        let store = GeminiShadowStore::with_limits(8, 4);
+        let parts = json!([{"text":"Hello"},{"text":"","thoughtSignature":"sig"}]);
+        let response = gemini_to_anthropic_with_shadow(
+            json!({"candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]}),
+            Some(&store), Some("prov"), Some("sess"),
+        ).unwrap();
+        assert_eq!(response["content"], json!([{"type":"text","text":"Hello"}]));
+        let replay = anthropic_to_gemini_with_shadow(
+            json!({"messages":[{"role":"user","content":"Start"},response]}),
+            Some(&store),
+            Some("prov"),
+            Some("sess"),
+        )
+        .unwrap();
+        assert_eq!(replay["contents"][1]["parts"], parts);
     }
 
     #[test]

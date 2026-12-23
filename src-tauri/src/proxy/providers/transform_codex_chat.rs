@@ -302,8 +302,39 @@ fn collect_response_tool(
 }
 
 impl CodexToolContext {
-    pub(crate) fn chat_tools(&self) -> &[Value] {
-        &self.chat_tools
+    /// Narrow declarations, but keep the full context for decoding historical calls.
+    /// Both the Chat and Anthropic bridges consume the same selection.
+    pub(crate) fn select_chat_tools(
+        &self,
+        choice: Option<&Value>,
+    ) -> Result<(Vec<&Value>, Option<Value>), ProxyError> {
+        let Some(allowed) = choice.filter(|tc| tc["type"] == "allowed_tools") else {
+            return Ok((
+                self.chat_tools.iter().collect(),
+                choice.map(|tc| responses_tool_choice_to_chat(tc, self)),
+            ));
+        };
+        let names = allowed_chat_names(allowed, self);
+        let tools: Vec<_> = self
+            .chat_tools
+            .iter()
+            .filter(|tool| chat_tool_name(tool).is_some_and(|name| names.contains(name)))
+            .collect();
+        let required = allowed["mode"] == "required";
+        let mapped = match tools.as_slice() {
+            [] if required => {
+                return Err(ProxyError::InvalidRequest(
+                    "No supported tool matches the required allowed_tools list".to_string(),
+                ))
+            }
+            [] => None,
+            [only] if required => Some(json!({
+                "type":"function", "function":{"name":only["function"]["name"]}
+            })),
+            _ if required => Some(json!("required")),
+            _ => Some(json!("auto")),
+        };
+        Ok((tools, mapped))
     }
 
     pub(crate) fn lookup_chat_name(&self, chat_name: &str) -> Option<&CodexToolSpec> {
@@ -327,9 +358,12 @@ impl CodexToolContext {
     }
 
     pub(crate) fn has_longer_chat_name(&self, prefix: &str) -> bool {
-        self.chat_name_to_spec
-            .keys()
-            .any(|name| name.len() > prefix.len() && name.starts_with(prefix))
+        let extends = |name: &str| name.len() > prefix.len() && name.starts_with(prefix);
+        self.chat_name_to_spec.iter().any(|(name, spec)| {
+            extends(name)
+                || (spec.namespace.as_deref() == Some(DEFAULT_TOOL_NAMESPACE)
+                    && extends(&spec.name))
+        })
     }
 
     pub(crate) fn is_custom_tool_chat_name(&self, chat_name: &str) -> bool {
@@ -556,26 +590,13 @@ pub fn responses_to_chat_completions_with_reasoning_for_upstream(
 
     apply_reasoning_options(&mut result, &body, model, reasoning_config);
 
-    let allowed = body
-        .get("tool_choice")
-        .and_then(|choice| allowed_tools_choice_to_chat(choice, &tool_context));
-    let tools: Vec<Value> = match &allowed {
-        Some((_, names)) => tool_context
-            .chat_tools()
-            .iter()
-            .filter(|tool| chat_tool_name(tool).is_some_and(|name| names.contains(name)))
-            .cloned()
-            .collect(),
-        None => tool_context.chat_tools().to_vec(),
-    };
+    let (tools, choice) = tool_context.select_chat_tools(body.get("tool_choice"))?;
     if !tools.is_empty() {
         result["tools"] = json!(tools);
     }
 
-    if let Some((choice, _)) = allowed {
+    if let Some(choice) = choice {
         result["tool_choice"] = choice;
-    } else if let Some(tool_choice) = body.get("tool_choice") {
-        result["tool_choice"] = responses_tool_choice_to_chat(tool_choice, &tool_context);
     }
 
     for key in EXTRA_CHAT_PASSTHROUGH_FIELDS {
@@ -2454,22 +2475,9 @@ fn chat_tool_name(tool: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Map a Responses `allowed_tools` selector to Chat: the chat tool names it
-/// allows and the strictest Chat `tool_choice` with the same meaning.
-///
-/// Chat has no allowed-tools selector, so the tools list itself is narrowed to
-/// the allowed set. `mode: "required"` becomes `"required"`, or a named
-/// function when exactly one tool is allowed; any other mode stays `"auto"`.
-/// Returns `None` when none of the allowed tools reaches the Chat tools list
-/// (only hosted tools such as web_search); the caller then degrades the
-/// selector like any other hosted one.
-fn allowed_tools_choice_to_chat(
-    tool_choice: &Value,
-    tool_context: &CodexToolContext,
-) -> Option<(Value, HashSet<String>)> {
-    if tool_choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
-        return None;
-    }
+/// Only declared identities can be selected. An invented namespace must not
+/// match a literal top-level tool whose name happens to look flattened.
+fn allowed_chat_names(tool_choice: &Value, tool_context: &CodexToolContext) -> HashSet<String> {
     let entries = tool_choice
         .get("tools")
         .and_then(Value::as_array)
@@ -2479,12 +2487,31 @@ fn allowed_tools_choice_to_chat(
     for entry in entries {
         let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
         match entry.get("type").and_then(Value::as_str) {
-            Some("function" | "custom") => {
+            Some(kind @ ("function" | "custom")) => {
                 let namespace = entry.get("namespace").and_then(Value::as_str);
-                requested.insert(tool_context.chat_name_for_response_function(name, namespace));
+                let chat_name = tool_context.chat_name_for_response_function(name, namespace);
+                let Some(spec) = tool_context.chat_name_to_spec.get(&chat_name) else {
+                    continue;
+                };
+                if spec.name == name.trim()
+                    && spec.kind != CodexToolKind::ToolSearch
+                    && (spec.kind == CodexToolKind::Custom) == (kind == "custom")
+                    && spec.namespace.as_deref().unwrap_or(DEFAULT_TOOL_NAMESPACE)
+                        == normalize_tool_namespace(namespace)
+                            .as_deref()
+                            .unwrap_or(DEFAULT_TOOL_NAMESPACE)
+                {
+                    requested.insert(chat_name);
+                }
             }
             Some("tool_search") => {
-                requested.insert(TOOL_SEARCH_PROXY_NAME.to_string());
+                if tool_context
+                    .chat_name_to_spec
+                    .get(TOOL_SEARCH_PROXY_NAME)
+                    .is_some_and(|spec| spec.kind == CodexToolKind::ToolSearch)
+                {
+                    requested.insert(TOOL_SEARCH_PROXY_NAME.to_string());
+                }
             }
             Some("namespace") => {
                 requested.extend(
@@ -2498,26 +2525,7 @@ fn allowed_tools_choice_to_chat(
             _ => {}
         }
     }
-    let names: HashSet<String> = tool_context
-        .chat_tools()
-        .iter()
-        .filter_map(chat_tool_name)
-        .filter(|name| requested.contains(*name))
-        .map(ToString::to_string)
-        .collect();
-    if names.is_empty() {
-        return None;
-    }
-    let required = tool_choice.get("mode").and_then(Value::as_str) == Some("required");
-    let choice = match names.iter().next() {
-        Some(only) if required && names.len() == 1 => json!({
-            "type": "function",
-            "function": {"name": only}
-        }),
-        _ if required => json!("required"),
-        _ => json!("auto"),
-    };
-    Some((choice, names))
+    requested
 }
 
 fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolContext) -> Value {
@@ -2547,7 +2555,7 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolCo
             })
         }
         // Hosted-tool selectors (web_search, web_search_preview, file_search,
-        // image_generation, an allowed_tools list with only hosted tools, ...)
+        // image_generation, ...)
         // point at tools the tool context never forwards, and strict gateways
         // 400 on the raw OpenAI object.
         // Degrade to "auto" like the Anthropic bridge; when no tools remain,
@@ -6613,7 +6621,6 @@ late-b"
             json!({"type": "web_search_preview"}),
             json!({"type": "file_search"}),
             json!({"type": "image_generation"}),
-            json!({"type": "allowed_tools", "mode": "auto", "tools": [{"type": "web_search"}]}),
         ] {
             let result = responses_to_chat_completions(json!({
                 "model": "gpt-5.4",
@@ -6655,6 +6662,30 @@ late-b"
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn allowed_tools_must_never_expand_when_nothing_matches() {
+        for entry in [
+            json!({"type":"web_search"}),
+            json!({"type":"custom","name":"edit","namespace":"workspace"}),
+            json!({"type":"function","name":"edit","namespace":"workspace"}),
+            json!({"type":"tool_search"}),
+        ] {
+            let mut request = json!({
+                "model":"m","input":"hi",
+                "tools":[{"type":"function","name":"workspace__edit"},{"type":"function","name":"tool_search"}],
+                "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[entry]}
+            });
+            let auto = responses_to_chat_completions(request.clone()).unwrap();
+            assert!(auto.get("tools").is_none());
+            assert!(auto.get("tool_choice").is_none());
+            request["tool_choice"]["mode"] = json!("required");
+            assert!(matches!(
+                responses_to_chat_completions(request),
+                Err(ProxyError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[test]

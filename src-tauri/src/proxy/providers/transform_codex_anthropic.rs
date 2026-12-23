@@ -394,9 +394,9 @@ pub fn responses_request_to_anthropic(
 
     // Reuse the Codex tool context so function, namespace, custom, tool_search, and
     // dynamically loaded tools all receive stable flat names upstream.
-    let anth_tools: Vec<Value> = tool_context
-        .chat_tools()
-        .iter()
+    let (tools, choice) = tool_context.select_chat_tools(body.get("tool_choice"))?;
+    let anth_tools: Vec<Value> = tools
+        .into_iter()
         .filter_map(chat_tool_to_anthropic_tool)
         .collect();
     let has_tools = !anth_tools.is_empty();
@@ -409,8 +409,8 @@ pub fn responses_request_to_anthropic(
     // tools"), and that 400 is non-retryable — so a request whose only tools were
     // unsupported hosted tools (for example web_search) must drop tool_choice too.
     if has_tools {
-        if let Some(tc) = body.get("tool_choice") {
-            let mapped = map_tool_choice_to_anthropic(tc, &tool_context);
+        if let Some(tc) = choice {
+            let mapped = map_tool_choice_to_anthropic(&tc);
             let forced = matches!(
                 mapped.get("type").and_then(|value| value.as_str()),
                 Some("any" | "tool")
@@ -493,8 +493,8 @@ fn chat_tool_to_anthropic_tool(chat_tool: &Value) -> Option<Value> {
     Some(tool)
 }
 
-/// tool_choice: Responses → Anthropic (the reverse of `map_tool_choice_to_responses`)
-fn map_tool_choice_to_anthropic(tool_choice: &Value, tool_context: &CodexToolContext) -> Value {
+/// Convert the shared, already flattened Chat choice to Anthropic Messages.
+fn map_tool_choice_to_anthropic(tool_choice: &Value) -> Value {
     match tool_choice {
         Value::String(s) => match s.as_str() {
             "required" => json!({ "type": "any" }),
@@ -502,21 +502,9 @@ fn map_tool_choice_to_anthropic(tool_choice: &Value, tool_context: &CodexToolCon
             "none" => json!({ "type": "none" }),
             _ => json!({ "type": "auto" }),
         },
-        Value::Object(obj) => match obj.get("type").and_then(|t| t.as_str()) {
-            Some("function" | "custom") => {
-                let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let namespace = obj.get("namespace").and_then(|value| value.as_str());
-                let upstream_name = tool_context.chat_name_for_response_function(name, namespace);
-                json!({ "type": "tool", "name": upstream_name })
-            }
-            Some("tool_search") => {
-                json!({ "type": "tool", "name": TOOL_SEARCH_PROXY_NAME })
-            }
-            // Other object shapes (allowed_tools / hosted-tool selectors, etc.) are
-            // not recognized by Anthropic; downgrade to auto to avoid passing OpenAI's
-            // raw structure through and causing a 400.
-            _ => json!({ "type": "auto" }),
-        },
+        Value::Object(_) if tool_choice["type"] == "function" => {
+            json!({ "type":"tool", "name":tool_choice["function"]["name"] })
+        }
         _ => json!({ "type": "auto" }),
     }
 }
@@ -3143,7 +3131,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_unknown_object_tool_choice_degrades_to_auto() {
+    fn empty_allowed_tools_drops_declarations_and_choice() {
         let input = json!({
             "model": "c",
             "max_output_tokens": 100,
@@ -3152,7 +3140,38 @@ mod tests {
             "tool_choice": { "type": "allowed_tools", "tools": [] }
         });
         let result = responses_request_to_anthropic(input, 4096).unwrap();
-        assert_eq!(result["tool_choice"], json!({ "type": "auto" }));
+        assert!(result.get("tools").is_none());
+        assert!(result.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn allowed_tools_filters_namespaced_custom_tools_before_mapping_choice() {
+        let read = json!({"type":"function","name":"read"});
+        let edit = json!({"type":"custom","name":"edit","namespace":"workspace"});
+        let request = |mode: &str, allowed: Value| {
+            json!({
+                "model":"c", "input":[{"role":"user","content":"hi"}],
+                "tools":[read, {"type":"namespace","name":"workspace","tools":[{"type":"custom","name":"edit"}]}],
+                "tool_choice":{"type":"allowed_tools","mode":mode,"tools":allowed}
+            })
+        };
+        for (entry, name) in [(&read, "read"), (&edit, "workspace__edit")] {
+            let response =
+                responses_request_to_anthropic(request("required", json!([entry])), 4096).unwrap();
+            assert_eq!(response["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(response["tools"][0]["name"], name);
+            assert_eq!(response["tool_choice"], json!({"type":"tool","name":name}));
+        }
+        let multiple =
+            responses_request_to_anthropic(request("required", json!([read, edit])), 4096).unwrap();
+        assert_eq!(multiple["tool_choice"], json!({"type":"any"}));
+        let auto = responses_request_to_anthropic(request("auto", json!([edit])), 4096).unwrap();
+        assert_eq!(auto["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(auto["tool_choice"], json!({"type":"auto"}));
+        assert!(matches!(
+            responses_request_to_anthropic(request("required", json!([])), 4096),
+            Err(ProxyError::InvalidRequest(_))
+        ));
     }
 
     // ==================== SSE aggregation fallback ====================

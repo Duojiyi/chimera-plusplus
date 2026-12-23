@@ -347,7 +347,11 @@ impl ChatToResponsesState {
                 if !state.added && !name.is_empty() {
                     // Gateways send either a cumulative name or separate fragments.
                     // Keep the whole identity until the first arguments arrive.
-                    if name.starts_with(&state.name) {
+                    if state.name.is_empty()
+                        || (name.starts_with(&state.name)
+                            && (self.tool_context.lookup_chat_name(name).is_some()
+                                || self.tool_context.has_longer_chat_name(name)))
+                    {
                         state.name.clone_from(name);
                     } else {
                         state.name.push_str(name);
@@ -407,7 +411,10 @@ impl ChatToResponsesState {
             if state.call_id.is_empty() || state.name.is_empty() {
                 break;
             }
-            if state.arguments.is_empty() && self.tool_context.has_longer_chat_name(&state.name) {
+            if self.tool_context.has_longer_chat_name(&state.name)
+                && (state.arguments.is_empty()
+                    || self.tool_context.lookup_chat_name(&state.name).is_none())
+            {
                 break;
             }
 
@@ -1279,19 +1286,76 @@ mod tests {
     async fn split_tool_names_keep_their_namespace_from_start_to_finish() {
         let request = json!({
             "tools": [
-                {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]},
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "custom", "name": "exec"}, {"type": "custom", "name": "apply_patch"},
+                    {"type": "custom", "name": "llm_query"}
+                ]},
+                {"type":"function","name":"apply"},
                 {"type": "namespace", "name": "mcp__server", "tools": [{"type": "function", "name": "exec"}]}
             ]
         });
         let context =
             super::super::transform_codex_chat::build_codex_tool_context_from_request(&request);
         assert!(context.lookup_chat_name("exec").is_none());
-        for (ns, kind, suffix) in [
-            ("mcp__server", "function_call", "exec"),
-            ("functions", "custom_tool_call", "exec"),
-            ("functions", "custom_tool_call", "functions__exec"),
+        for (prefix, suffix, ns, kind, name) in [
+            (
+                "l",
+                "lm_query",
+                "functions",
+                "custom_tool_call",
+                "llm_query",
+            ),
+            (
+                "apply",
+                "_patch",
+                "functions",
+                "custom_tool_call",
+                "apply_patch",
+            ),
+            (
+                "apply",
+                "apply_patch",
+                "functions",
+                "custom_tool_call",
+                "apply_patch",
+            ),
+            (
+                "mcp__server__",
+                "exec",
+                "mcp__server",
+                "function_call",
+                "exec",
+            ),
+            (
+                "functions__",
+                "exec",
+                "functions",
+                "custom_tool_call",
+                "exec",
+            ),
+            (
+                "functions__",
+                "functions__exec",
+                "functions",
+                "custom_tool_call",
+                "exec",
+            ),
+            (
+                "apply_",
+                "patch",
+                "functions",
+                "custom_tool_call",
+                "apply_patch",
+            ),
+            (
+                "apply_",
+                "apply_patch",
+                "functions",
+                "custom_tool_call",
+                "apply_patch",
+            ),
         ] {
-            let start = json!({"id":"c1", "function":{"name":format!("{ns}__")}});
+            let start = json!({"id":"c1", "function":{"name":prefix}});
             let end = json!({"function":{"name":suffix, "arguments":r#"{"input":"sample"}"#}});
             let frame = |call: Value| {
                 let chunk = json!({"id":"r1","choices":[{"delta":{"tool_calls":[call]}}]});
@@ -1311,7 +1375,7 @@ mod tests {
             ] {
                 assert_eq!(item["type"], kind);
                 assert_eq!(item["namespace"], ns);
-                assert_eq!(item["name"], "exec");
+                assert_eq!(item["name"], name);
             }
             if kind == "custom_tool_call" {
                 assert_eq!(

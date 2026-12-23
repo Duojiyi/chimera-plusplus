@@ -2942,12 +2942,14 @@ impl RequestForwarder {
                     // Claude→Responses gateways can also return a semantic failure in an
                     // HTTP 2xx Response object. Validate buffered/JSON bodies inside the
                     // retry loop so an early failure can still select another provider.
-                    response = self.validate_responses_success_response(response).await?;
+                    response = self
+                        .validate_responses_success_response(response, body)
+                        .await?;
                 } else {
                     // Delay committing the downstream stream until the upstream emits
                     // either productive output or a valid non-failure terminal event.
                     // A response.failed/error before output remains failover-safe.
-                    response = self.validate_responses_stream_start(response).await?;
+                    response = self.validate_responses_stream_start(response, body).await?;
                 }
             } else if let Some(request) = opaque_state_request
                 .as_ref()
@@ -3057,6 +3059,7 @@ impl RequestForwarder {
     async fn validate_responses_success_response(
         &self,
         response: ProxyResponse,
+        request: &Value,
     ) -> Result<ProxyResponse, ProxyError> {
         let status = response.status();
         let headers = response.headers().clone();
@@ -3073,7 +3076,7 @@ impl RequestForwarder {
         };
 
         if let Some(message) = responses_error_envelope_message(&decoded) {
-            if let Some(rejection) = responses_envelope_opaque_rejection(&decoded) {
+            if let Some(rejection) = responses_envelope_opaque_rejection(&decoded, request) {
                 return Err(rejection);
             }
             return Err(ProxyError::TransformError(format!(
@@ -3165,6 +3168,7 @@ impl RequestForwarder {
     async fn validate_responses_stream_start(
         &self,
         response: ProxyResponse,
+        request: &Value,
     ) -> Result<ProxyResponse, ProxyError> {
         const MAX_PRIME_BYTES: usize = 256 * 1024;
 
@@ -3190,13 +3194,15 @@ impl RequestForwarder {
             };
 
             let Some(chunk) = next else {
-                if let Some(outcome) = inspect_responses_json_document(&parse_buffer) {
+                if let Some(outcome) = inspect_responses_json_document(&parse_buffer, request) {
                     outcome?;
                     let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok));
                     return Ok(ProxyResponse::streamed(status, headers, replay));
                 }
                 if !parse_buffer.trim().is_empty() {
-                    if let Some(outcome) = inspect_responses_start_event(parse_buffer.trim()) {
+                    if let Some(outcome) =
+                        inspect_responses_start_event(parse_buffer.trim(), request)
+                    {
                         outcome?;
                         let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok));
                         return Ok(ProxyResponse::streamed(status, headers, replay));
@@ -3219,14 +3225,14 @@ impl RequestForwarder {
             // Responses JSON document without a JSON content-type. Recognize that
             // shape before looking for SSE delimiters; pretty-printed JSON may itself
             // contain blank lines and must stay intact.
-            if let Some(outcome) = inspect_responses_json_document(&parse_buffer) {
+            if let Some(outcome) = inspect_responses_json_document(&parse_buffer, request) {
                 outcome?;
                 let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
                 return Ok(ProxyResponse::streamed(status, headers, replay));
             }
 
             while let Some(block) = crate::proxy::sse::take_sse_block(&mut parse_buffer) {
-                if let Some(outcome) = inspect_responses_start_event(&block) {
+                if let Some(outcome) = inspect_responses_start_event(&block, request) {
                     outcome?;
                     let replay =
                         futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
@@ -3744,14 +3750,17 @@ fn codex_anthropic_cache_config(config: &OptimizerConfig) -> OptimizerConfig {
 /// A streaming request may receive a whole JSON document even when the gateway
 /// omits `application/json`. `None` means either "not JSON" or "not complete yet";
 /// a parsed document is safe to commit unless it is a semantic failure envelope.
-fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError>> {
+fn inspect_responses_json_document(
+    buffer: &str,
+    request: &Value,
+) -> Option<Result<(), ProxyError>> {
     let trimmed = buffer.trim();
     if !matches!(trimmed.as_bytes().first(), Some(b'{') | Some(b'[')) {
         return None;
     }
     let _: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_message(trimmed.as_bytes()) {
-        if let Some(rejection) = responses_envelope_opaque_rejection(trimmed.as_bytes()) {
+        if let Some(rejection) = responses_envelope_opaque_rejection(trimmed.as_bytes(), request) {
             return Some(Err(rejection));
         }
         return Some(Err(ProxyError::TransformError(format!(
@@ -3765,16 +3774,12 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
 /// （#9424）。这种失败改成上游 400，回到重试循环和 HTTP 报错一样做密文整流；
 /// 其余失败照旧当转换错误，可以换下一家。
 // Adapted from farion1231/cc-switch 4151bc33, 24eb40c6 (MIT)
-fn opaque_rejection_before_output(error: &Value) -> Option<ProxyError> {
-    super::opaque_state_rectifier::in_stream_rejection(error, &Value::Null)
-}
-
-fn responses_envelope_opaque_rejection(body: &[u8]) -> Option<ProxyError> {
+fn responses_envelope_opaque_rejection(body: &[u8], request: &Value) -> Option<ProxyError> {
     let value: Value = serde_json::from_slice(body).ok()?;
     value
         .get("error")
         .filter(|error| !error.is_null())
-        .and_then(opaque_rejection_before_output)
+        .and_then(|error| super::opaque_state_rectifier::in_stream_rejection(error, request))
 }
 
 enum StreamStart {
@@ -3830,7 +3835,7 @@ fn opaque_state_stream_start(block: &str, request: &Value) -> StreamStart {
 /// Inspect one complete Responses SSE block while the response is still inside
 /// the retry loop. `None` means the event is lifecycle-only and priming should
 /// continue; `Some(Ok(()))` means it is safe to commit/replay the stream.
-fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> {
+fn inspect_responses_start_event(block: &str, request: &Value) -> Option<Result<(), ProxyError>> {
     let mut named_event = None;
     let mut data_lines = Vec::new();
     for line in block.lines() {
@@ -3863,7 +3868,8 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     ) || response.get("error").is_some_and(|error| !error.is_null())
     {
         let error = response.get("error").unwrap_or(response);
-        if let Some(rejection) = opaque_rejection_before_output(error) {
+        if let Some(rejection) = super::opaque_state_rectifier::in_stream_rejection(error, request)
+        {
             return Some(Err(rejection));
         }
         let message = error
@@ -3885,7 +3891,9 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     match event {
         "response.failed" | "error" => {
             let error = response.get("error").unwrap_or(response);
-            if let Some(rejection) = opaque_rejection_before_output(error) {
+            if let Some(rejection) =
+                super::opaque_state_rectifier::in_stream_rejection(error, request)
+            {
                 return Some(Err(rejection));
             }
             let message = error
@@ -5368,7 +5376,7 @@ value"
 ",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}"
         );
-        assert!(inspect_responses_start_event(created).is_none());
+        assert!(inspect_responses_start_event(created, &Value::Null).is_none());
 
         let failed = concat!(
             "event: response.failed
@@ -5376,7 +5384,7 @@ value"
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}}"
         );
         assert!(matches!(
-            inspect_responses_start_event(failed),
+            inspect_responses_start_event(failed, &Value::Null),
             Some(Err(ProxyError::TransformError(message))) if message.contains("boom")
         ));
 
@@ -5385,7 +5393,64 @@ value"
 ",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}"
         );
-        assert!(matches!(inspect_responses_start_event(delta), Some(Ok(()))));
+        assert!(matches!(
+            inspect_responses_start_event(delta, &Value::Null),
+            Some(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn responses_2xx_content_rejections_require_matching_replay_data() {
+        use crate::proxy::providers::reasoning_bridge::encode_openai_reasoning_item;
+        let signature = encode_openai_reasoning_item(&json!({
+            "type":"reasoning", "content":[{"type":"reasoning_text","text":"sample"}]
+        }))
+        .unwrap();
+        let request = json!({"messages":[{"role":"assistant","content":[
+            {"type":"thinking","thinking":"","signature":signature},
+            {"type":"text","text":"reply"}
+        ]}]});
+        let error =
+            json!({"message":"Invalid 'input[1].content': array too long, maximum length 0"});
+        let failed = json!({"status":"failed","error":error});
+        let stream = format!(
+            "event: response.failed\ndata: {}",
+            json!({"response":failed})
+        );
+        let doc = failed.to_string();
+        for (body, eligible) in [(&request, true), (&Value::Null, false)] {
+            for result in [
+                inspect_responses_json_document(&doc, body),
+                inspect_responses_start_event(&stream, body),
+            ] {
+                let error = result.unwrap().unwrap_err();
+                if eligible {
+                    assert!(matches!(
+                        error,
+                        ProxyError::UpstreamError { status: 400, .. }
+                    ));
+                    let rejection = detect_opaque_state_rejection(
+                        &error,
+                        &RectifierConfig::default(),
+                        Some(body),
+                        false,
+                    )
+                    .unwrap();
+                    let mut retry = body.clone();
+                    assert_eq!(
+                        rectify_claude_responses_replay(&mut retry, rejection)
+                            .removed_reasoning_items,
+                        1
+                    );
+                    assert_eq!(
+                        retry["messages"][0]["content"],
+                        json!([{"type":"text","text":"reply"}])
+                    );
+                } else {
+                    assert!(matches!(error, ProxyError::TransformError(_)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -5396,14 +5461,18 @@ value"
                     "status": "completed",
 
                     "output": []
-                }"#
+                }"#,
+                &Value::Null
             ),
             Some(Ok(()))
         ));
-        assert!(inspect_responses_json_document(r#"{"status":"completed""#).is_none());
+        assert!(
+            inspect_responses_json_document(r#"{"status":"completed""#, &Value::Null).is_none()
+        );
 
         let failed = inspect_responses_json_document(
             r#"{"status":"failed","error":{"message":"backend unavailable"}}"#,
+            &Value::Null,
         );
         assert!(
             matches!(failed, Some(Err(ProxyError::TransformError(message))) if message.contains("backend unavailable"))
