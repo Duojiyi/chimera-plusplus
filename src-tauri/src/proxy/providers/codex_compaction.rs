@@ -395,8 +395,12 @@ where
                         if block.trim().is_empty() {
                             continue;
                         }
-                        for event in state.handle_block(&block) {
-                            yield Ok(event);
+                        match state.handle_block(&block) {
+                            Ok(events) => for event in events { yield Ok(event); },
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
                         }
                     }
                 }
@@ -409,9 +413,16 @@ where
 
         let tail = sse.take_tail();
         if !tail.trim().is_empty() {
-            for event in state.handle_block(&tail) {
-                yield Ok(event);
+            match state.handle_block(&tail) {
+                Ok(events) => for event in events { yield Ok(event); },
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
             }
+        }
+        if !state.pending.is_empty() {
+            yield Err(NativeCompactionState::unresolved_eof());
         }
     }
 }
@@ -420,79 +431,143 @@ where
 struct NativeCompactionState {
     done_items: Vec<Value>,
     next_output_index: u64,
-    // An added item can start empty and acquire its payload at done. Hold
-    // that event until the item is known to be usable.
-    pending_added: std::collections::HashMap<u64, Value>,
+    // An empty added item can acquire its payload at done. Until then all
+    // subsequent indices depend on whether that item will be retained.
+    pending: std::collections::HashSet<u64>,
+    queued: Vec<String>,
+    queued_bytes: usize,
     discarded: Vec<u64>,
 }
 
 impl NativeCompactionState {
-    fn forwarded_index(&self, index: u64) -> u64 {
-        index.saturating_sub(self.discarded.partition_point(|&n| n < index) as u64)
+    fn unresolved_eof() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Compaction stream ended before the pending output was resolved",
+        )
     }
 
-    fn handle_block(&mut self, block: &str) -> Vec<Bytes> {
-        let passthrough = || vec![Bytes::from(format!("{block}\n\n"))];
+    fn discard(&mut self, index: u64) {
+        if let Err(at) = self.discarded.binary_search(&index) {
+            self.discarded.insert(at, index);
+        }
+    }
+
+    fn parse_event(block: &str) -> Option<Value> {
         let data = split_sse_lines(block)
             .into_iter()
             .filter_map(|line| strip_sse_field(line, "data"))
             .collect::<Vec<_>>()
             .join("\n");
-        let Ok(mut event) = serde_json::from_str::<Value>(&data) else {
-            return passthrough();
-        };
+        serde_json::from_str(&data).ok()
+    }
 
-        let Some(kind) = event.get("type").and_then(Value::as_str) else {
-            return passthrough();
-        };
-        if kind == "response.completed" {
-            return self.finish(event);
-        }
-        let index = event.get("output_index").and_then(Value::as_u64);
-        let mut forwarded = Vec::new();
-        if kind == "response.output_item.added"
-            && event.get("item").is_some_and(is_empty_compaction)
+    fn handle_block(&mut self, block: &str) -> std::io::Result<Vec<Bytes>> {
+        if !self.pending.is_empty()
+            && split_sse_lines(block)
+                .into_iter()
+                .any(|line| strip_sse_field(line, "data").is_some_and(|s| s.trim() == "[DONE]"))
         {
-            if let Some(index) = index {
-                self.pending_added.insert(index, event);
-            }
-            return forwarded;
+            return Err(Self::unresolved_eof());
         }
-        if kind == "response.output_item.done" {
-            let added = index.and_then(|i| self.pending_added.remove(&i));
-            if event.get("item").is_some_and(is_empty_compaction) {
-                if let Some(index) = index {
-                    if let Err(at) = self.discarded.binary_search(&index) {
-                        self.discarded.insert(at, index);
+        let Some(event) = Self::parse_event(block) else {
+            return Ok(vec![Bytes::from(format!("{block}\n\n"))]);
+        };
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                split_sse_lines(block)
+                    .into_iter()
+                    .find_map(|line| strip_sse_field(line, "event"))
+            })
+            .unwrap_or_default();
+        let empty = event.get("item").is_some_and(is_empty_compaction);
+        if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
+            match kind {
+                "response.output_item.added" if empty => {
+                    self.pending.insert(index);
+                }
+                "response.output_item.done" => {
+                    self.pending.remove(&index);
+                    if empty {
+                        self.discard(index);
                     }
                 }
-                return forwarded;
+                _ => {}
             }
-            if let Some(index) = index {
-                let mapped = self.forwarded_index(index);
-                self.next_output_index = self.next_output_index.max(mapped.saturating_add(1));
-                if let Some(mut added) = added {
-                    added["output_index"] = json!(mapped);
-                    forwarded.push(response_event_with("response.output_item.added", added));
+        } else if empty {
+            return Ok(Vec::new());
+        }
+        if matches!(
+            kind,
+            "response.completed" | "response.failed" | "response.incomplete" | "error"
+        ) {
+            // Some upstreams skip done and send the payload only at completion.
+            for index in std::mem::take(&mut self.pending) {
+                let final_item = event.pointer(&format!("/response/output/{index}"));
+                if !final_item
+                    .is_some_and(|item| is_compaction_item(item) && !is_empty_compaction(item))
+                {
+                    self.discard(index);
                 }
             }
+        }
+        if !self.pending.is_empty() {
+            self.queued_bytes = self.queued_bytes.saturating_add(block.len());
+            if self.queued_bytes > crate::security_limits::MAX_SSE_FRAME_BYTES
+                || self.queued.len() >= 65_536
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Unresolved compaction events exceeded the buffer limit",
+                ));
+            }
+            self.queued.push(block.to_owned());
+            return Ok(Vec::new());
+        }
+        let mut forwarded = Vec::new();
+        self.queued_bytes = 0;
+        for queued in std::mem::take(&mut self.queued) {
+            if let Some(value) = Self::parse_event(&queued) {
+                forwarded.extend(self.forward_item(&queued, value));
+            }
+        }
+        if kind == "response.completed" {
+            forwarded.extend(self.finish(event));
+        } else if matches!(kind, "error" | "response.failed" | "response.incomplete") {
+            forwarded.push(Bytes::from(format!("{block}\n\n")));
+        } else {
+            forwarded.extend(self.forward_item(block, event));
+        }
+        Ok(forwarded)
+    }
+
+    fn forward_item(&mut self, block: &str, mut event: Value) -> Option<Bytes> {
+        let done = event.get("type").and_then(Value::as_str) == Some("response.output_item.done");
+        let mut changed = false;
+        if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
+            // A successful lookup means this event belongs to a discarded item.
+            let before = self.discarded.binary_search(&index).err()?;
+            let mapped = index.saturating_sub(before as u64);
+            if done {
+                self.next_output_index = self.next_output_index.max(mapped.saturating_add(1));
+            }
+            if mapped != index {
+                event["output_index"] = json!(mapped);
+                changed = true;
+            }
+        }
+        if done {
             if let Some(item) = event.get("item") {
                 self.done_items.push(item.clone());
             }
         }
-        // Content parts, text deltas and item events share one index space.
-        // Only re-encode events whose indices actually change.
-        if let Some(index) = index {
-            let mapped = self.forwarded_index(index);
-            if mapped != index {
-                let kind = kind.to_string();
-                event["output_index"] = json!(mapped);
-                forwarded.push(response_event_with(&kind, event));
-                return forwarded;
-            }
+        if changed {
+            let kind = event.get("type").and_then(Value::as_str)?.to_owned();
+            return Some(response_event_with(&kind, event));
         }
-        forwarded.push(Bytes::from(format!("{block}\n\n")));
-        forwarded
+        Some(Bytes::from(format!("{block}\n\n")))
     }
 
     fn finish(&mut self, event: Value) -> Vec<Bytes> {
@@ -712,16 +787,31 @@ mod tests {
         let blank = json!({"type":"compaction","id":"empty","encrypted_content":" "});
         let message = json!({"type":"message","id":"answer","role":"assistant",
             "content":[{"type":"output_text","text":"summary"}]});
-        for output in [json!([blank, message]), json!([])] {
-            let stream = [
+        for (output, done_at) in [
+            (json!([blank, message]), Some(1)),
+            (json!([]), Some(1)),
+            (json!([blank, message]), Some(2)),
+            (json!([blank, message]), Some(5)),
+            (json!([blank, message]), None),
+        ] {
+            let mut stream = vec![
                 json!({"type":"response.output_item.added","item":blank,"output_index":0}),
-                json!({"type":"response.output_item.done","item":blank,"output_index":0}),
                 json!({"type":"response.output_item.added","item":message,"output_index":1}),
                 json!({"type":"response.content_part.added","output_index":1,"content_index":0}),
                 json!({"type":"response.output_text.delta","delta":"summary","output_index":1}),
                 json!({"type":"response.output_item.done","item":message,"output_index":1}),
                 json!({"type":"response.completed","response":{"status":"completed","output":output}}),
-            ].into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+            ];
+            if let Some(at) = done_at {
+                stream.insert(
+                    at,
+                    json!({"type":"response.output_item.done","item":blank,"output_index":0}),
+                );
+            }
+            let stream = stream
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
             let events = run_native(&stream).await;
             assert_eq!(events.len(), 6);
             let items = events[5]["response"]["output"].as_array().unwrap();
@@ -754,6 +844,48 @@ mod tests {
         ))
         .await;
         assert_eq!(events, [added, done, completed]);
+    }
+
+    #[test]
+    fn pending_compaction_is_bounded_even_if_done_never_arrives() {
+        let mut state = NativeCompactionState::default();
+        let added = json!({"type":"response.output_item.added","item":{"type":"compaction"},"output_index":0});
+        assert!(state
+            .handle_block(&format!("data: {added}"))
+            .unwrap()
+            .is_empty());
+        state.queued_bytes = crate::security_limits::MAX_SSE_FRAME_BYTES;
+        let delta = json!({"type":"response.output_text.delta","output_index":1,"delta":"more"});
+        let error = state.handle_block(&format!("data: {delta}")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn pending_compaction_propagates_errors_and_rejects_truncated_streams() {
+        let added = json!({"type":"response.output_item.added","item":{"type":"compaction"},"output_index":0});
+        let error = json!({"type":"error","message":"upstream failed"});
+        let events = run_native(&format!("data: {added}\n\ndata: {error}\n\n")).await;
+        assert_eq!(events, [error]);
+        let named_error = json!({"message":"upstream error without type"});
+        let events = run_native(&format!(
+            "data: {added}\n\nevent: error\ndata: {named_error}\n\n"
+        ))
+        .await;
+        assert_eq!(events, [named_error]);
+
+        for tail in ["", "\n\ndata: [DONE]\n\n"] {
+            let upstream = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(format!(
+                "data: {added}{tail}"
+            )))]);
+            let chunks: Vec<_> = create_native_compaction_sse_stream(upstream)
+                .collect()
+                .await;
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(
+                chunks[0].as_ref().unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
     }
 
     #[test]

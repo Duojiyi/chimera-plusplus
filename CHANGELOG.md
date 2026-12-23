@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Codex 会话管理可识别已有的 `sqlite/state_5.sqlite`，显式指定的数据库目录仍优先。同步 MCP 时把 `toolCallTimeoutMs` 换算为秒，保留原生超时值，并跳过桌面端管理的 `node_repl` 和 `computer-use`。
 - Windows 安装引擎更新到 Codex App Manager v0.5.23。主窗口超时时区分进程仍在运行、已退出和无法确认三种状态。Windows x64 与 ARM64 绿色版内置 Codex Desktop `26.1215.61830`。
 
+### Security
+
+- 用量查询脚本使用的 QuickJS 绑定升级至 `rquickjs 0.15.0`，修复 RUSTSEC-2026-0709。同步更新图表、样式和测试依赖中的 es-toolkit、postcss-selector-parser 和 parse5。
+
 ## [2.9.11] - 2026-12-17
 
 ### Added
