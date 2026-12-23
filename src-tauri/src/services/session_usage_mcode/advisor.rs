@@ -178,10 +178,14 @@ fn pending_calls(
 
 fn reconcile_cost(tx: &Transaction<'_>, id: &str, actual: f64) -> Result<(), AppError> {
     let updated = tx.execute(
-        "UPDATE proxy_request_logs SET total_cost_usd=?2, input_cost_usd='0',
+        "UPDATE proxy_request_logs SET total_cost_usd=?2, input_cost_usd='0', cost_multiplier=?3,
          output_cost_usd='0', cache_read_cost_usd='0', cache_creation_cost_usd='0'
          WHERE request_id=?1 AND data_source='mcode_advisor'",
-        params![id, actual.to_string()],
+        params![
+            id,
+            actual.to_string(),
+            if actual == 0.0 { "0" } else { "1" }
+        ],
     )?;
     if updated == 0 {
         // Reconcile exactly once, using the actual amount at prune time.
@@ -876,6 +880,46 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!((count, cost.as_str()), (1, "0.1"));
+        }
+    }
+
+    #[test]
+    fn explicit_native_zero_survives_price_backfill_in_both_arrival_orders() {
+        for advisor_first in [false, true] {
+            let source = source();
+            let db = Database::memory().unwrap();
+            db.conn.lock().unwrap().execute(
+                "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('vendor/model', 'Advisor', '1.0', '2.0')",
+                [],
+            ).unwrap();
+            message(&source, "s1", 101_000, json!([call("advisor", "a")]));
+            if advisor_first {
+                assert_eq!(
+                    sync_from_database(&db, &source, "mcode").unwrap().imported,
+                    1
+                );
+            }
+            source
+                .execute_batch(
+                    "INSERT INTO local_runtime_token_usage VALUES
+                 (1, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0);",
+                )
+                .unwrap();
+            let result = sync_from_database(&db, &source, "mcode").unwrap();
+            assert!(result.errors.is_empty());
+            assert_eq!(db.backfill_missing_usage_costs().unwrap(), 0);
+            let (count, cost, multiplier): (i64, String, String) = db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*), total_cost_usd, cost_multiplier FROM proxy_request_logs",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((count, cost.as_str(), multiplier.as_str()), (1, "0", "0"));
         }
     }
 

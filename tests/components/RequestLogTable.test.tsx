@@ -71,6 +71,42 @@ describe("RequestLogTable", () => {
     );
   });
 
+  it("distinguishes advisor charges from normal MiniMax Code sessions", () => {
+    const row = {
+      model: "MiniMax",
+      createdAt: 1_710_000_000,
+      inputTokens: 30,
+      outputTokens: 33,
+      cacheReadTokens: 60,
+      cacheCreationTokens: 10,
+      totalCostUsd: "0.10",
+      statusCode: 200,
+    };
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          { ...row, requestId: "a", dataSource: "mcode_advisor" },
+          { ...row, requestId: "b", dataSource: "mcode_session" },
+        ],
+        total: 2,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        rangeLabel="Today"
+        appType="mcode"
+        refreshIntervalMs={0}
+      />,
+    );
+    expect(screen.getByText("MiniMax Code 顾问")).toBeVisible();
+    expect(screen.getByText("会话记录")).toBeVisible();
+    expect(screen.queryByText("mcode_advisor")).not.toBeInTheDocument();
+  });
+
   it("resets pagination when the dashboard range changes", async () => {
     const initialRange: UsageRangeSelection = { preset: "today" };
     const nextRange: UsageRangeSelection = {

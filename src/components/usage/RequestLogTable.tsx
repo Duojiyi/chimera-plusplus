@@ -358,7 +358,11 @@ export function RequestLogTable({
                             "whitespace-nowrap text-muted-foreground",
                           )}
                         >
-                          {usageSourceLabel(log.dataSource)}
+                          {log.dataSource === "mcode_advisor"
+                            ? t("usage.dataSource.mcode_advisor", {
+                                defaultValue: "MiniMax Code 顾问",
+                              })
+                            : usageSourceLabel(log.dataSource)}
                         </TableCell>
                       </TableRow>
                     );

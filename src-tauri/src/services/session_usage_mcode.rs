@@ -159,6 +159,8 @@ impl NativeCharge {
             native_cost,
         } = self;
         let model = usage.model.as_deref().unwrap_or("unknown");
+        // An explicit free request must remain free when prices are backfilled.
+        let multiplier = if native_cost == Some(0.0) { "0" } else { "1" };
         let cost = match native_cost {
             Some(cost) => cost.to_string(),
             None => {
@@ -179,10 +181,10 @@ impl NativeCharge {
                 total_cost_usd, latency_ms, status_code, session_id, provider_type,
                 is_streaming, cost_multiplier, created_at, data_source, input_token_semantics
              ) VALUES (?1, '_mcode_session', 'mcode', ?2, ?2, ?3, ?4, ?5, ?6,
-                       '0', '0', '0', '0', ?7, 0, 200, ?8, 'mcode_session', 1, '1', ?9, 'mcode_session', ?10)",
+                       '0', '0', '0', '0', ?7, 0, 200, ?8, 'mcode_session', 1, ?11, ?9, 'mcode_session', ?10)",
             params![request_id, model, usage.input_tokens, usage.output_tokens,
                 usage.cache_read_tokens, usage.cache_creation_tokens, cost, session_id,
-                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH],
+                ts / 1000, INPUT_TOKEN_SEMANTICS_FRESH, multiplier],
         )?;
         result.imported += changed as u32;
         result.skipped += u32::from(changed == 0);
