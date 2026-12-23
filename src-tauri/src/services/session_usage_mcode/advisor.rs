@@ -223,10 +223,13 @@ fn parse_call(
         details: Details,
     }
     let raw = call.get("tool_call_result_data")?.as_str()?;
-    let ToolResult { details } = serde_json::from_str(raw).ok()?;
+    let ToolResult { mut details } = serde_json::from_str(raw).ok()?;
     if details.model_id.trim().is_empty() {
         return None;
     }
+    // Pending receipts encode an unspecified provider as an empty suffix.
+    // Use the same interpretation when the native usage is already present.
+    details.provider_id = details.provider_id.filter(|id| !id.trim().is_empty());
     // The reported input total includes both cache reads and cache writes.
     // Store the three components separately, like the native MCode table.
     let read = details.cache_read_tokens.unwrap_or_default();
@@ -761,45 +764,55 @@ mod tests {
     #[test]
     fn missing_provider_cannot_consume_another_calls_only_match() {
         for advisor_first in [false, true] {
-            let source = source();
-            let db = Database::memory().unwrap();
-            let mut generic = call("advisor", "a");
-            let mut result: Value =
-                serde_json::from_str(generic["tool_call_result_data"].as_str().unwrap()).unwrap();
+            for provider in [None, Some(Value::Null), Some(json!("")), Some(json!(" \t"))] {
+                check_provider_pairing(advisor_first, provider);
+            }
+        }
+    }
+
+    fn check_provider_pairing(advisor_first: bool, provider: Option<Value>) {
+        let source = source();
+        let db = Database::memory().unwrap();
+        let mut generic = call("advisor", "a");
+        let mut result: Value =
+            serde_json::from_str(generic["tool_call_result_data"].as_str().unwrap()).unwrap();
+        if let Some(id) = provider {
+            result["details"]["providerId"] = id;
+        } else {
             result["details"]
                 .as_object_mut()
                 .unwrap()
                 .remove("providerId");
-            generic["tool_call_result_data"] = Value::String(result.to_string());
-            message(&source, "s1", 350_000, json!([generic]));
-            message(&source, "s1", 400_000, json!([call("advisor", "b")]));
-            if advisor_first {
-                assert_eq!(
-                    sync_from_database(&db, &source, "mcode").unwrap().imported,
-                    2
-                );
-            }
-            source
-                .execute_batch(
-                    "INSERT INTO local_runtime_token_usage VALUES
+        }
+        generic["tool_call_result_data"] = Value::String(result.to_string());
+        message(&source, "s1", 350_000, json!([generic]));
+        message(&source, "s1", 400_000, json!([call("advisor", "b")]));
+        if advisor_first {
+            assert_eq!(
+                sync_from_database(&db, &source, "mcode").unwrap().imported,
+                2
+            );
+        }
+        source
+            .execute_batch(
+                "INSERT INTO local_runtime_token_usage VALUES
                  (1, 's1', 'q/vendor/model', 200000, 30, 30, 3, 60, 10, 0.2),
                  (2, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
-                )
-                .unwrap();
-            let result = sync_from_database(&db, &source, "mcode").unwrap();
-            assert!(result.errors.is_empty());
-            assert_eq!(result.imported, if advisor_first { 0 } else { 2 });
-            let conn = db.conn.lock().unwrap();
-            let id: String = conn
-                .query_row(
-                    "SELECT semantic_id FROM session_usage_dedup
+            )
+            .unwrap();
+        let result = sync_from_database(&db, &source, "mcode").unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.imported, if advisor_first { 0 } else { 2 });
+        let conn = db.conn.lock().unwrap();
+        let id: String = conn
+            .query_row(
+                "SELECT semantic_id FROM session_usage_dedup
                  WHERE data_source='mcode_advisor' AND request_id='mcode-advisor:s1:call:b'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(id, "mcode:s1:2");
-        }
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, "mcode:s1:2");
     }
 
     #[test]
