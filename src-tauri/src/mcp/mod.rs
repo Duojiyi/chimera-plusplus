@@ -50,7 +50,9 @@ pub use grokbuild::{
 pub use opencode::import_from_opencode;
 
 pub(crate) mod projection;
-pub(crate) use codex::{remove_server_from_codex_journal, sync_single_server_to_codex_journal};
+pub(crate) use codex::{
+    is_codex_runtime_server, remove_server_from_codex_journal, sync_single_server_to_codex_journal,
+};
 
 /// Abstraction over database MCP storage so `mcp` (rank 2) does not import `store` (rank 4) or `database` (rank 2).
 pub(crate) trait McpImportStore {

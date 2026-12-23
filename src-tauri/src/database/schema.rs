@@ -2061,6 +2061,16 @@ impl Database {
                 "1.00",
                 "12.50",
             ),
+            // Adapted from farion1231/cc-switch 310b1c6ce4 (MIT), Claude 5.6 and Mistral 5.
+            ("claude-opus-5-6", "Claude Opus 5.6", "4", "20", "0.20", "5"),
+            (
+                "claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                "2",
+                "10",
+                "0.10",
+                "2.50",
+            ),
             // Claude Opus 5.5（2026-09-23 发布；缓存读为 0.05x = $0.20，非常规 0.1x 的
             // $0.40，也非 Opus 5 的 $0.50；fast mode $8/$40 不入表）
             ("claude-opus-5-5", "Claude Opus 5.5", "4", "20", "0.20", "5"),
@@ -2212,6 +2222,8 @@ impl Database {
                 "0.30",
                 "3.75",
             ),
+            // Standard short-context prices. Adapted from farion1231/cc-switch fe60b3a3e4 (MIT).
+            ("gpt-6.3-astra", "GPT-6.3 Astra", "8", "40", "0.40", "10"),
             // GPT-6.2 / GPT-6.1 系列（1.05M 窗口；2026-11-24 核对 OpenAI 官方价页 + OpenRouter）
             // 录入 Standard 短上下文价（<=272K）：cache read 0.05×、cache write (30m) 1.25× 输入价。
             // >272K 长上下文档（输入与缓存 2×、输出 1.5×）、12h cache write (2.5×)、Batch、Fast/Ultrafast
@@ -3193,6 +3205,38 @@ impl Database {
             ("grok-3", "Grok 3", "3", "15", "0.75", "0"),
             ("grok-3-mini", "Grok 3 Mini", "0.25", "0.50", "0.075", "0"),
             // Mistral 系列
+            (
+                "mistral-5-flash",
+                "Mistral 5 Flash",
+                "0.21",
+                "0.60",
+                "0.025",
+                "0",
+            ),
+            (
+                "mistral-5-0-flash",
+                "Mistral 5 Flash",
+                "0.21",
+                "0.60",
+                "0.025",
+                "0",
+            ),
+            (
+                "mistral-5-nano",
+                "Mistral 5 Nano",
+                "0.105",
+                "0.30",
+                "0.0125",
+                "0",
+            ),
+            (
+                "mistral-5-0-nano",
+                "Mistral 5 Nano",
+                "0.105",
+                "0.30",
+                "0.0125",
+                "0",
+            ),
             (
                 "mistral-medium-3.5",
                 "Mistral Medium 3.5",

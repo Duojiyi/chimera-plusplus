@@ -348,6 +348,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         itemRefs.current[index] = el;
                       }}
                       role="option"
+                      aria-label={
+                        item.line
+                          ? [
+                              item.title,
+                              item.subtitle,
+                              item.location,
+                              item.current && "当前线路",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")
+                          : undefined
+                      }
                       aria-selected={selected}
                       className="command-palette-item"
                       onClick={() => item.onSelect()}
@@ -379,14 +391,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       </span>
                       <span className="command-palette-text">
                         <span className="command-palette-title">
-                          {item.line ? (
-                            <>
-                              <span className="sr-only">切换到 </span>
-                              {lineName(item.line)}
-                            </>
-                          ) : (
-                            item.title
-                          )}
+                          {item.line ? lineName(item.line) : item.title}
                         </span>
                         {item.subtitle && (
                           <span className="command-palette-subtitle">

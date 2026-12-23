@@ -1,6 +1,6 @@
 [package]
 name = "chimera-plus-plus"
-version = "2.9.11"
+version = "2.9.12"
 description = "Clean Codex provider switcher and desktop runtime manager"
 authors = ["Duojiyi", "CC Switch contributors"]
 license = "MIT AND AGPL-3.0-only"
@@ -99,10 +99,10 @@ hmac = "0.12"
 json5 = "0.4"
 json-five = "0.3.1"
 sys-locale = "0.3"
-chimera-runtime = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "dfcb68f289fea8fc2bcb307d188d68226d3245ca", package = "chimera-runtime" }
-chimera-platform = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "dfcb68f289fea8fc2bcb307d188d68226d3245ca", package = "chimera-platform" }
-codex-win-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "8134797936f76f59226c7f6144866353bd393769", package = "codex-win-engine" }
-codex-theme-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "8134797936f76f59226c7f6144866353bd393769", package = "codex-theme-engine" }
+chimera-runtime = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "bc54c8ae3611deb3a0082ec6c16124bd86120953", package = "chimera-runtime" }
+chimera-platform = { git = "https://github.com/Duojiyi/chimera-plusplus.git", rev = "bc54c8ae3611deb3a0082ec6c16124bd86120953", package = "chimera-platform" }
+codex-win-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "61094c697f55a7acef5ac0de8d818bfdff3d4218", package = "codex-win-engine" }
+codex-theme-engine = { git = "https://github.com/Wangnov/Codex-App-Manager.git", rev = "61094c697f55a7acef5ac0de8d818bfdff3d4218", package = "codex-theme-engine" }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"

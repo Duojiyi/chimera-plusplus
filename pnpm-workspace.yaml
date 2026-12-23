@@ -1,9 +1,9 @@
 packages: []
 
-# GHSA-rj75-hqrm-r3gf: Tailwind 3 and postcss-nested 6 still request the
-# vulnerable parser 6.x. Use the patched parser until their ranges are updated.
+# Tailwind 3 and postcss-nested 6 still request parser 6.x. Keep both on
+# the patched 7.x line (GHSA-rj75-hqrm-r3gf and GHSA-67xj-gfww-g738).
 overrides:
-  'postcss-selector-parser@<7.1.6': 7.1.6
+  'postcss-selector-parser@<7.1.8': 7.1.8
 
 allowBuilds:
   esbuild: true

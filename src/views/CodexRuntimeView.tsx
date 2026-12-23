@@ -1644,7 +1644,7 @@ export function NewRuntimeView({
                     >
                       <span className="runtime-radio" aria-hidden="true" />
                       <span>
-                        <strong>标准安装</strong>
+                        <strong>标准安装</strong>{" "}
                         <small>自动集成到 Windows，程序位置由系统管理</small>
                       </span>
                     </button>
@@ -1665,7 +1665,7 @@ export function NewRuntimeView({
                     >
                       <span className="runtime-radio" aria-hidden="true" />
                       <span>
-                        <strong>免安装版</strong>
+                        <strong>免安装版</strong>{" "}
                         <small>便携运行，可分别指定程序与数据目录</small>
                       </span>
                     </button>
@@ -1794,7 +1794,7 @@ export function NewRuntimeView({
                         >
                           <Icon size={15} aria-hidden="true" />
                           <span>
-                            <strong>{item.title}</strong>
+                            <strong>{item.title}</strong>{" "}
                             <small>{item.detail}</small>
                           </span>
                           <ChevronRight size={14} aria-hidden="true" />

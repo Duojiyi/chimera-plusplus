@@ -38,6 +38,21 @@ fn ownership_conflict(id: &str) -> AppError {
     ))
 }
 
+// Adapted from farion1231/cc-switch dfb84fd597 (MIT). These two names
+// describe the running desktop's own tools, not portable user servers.
+pub(crate) fn is_codex_runtime_server(id: &str) -> bool {
+    matches!(id, "node_repl" | "computer-use")
+}
+
+fn check_codex_server_id(id: &str) -> Result<(), AppError> {
+    if is_codex_runtime_server(id) {
+        return Err(AppError::McpValidation(format!(
+            "「{id}」由 Codex 桌面端自行管理，请改用其他 MCP 服务名"
+        )));
+    }
+    Ok(())
+}
+
 /// Convert one live `[mcp_servers.<id>]` table into the unified JSON spec.
 ///
 /// Codex's own schema has no `type` key: it infers stdio from `command` and
@@ -49,6 +64,9 @@ fn ownership_conflict(id: &str) -> AppError {
 /// builds) is still honoured. Returns `None` for tables Codex could not load
 /// either (unknown transport).
 fn codex_mcp_table_to_spec(id: &str, entry_tbl: &toml::value::Table) -> Option<Value> {
+    if is_codex_runtime_server(id) {
+        return None;
+    }
     let typ = match entry_tbl.get("type").and_then(|v| v.as_str()) {
         Some("streamable_http") => "http",
         Some(explicit) => explicit,
@@ -377,6 +395,7 @@ pub(crate) fn sync_single_server_to_codex_journal(
     server_spec: &Value,
     journal: &mut Vec<crate::config::cas::AppliedChangeset>,
 ) -> Result<(), AppError> {
+    check_codex_server_id(id)?;
     let Some(config_path) = codex_mcp_target() else {
         return Ok(());
     };
@@ -403,7 +422,7 @@ pub(crate) fn sync_single_server_to_codex_journal(
     }
 
     // 将 JSON 服务器规范转换为 TOML 表
-    let new_item = Item::Table(json_server_to_toml_table(server_spec)?);
+    let new_item = Item::Table(codex_server_table(server_spec)?);
     let new_hash = codex_mcp_table_hash(&new_item)
         .ok_or_else(|| AppError::McpValidation(format!("MCP 服务器 '{id}' 无法序列化")))?;
 
@@ -451,6 +470,12 @@ pub(crate) fn remove_server_from_codex_journal(
     server_spec: Option<&Value>,
     journal: &mut Vec<crate::config::cas::AppliedChangeset>,
 ) -> Result<(), AppError> {
+    // Even an older ledger entry must not authorize removing a runtime tool.
+    if is_codex_runtime_server(id) {
+        ledger.servers.remove(id);
+        ledger.conflicts.remove(id);
+        return Ok(());
+    }
     let Some(config_path) = codex_mcp_target() else {
         return Ok(());
     };
@@ -477,7 +502,7 @@ pub(crate) fn remove_server_from_codex_journal(
         (_, None) => false,
         (Some(recorded), Some(live)) => live.as_ref() == Some(recorded),
         (None, Some(live)) => server_spec
-            .and_then(|spec| json_server_to_toml_table(spec).ok())
+            .and_then(|spec| codex_server_table(spec).ok())
             .and_then(|table| codex_mcp_table_hash(&toml_edit::Item::Table(table)))
             .is_some_and(|expected| live.as_ref() == Some(&expected)),
     };
@@ -840,6 +865,28 @@ pub(super) fn json_server_to_toml_table(spec: &Value) -> Result<toml_edit::Table
     Ok(t)
 }
 
+// Adapted from farion1231/cc-switch e752202c93 (MIT). Keep Grok Build's
+// shared converter and the original multi-client specification unchanged.
+fn codex_server_table(spec: &Value) -> Result<toml_edit::Table, AppError> {
+    let Some(ms) = spec.get("toolCallTimeoutMs") else {
+        return json_server_to_toml_table(spec);
+    };
+    let mut normalized = spec.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("toolCallTimeoutMs");
+        if !obj.contains_key("tool_timeout_sec") {
+            if let Some(seconds) = ms
+                .as_f64()
+                .map(|n| n / 1000.0)
+                .filter(|n| std::time::Duration::try_from_secs_f64(*n).is_ok_and(|d| !d.is_zero()))
+            {
+                obj.insert("tool_timeout_sec".into(), json!(seconds));
+            }
+        }
+    }
+    json_server_to_toml_table(&normalized)
+}
+
 /// 06B write preview: the `[mcp_servers.<id>]` section a projection would
 /// write for `spec`, with every `env`/header value replaced by `mask`.
 /// Returns `(section header, TOML text)`.
@@ -849,6 +896,7 @@ pub fn codex_mcp_section_preview(
     spec: &Value,
     mask: impl Fn(&str) -> String,
 ) -> Result<(String, String), AppError> {
+    check_codex_server_id(id)?;
     let mut masked = spec.clone();
     for key in ["env", "headers", "http_headers"] {
         if let Some(map) = masked.get_mut(key).and_then(Value::as_object_mut) {
@@ -901,10 +949,7 @@ pub fn codex_mcp_section_preview(
     let mut doc = toml_edit::DocumentMut::new();
     let mut servers = toml_edit::Table::new();
     servers.set_implicit(true);
-    servers.insert(
-        id,
-        toml_edit::Item::Table(json_server_to_toml_table(&masked)?),
-    );
+    servers.insert(id, toml_edit::Item::Table(codex_server_table(&masked)?));
     doc.insert("mcp_servers", toml_edit::Item::Table(servers));
     let text = doc.to_string();
     let header = text
@@ -961,6 +1006,57 @@ mod tests {
         assert!(text.contains("enabled = false"), "{text}");
         assert!(text.contains("••••a91f"), "{text}");
         assert!(!text.contains("ghp_secretvalue"), "{text}");
+    }
+
+    #[test]
+    fn runtime_servers_are_not_imported_projected_or_deleted_by_an_old_ledger() {
+        let entry: toml::Table = "command = 'sample'".parse().unwrap();
+        for id in ["node_repl", "computer-use"] {
+            assert!(codex_mcp_table_to_spec(id, &entry).is_none());
+            let mut ledger = CodexMcpLedger::default();
+            ledger.record(id, "previous".into());
+            let spec = json!({"command":"sample"});
+            assert!(sync_single_server_to_codex(&mut ledger, id, &spec).is_err());
+            assert!(codex_mcp_section_preview(id, &spec, str::to_owned).is_err());
+            remove_server_from_codex(&mut ledger, id, Some(&spec)).unwrap();
+            assert_eq!(ledger.projection(id), CodexMcpProjection::NotProjected);
+        }
+        assert!(codex_mcp_table_to_spec("user-node_repl", &entry).is_some());
+    }
+
+    #[test]
+    fn explicit_milliseconds_project_only_to_codex_and_preserve_native_seconds() {
+        for spec in [
+            json!({"url":"https://example.com/mcp","toolCallTimeoutMs":250}),
+            json!({"command":"sample","toolCallTimeoutMs":250}),
+        ] {
+            let table = codex_server_table(&spec).unwrap();
+            assert_eq!(table["tool_timeout_sec"].as_float(), Some(0.25));
+            assert!(!table.contains_key("toolCallTimeoutMs"));
+            assert_eq!(spec["toolCallTimeoutMs"], 250);
+            let shared = json_server_to_toml_table(&spec).unwrap();
+            assert!(!shared.contains_key("tool_timeout_sec"));
+            let (_, preview) = codex_mcp_section_preview("sample", &spec, str::to_owned).unwrap();
+            assert!(preview.contains("tool_timeout_sec = 0.25"));
+        }
+        let explicit = json!({"command":"sample","toolCallTimeoutMs":2000,"tool_timeout_sec":30});
+        assert_eq!(
+            codex_server_table(&explicit).unwrap()["tool_timeout_sec"].as_integer(),
+            Some(30)
+        );
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!("1000"),
+            json!(1e100),
+            Value::Null,
+        ] {
+            let table =
+                codex_server_table(&json!({"command":"sample","toolCallTimeoutMs":invalid}))
+                    .unwrap();
+            assert!(!table.contains_key("tool_timeout_sec"));
+            assert!(!table.contains_key("toolCallTimeoutMs"));
+        }
     }
 
     #[test]

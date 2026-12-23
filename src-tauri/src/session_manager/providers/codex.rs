@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::codex_config::{get_codex_config_dir, read_codex_config_text};
 use crate::codex_state_db::{
-    backup_sqlite_online, codex_sqlite_homes, codex_state_db_paths, log_dir_from_codex_config,
+    backup_sqlite_online, codex_state_db_paths, deletion_sqlite_homes, log_dir_from_codex_config,
     CodexRuntimeDb, CODEX_STATE_DB_FILENAME,
 };
 use crate::error::AppError;
@@ -822,22 +822,17 @@ impl SessionCleanup {
                 .map_err(|error| format!("无法解析 SQLite 目录 {}：{error}", home.display()))?;
             Ok(absolute.canonicalize().unwrap_or(absolute))
         };
-        let (current_sqlite_homes, optional_log_dir) = match config_text.as_deref() {
-            Some(text) => (
-                codex_sqlite_homes(&config_dir, text),
-                log_dir_from_codex_config(&config_dir, text),
-            ),
-            // With an unreadable config the external SQLite override is unknown.
-            // Clean the known local stores; report the unresolved location for retry.
-            None => (vec![config_dir.clone()], None),
-        };
+        let current_sqlite_homes = deletion_sqlite_homes(&config_dir, config_text.as_deref())?;
+        let optional_log_dir = config_text
+            .as_deref()
+            .and_then(|text| log_dir_from_codex_config(&config_dir, text));
 
         // Keep both the configured and previously journaled stores. An offline
         // location still needs cleanup once it becomes reachable. Re-resolve it
         // on retry so that it is deduplicated with any now-resolvable aliases.
         let mut resolved_homes = Vec::new();
-        for home in homes.into_iter().chain(current_sqlite_homes) {
-            let resolved = normalize_home(&home)?;
+        for home in homes.iter().chain(&current_sqlite_homes) {
+            let resolved = normalize_home(home)?;
             if !resolved_homes.contains(&resolved) {
                 resolved_homes.push(resolved);
             }
@@ -878,13 +873,10 @@ impl SessionCleanup {
             }
         }
         if let Some(missing_log) = missing_optional_log_dir.as_ref() {
-            let required_sqlite_homes: Vec<PathBuf> = match config_text.as_deref() {
-                Some(text) => codex_sqlite_homes(&config_dir, text)
-                    .into_iter()
-                    .filter_map(|h| normalize_home(&h).ok())
-                    .collect(),
-                None => vec![normalize_home(&config_dir)?],
-            };
+            let required_sqlite_homes = current_sqlite_homes
+                .iter()
+                .map(|home| normalize_home(home))
+                .collect::<Result<Vec<_>, _>>()?;
             if !required_sqlite_homes.contains(missing_log) {
                 resolved_homes.retain(|home| home != missing_log);
             }

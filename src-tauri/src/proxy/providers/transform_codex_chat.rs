@@ -920,8 +920,8 @@ fn append_responses_input_as_chat_messages(
         _ => &[],
     };
     // Multi-agent payloads become text here; undecodable ones refuse the request.
-    let items = items
-        .iter()
+    let items = chat_input_order(items)
+        .into_iter()
         .map(codex_item_with_agent_payload_text)
         .collect::<Result<Vec<_>, _>>()?;
     for item in &items {
@@ -1377,6 +1377,72 @@ fn is_responses_tool_result_item(item: &Value) -> bool {
         item.get("type").and_then(Value::as_str),
         Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")
     )
+}
+
+/// A user update can arrive mid-call. Strict Chat servers require the entire
+/// tool batch immediately after its assistant message. Pair from the end so
+/// a reused call_id never attaches a later result to an older unanswered call.
+/// Adapted from farion1231/cc-switch 26ade86e84 (MIT).
+fn chat_input_order(items: &[Value]) -> Vec<&Value> {
+    let mut later = HashSet::new();
+    let mut paired = vec![None; items.len()];
+    for (item, pair) in items.iter().zip(&mut paired).rev() {
+        if is_responses_tool_result_item(item) {
+            if let Some(id) = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                later.insert(id);
+            }
+        } else if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call" | "tool_search_call")
+        ) {
+            let id = responses_call_item_chat_id(item);
+            if later.remove(id) {
+                *pair = Some(id);
+            }
+        } else if super::codex_compaction::is_compaction_item(item)
+            || item.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            // A late result past an assistant reply cannot be paired with the
+            // earlier turn. Keep the user's update before that reply.
+            later.clear();
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(items.len());
+    let mut pending = HashSet::new();
+    let mut deferred = Vec::new();
+    for (item, pair) in items.iter().zip(paired) {
+        if is_responses_tool_result_item(item) {
+            if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+                pending.remove(id);
+            }
+        } else if pending.is_empty() {
+            ordered.append(&mut deferred);
+        } else {
+            let is_message = match item.get("type").and_then(Value::as_str) {
+                Some("message") | None => {
+                    item.get("role").is_some() || item.get("content").is_some()
+                }
+                Some("input_text" | "input_image" | "input_file" | "input_audio") => true,
+                _ => false,
+            };
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+            if (is_message && responses_role_to_chat_role(role) == "user")
+                || (!deferred.is_empty() && plain_system_message(item).is_some())
+            {
+                deferred.push(item);
+                continue;
+            }
+        }
+        pending.extend(pair);
+        ordered.push(item);
+    }
+    ordered.append(&mut deferred);
+    ordered
 }
 
 /// Whether a tool result for `call_id` can go out as `role:"tool"` right now.
@@ -5309,7 +5375,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_output_after_an_intervening_user_message_becomes_an_orphan() {
+    fn tool_output_after_an_intervening_user_message_stays_paired() {
         let messages = chat_messages_for(json!([
             {"type": "function_call", "call_id": "call_a", "name": "read", "arguments": "{}"},
             {"role": "user", "content": [{"type": "input_text", "text": "still there?"}]},
@@ -5317,16 +5383,35 @@ mod tests {
         ]));
 
         assert_valid_chat_tool_sequence(&messages);
-        assert_eq!(chat_roles(&messages), ["assistant", "tool", "user", "user"]);
+        assert_eq!(chat_roles(&messages), ["assistant", "tool", "user"]);
         assert_eq!(messages[1]["tool_call_id"], "call_a");
-        assert_eq!(messages[1]["content"], MISSING_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(messages[1]["content"], "late-a");
+        assert!(messages[2]["content"].to_string().contains("still there?"));
+    }
+
+    #[test]
+    fn late_output_does_not_move_a_user_message_past_an_assistant_reply() {
+        let input = json!([
+            {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
+            {"role":"user","content":"update"},
+            {"type":"message","role":"assistant","content":"answer"},
+            {"type":"function_call_output","call_id":"a","output":"late"}
+        ]);
+        let items = input.as_array().unwrap();
+        assert_eq!(chat_input_order(items), items.iter().collect::<Vec<_>>());
+        let messages = chat_messages_for(input);
+        assert_valid_chat_tool_sequence(&messages);
         assert_eq!(
-            messages[3]["content"],
-            format!(
-                "{ORPHAN_TOOL_OUTPUT_MARKER} (call_id: call_a)
-late-a"
-            )
+            chat_roles(&messages),
+            ["assistant", "tool", "user", "assistant", "user"]
         );
+        assert_eq!(messages[1]["content"], MISSING_TOOL_RESULT_PLACEHOLDER);
+        assert_eq!(messages[2]["content"], "update");
+        assert_eq!(messages[3]["content"], "answer");
+        assert!(messages[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains(ORPHAN_TOOL_OUTPUT_MARKER));
     }
 
     #[test]
@@ -5418,6 +5503,45 @@ late-b"
         // The image travels once, as an image part, never as base64 text.
         let serialized = serde_json::to_string(&messages).unwrap();
         assert_eq!(serialized.matches(image).count(), 1);
+    }
+
+    #[test]
+    fn user_update_inside_parallel_calls_follows_the_last_result() {
+        let messages = chat_messages_for(json!([
+            {"role":"user","content":"start"},
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":"first"},
+            {"type":"message","role":"user","content":"update"},
+            {"type":"function_call_output","call_id":"b","output":"second"}
+        ]));
+        assert_eq!(
+            chat_roles(&messages),
+            ["user", "assistant", "tool", "tool", "user"]
+        );
+        assert_eq!(messages[3]["tool_call_id"], "b");
+        assert_eq!(messages[4]["content"], "update");
+    }
+
+    #[test]
+    fn user_deferral_respects_reused_ids_notices_and_compaction_boundaries() {
+        let input = json!([
+            {"type":"function_call","call_id":"a"},
+            {"role":"user","content":"earlier"},
+            {"type":"custom_tool_call","id":"a"},
+            {"role":"user","content":"update"},
+            {"role":"developer","content":"notice"},
+            {"type":"custom_tool_call_output","call_id":"a"},
+            {"type":"function_call","call_id":"b"},
+            {"role":"user","content":"before compaction"},
+            {"type":"compaction","encrypted_content":"value"},
+            {"type":"function_call_output","call_id":"b"}
+        ]);
+        let items = input.as_array().unwrap();
+        assert_eq!(
+            chat_input_order(items),
+            [0, 1, 2, 5, 3, 4, 6, 7, 8, 9].map(|n| &items[n])
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "chimera-plus-plus",
-  "version": "2.9.11",
+  "version": "2.9.12",
   "description": "Clean Codex provider switcher and desktop runtime manager",
   "type": "module",
   "scripts": {
@@ -33,7 +33,7 @@
     "autoprefixer": "^10.6.2",
     "code-inspector-plugin": "^1.6.6",
     "cross-fetch": "^4.1.0",
-    "jsdom": "^25.0.0",
+    "jsdom": "^27.4.0",
     "msw": "^2.15.0",
     "postcss": "^8.5.32",
     "prettier": "^3.9.10",

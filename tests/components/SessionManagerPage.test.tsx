@@ -21,6 +21,7 @@ import {
   READ_ONLY_DELETE_PROVIDERS,
   SessionManagerPage,
   canDeleteSession,
+  sessionSourceFile,
 } from "@/components/sessions/SessionManagerPage";
 import { DELETE_BACKUPS_QUERY_KEY } from "@/components/sessions/SessionDeleteBackupsDialog";
 import {
@@ -1753,6 +1754,26 @@ describe("SessionManagerPage", () => {
     ).toBeInTheDocument();
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
+  });
+
+  it("keeps OpenClaw agent stores read-only without disabling legacy JSONL deletion", () => {
+    const session = { providerId: "openclaw", sessionId: "s1" };
+    const stored = {
+      ...session,
+      sourcePath: "openclaw-sqlite:/agents/main/agent/openclaw-agent.sqlite:s1",
+    };
+    const legacy = { ...session, sourcePath: "/agents/main/sessions/s1.jsonl" };
+    expect(canDeleteSession(stored)).toBe(false);
+    expect([stored, legacy].filter(canDeleteSession)).toEqual([legacy]);
+    expect(sessionSourceFile(legacy)).toBe(legacy.sourcePath);
+    const db = "C:\\agent\\openclaw-agent.sqlite";
+    expect(
+      sessionSourceFile({
+        ...stored,
+        sessionId: "agent:task",
+        sourcePath: `openclaw-sqlite:${db}:agent:task`,
+      }),
+    ).toBe(db);
   });
 
   it("blocks deletion for read-only providers in single and batch modes with clear tooltip (R2B-04)", async () => {

@@ -185,6 +185,9 @@ pub fn load_messages(provider_id: &str, source_path: &str) -> Result<Vec<Session
         hermes::ensure_sqlite_source_is_hermes_db(source_path)?;
         return hermes::load_messages_sqlite(source_path);
     }
+    if provider_id == "openclaw" && openclaw::is_sqlite_source(source_path) {
+        return openclaw::load_messages_sqlite(source_path);
+    }
     let roots = provider_roots(provider_id)?;
     let raw_path = Path::new(source_path);
     let candidate = content::codex_source_or_sibling(provider_id, raw_path);
@@ -253,6 +256,12 @@ fn delete_session_result(
     if provider_id == "mcode" {
         return Err(
             "Delete this session in MCode so its runtime state and history are removed together"
+                .into(),
+        );
+    }
+    if provider_id == "openclaw" && openclaw::is_sqlite_source(source_path) {
+        return Err(
+            "Delete this session in OpenClaw to keep its agent store and archives consistent"
                 .into(),
         );
     }

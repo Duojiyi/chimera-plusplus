@@ -2876,27 +2876,28 @@ fn msix_app_exe(install_root: &Path) -> Option<PathBuf> {
 /// within the engine's 30-second budget: launched but slow, not broken.
 const MSIX_WINDOW_SLOW: &str = "window-slow";
 
-/// Engine v0.5.16 already waits for a stable main window and rejects startup
-/// dialogs (natively, without `Get-Process .Path`). Keep the probe instance
-/// running so a user's live session survives. A `main-window-timeout` while
-/// Codex is still running is downgraded to `window-slow` (warn, not fail).
+/// The engine leaves a main-window timeout unverified. Check the actual
+/// installation's process without interrupting the user's live session.
 fn verify_msix_health_with_main_window(portable_root: &Path) -> codex_win_engine::MsixHealthReport {
     let health = codex_win_engine::verify_msix_health_with_options(true);
     let still_running = || {
         codex_win_engine::detect_installed_codex(portable_root)
             .filter(|installed| installed.source == "msix")
-            .is_some_and(|installed| codex_is_running(&installed).unwrap_or(false))
+            .and_then(|installed| codex_is_running(&installed).ok())
     };
     classify_msix_health(health, still_running)
 }
 
 fn classify_msix_health(
     mut health: codex_win_engine::MsixHealthReport,
-    still_running: impl FnOnce() -> bool,
+    still_running: impl FnOnce() -> Option<bool>,
 ) -> codex_win_engine::MsixHealthReport {
-    if !health.healthy && health.failure_kind == "main-window-timeout" && still_running() {
-        health.verified = false;
-        health.failure_kind = MSIX_WINDOW_SLOW.to_string();
+    if !health.healthy && health.failure_kind == "main-window-timeout" {
+        let running = still_running();
+        health.verified = running == Some(false);
+        if running == Some(true) {
+            health.failure_kind = MSIX_WINDOW_SLOW.to_string();
+        }
     }
     health
 }
@@ -2966,6 +2967,10 @@ fn msix_failure_reason(health: &codex_win_engine::MsixHealthReport) -> (&'static
             "main-window",
             "Codex 启动时弹出了错误对话框，没有正常打开。问题持续时请在“Codex 管理”中执行“修复”，或改用免安装版重新安装。"
                 .to_string(),
+        ),
+        "main-window-timeout" if !health.verified => (
+            "probe",
+            "Codex 启动后 30 秒内没有出现稳定的主窗口，无法确认进程状态。请稍后重新诊断。".to_string(),
         ),
         "main-window-timeout" => (
             "main-window",
@@ -3108,7 +3113,7 @@ fn diagnose_windows_codex_non_destructive() -> Vec<CodexRuntimeDiagnostic> {
     let mut diagnostics = vec![executable];
     let health = classify_msix_health(
         codex_win_engine::verify_msix_health_with_options(true),
-        || codex_is_running(&installed).unwrap_or(false),
+        || codex_is_running(&installed).ok(),
     );
     diagnostics.extend(msix_health_diagnostics(&health));
     diagnostics
@@ -4069,7 +4074,12 @@ mod tests {
         let _: fn(&std::path::Path) -> codex_win_engine::MsixHealthReport =
             super::verify_msix_health_with_main_window;
 
-        let slow = super::classify_msix_health(health_report("main-window-timeout"), || true);
+        let timeout = || {
+            let mut report = health_report("main-window-timeout");
+            report.verified = false;
+            report
+        };
+        let slow = super::classify_msix_health(timeout(), || Some(true));
         assert_eq!(slow.failure_kind, super::MSIX_WINDOW_SLOW);
         assert!(!slow.healthy && !slow.verified);
         assert!(super::msix_health_accepts_install(&slow));
@@ -4082,12 +4092,24 @@ mod tests {
             .is_some_and(|d| d.contains("可能仍在加载")));
 
         // Gone by the time we look: a real failure.
-        let exited = super::classify_msix_health(health_report("main-window-timeout"), || false);
+        let exited = super::classify_msix_health(timeout(), || Some(false));
         assert_eq!(exited.failure_kind, "main-window-timeout");
         assert!(!super::msix_health_accepts_install(&exited));
+        assert_eq!(super::msix_health_diagnostics(&exited)[3].result, "fail");
+
+        let unknown = super::classify_msix_health(timeout(), || None);
+        assert!(!super::msix_health_accepts_install(&unknown));
+        let probe = &super::msix_health_diagnostics(&unknown)[3];
+        assert_eq!(probe.result, "warn");
+        assert_eq!(probe.kind.as_deref(), Some("probe"));
+        assert!(probe
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("无法确认进程状态"));
 
         // A dialog is never downgraded, whatever the process state.
-        let dialog = super::classify_msix_health(health_report("startup-dialog"), || true);
+        let dialog = super::classify_msix_health(health_report("startup-dialog"), || Some(true));
         assert_eq!(dialog.failure_kind, "startup-dialog");
         assert!(!super::msix_health_accepts_install(&dialog));
 

@@ -4,7 +4,7 @@
 
 Chimera++ links three crates from this project's own repository: `chimera-runtime`,
 `chimera-platform` and `chimera-domain`, pinned to commit
-`dfcb68f289fea8fc2bcb307d188d68226d3245ca` of
+`bc54c8ae3611deb3a0082ec6c16124bd86120953` of
 https://github.com/Duojiyi/chimera-plusplus. Their workspace declares
 `AGPL-3.0-only`; the `LICENSE`, `NOTICE` and `THIRD_PARTY_SOURCES.md` files at that
 commit state the terms and the provenance of the code.
@@ -60,6 +60,13 @@ Responses-to-Chat empty-message handling (`f7002d1e2853`), and preservation of
 tool parameters during proxy filtering (`3c9d7765bb3d`).
 The repository Skill path disambiguation (`5a6a69eab65b`) and session-list
 loading indicator (`415551575af4`) adapt CC Switch behavior to the Chimera++ UI.
+Version 2.9.12 adapts OpenClaw SQLite sessions (`411687cdb2`), Responses
+compaction (`56ac21cf1a`, `8b57c574d6`), parallel tool results (`26ade86e84`),
+Codex MCP timeouts and runtime-managed servers (`e752202c93`, `dfb84fd597`),
+desktop SQLite discovery (`8fb0f4bca9`) and Astra base pricing (`fe60b3a3e4`).
+Anthropic model pagination (`1b6355fa88`), Claude 5.6 adaptive thinking
+(`da8ed8d18f`) and Claude 5.6 / Mistral 5 prices (`310b1c6ce4`) are adapted
+from subsequent commits on the same project's main branch.
 
 ## Codex App Manager
 
@@ -68,8 +75,8 @@ Source: https://github.com/Wangnov/Codex-App-Manager
 Copyright (c) 2026 Wangnov
 
 Licensed under the MIT License. The Windows runtime detection and installation engine is
-used through pinned source dependencies (v0.5.20). The full license text is available
-from the upstream repository.
+used through pinned source dependencies (v0.5.23 at `61094c697f55`). The full
+license text is available from the upstream repository.
 
 ## Codex App Mirror
 

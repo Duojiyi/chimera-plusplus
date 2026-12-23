@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::model::{ContentRef, ImageRef, ImageSource};
 use super::provider_roots;
-use super::providers::{hermes, opencode};
+use super::providers::{hermes, openclaw, opencode};
 
 fn canonicalize_existing_path(path: &Path, label: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(path)
@@ -108,10 +108,22 @@ pub fn validate_source(provider_id: &str, source_path: &str) -> Result<Validated
             hermes::parse_sqlite_source(source_path),
             &crate::hermes_config::get_hermes_dir().join("state.db"),
         )?,
+        "openclaw" if openclaw::is_sqlite_source(source_path) => {
+            let (db, session_id) = openclaw::parse_sqlite_source(source_path)
+                .ok_or_else(|| "Invalid OpenClaw session source".to_string())?;
+            let (root, db) = resolve_under_roots(provider_id, &db, &provider_roots(provider_id)?)?;
+            if !openclaw::is_agent_store(&root, &db) {
+                return Err("Session database is not an OpenClaw agent store".into());
+            }
+            SourceLocation::Sqlite { db, session_id }
+        }
         _ => {
             let roots = provider_roots(provider_id)?;
             let source = codex_source_or_sibling(provider_id, Path::new(source_path));
             let (root, path) = resolve_under_roots(provider_id, &source, &roots)?;
+            if provider_id == "openclaw" {
+                openclaw::require_legacy_transcript(&path)?;
+            }
             SourceLocation::Path { path, root }
         }
     };
@@ -462,6 +474,7 @@ fn sqlite_allowed(provider_id: &str, table: &str, column: &str) -> bool {
         ),
         // Hermes：正文、推理全文、tool_calls JSON（参数按 pointer 取）
         "hermes" => (&["messages"], &["content", "reasoning", "tool_calls"]),
+        "openclaw" => (&["transcript_events"], &["event_json"]),
         _ => (&[], &[]),
     };
     tables.contains(&table) && columns.contains(&column)
@@ -497,6 +510,9 @@ fn read_sqlite_cell(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| "无法打开会话数据库".to_string())?;
+    if provider_id == "openclaw" {
+        return openclaw::read_event_json(&conn, session_id, id).ok_or_else(|| STALE.to_string());
+    }
     // 表名、列名来自上面的白名单，可以安全拼接
     let sql = format!(
         "SELECT length(CAST({column} AS BLOB)), {column} FROM {table} WHERE id = ?1 AND session_id = ?2"

@@ -417,6 +417,9 @@ impl McpService {
     fn sync_app_locked(state: &AppState, app: &AppType) -> Result<(), AppError> {
         let mut errors = Vec::new();
         for server in state.db.get_all_mcp_servers()?.values() {
+            if matches!(app, AppType::Codex) && mcp::is_codex_runtime_server(&server.id) {
+                continue;
+            }
             let spec = server.apps.is_enabled_for(app).then_some(&server.server);
             if let Err(error) = Self::with_projection_undo(state, |journal| {
                 Self::project_one(state, app, &server.id, spec, None, false, journal)

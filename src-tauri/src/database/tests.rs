@@ -1403,6 +1403,7 @@ fn model_pricing_seed_includes_upstream_resync_rows() {
         "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "grok-4.5-build",
         "grok-4.6",
         "grok-4.7",
@@ -1433,8 +1434,30 @@ fn model_pricing_seed_includes_upstream_resync_rows() {
         price("4", "20", "0.20", "5")
     );
     assert_eq!(
+        pricing_row(&conn, "claude-opus-5-6"),
+        price("4", "20", "0.20", "5")
+    );
+    assert_eq!(
+        pricing_row(&conn, "claude-sonnet-5-6"),
+        price("2", "10", "0.10", "2.50")
+    );
+    for prefix in ["mistral-5", "mistral-5-0"] {
+        assert_eq!(
+            pricing_row(&conn, &format!("{prefix}-flash")),
+            price("0.21", "0.60", "0.025", "0")
+        );
+        assert_eq!(
+            pricing_row(&conn, &format!("{prefix}-nano")),
+            price("0.105", "0.30", "0.0125", "0")
+        );
+    }
+    assert_eq!(
         pricing_row(&conn, "gpt-5.6-luna"),
         price("0.20", "1.20", "0.02", "0.25")
+    );
+    assert_eq!(
+        pricing_row(&conn, "gpt-6.3-astra"),
+        price("8", "40", "0.40", "10")
     );
     assert_eq!(
         pricing_row(&conn, "gpt-6.2-astra"),

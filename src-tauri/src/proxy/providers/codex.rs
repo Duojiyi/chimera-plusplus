@@ -553,10 +553,19 @@ const OPENAI_PRIVATE_ENCRYPTED_ITEM_TYPES: &[&str] = &[
 /// Preserve opaque reasoning/compaction data and unknown options; return whether
 /// the request changed. The caller excludes official and managed ChatGPT routes.
 pub fn normalize_third_party_codex_responses(body: &mut JsonValue) -> bool {
+    // Adapted from farion1231/cc-switch 56ac21cf1a (MIT). Local compaction has
+    // no trigger. A strict gateway may reject auto inside a successful SSE stream.
+    let drop_auto = body.get("tool_choice").and_then(JsonValue::as_str) == Some("auto")
+        && !super::codex_compaction::request_has_tools(body);
     let Some(object) = body.as_object_mut() else {
         return false;
     };
     let mut changed = object.remove("access_programs").is_some();
+    if drop_auto {
+        object.remove("tool_choice");
+        object.remove("parallel_tool_calls");
+        changed = true;
+    }
     let mut remove_include = false;
     if let Some(include) = object.get_mut("include").and_then(JsonValue::as_array_mut) {
         let before = include.len();
@@ -1405,6 +1414,31 @@ mod tests {
             icon: None,
             icon_color: None,
             in_failover_queue: false,
+        }
+    }
+
+    #[test]
+    fn native_local_compaction_omits_auto_only_when_tools_are_unavailable() {
+        for stream in [false, true] {
+            let mut body = json!({
+                "tools": [], "tool_choice": "auto", "parallel_tool_calls": false,
+                "input": [{"role": "user", "content": "summarize"}], "stream": stream
+            });
+            let input = body["input"].clone();
+            assert!(normalize_third_party_codex_responses(&mut body));
+            assert_eq!(body, json!({"tools": [], "input":input, "stream":stream}));
+            assert!(!normalize_third_party_codex_responses(&mut body));
+        }
+        for mut body in [
+            json!({"tool_choice":"required","tools":[]}),
+            json!({"tool_choice":"none"}),
+            json!({"tool_choice":"auto","tools":[{"type":"function","name":"exec"}]}),
+            json!({"tool_choice":"auto","input":[{"type":"additional_tools","tools":[{"name":"exec"}]}]}),
+            json!({"tool_choice":"auto","input":[{"type":"tool_search_output","tools":[{"name":"exec"}]}]}),
+        ] {
+            let before = body.clone();
+            assert!(!normalize_third_party_codex_responses(&mut body));
+            assert_eq!(body, before);
         }
     }
 

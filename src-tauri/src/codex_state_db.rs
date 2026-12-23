@@ -65,21 +65,70 @@ impl CodexRuntimeDb {
     }
 }
 
-/// Resolve every candidate SQLite home: the config dir plus, when Codex is
-/// configured to keep its SQLite state elsewhere, that directory too.
-///
-/// `config_dir` is the Codex config dir (`~/.codex`); `config_text` is the raw
-/// `config.toml` contents, used to detect a `sqlite_home` override.
-pub(crate) fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
-    let mut homes = Vec::new();
-    push_unique_path(&mut homes, config_dir.to_path_buf());
-    // Codex lets SQLite state move away from CODEX_HOME; config takes precedence.
-    if let Some(sqlite_home) = sqlite_home_from_codex_config(config_dir, config_text) {
-        push_unique_path(&mut homes, sqlite_home);
-    } else if let Some(sqlite_home) = sqlite_home_from_env(config_dir) {
-        push_unique_path(&mut homes, sqlite_home);
+/// Desktop may keep a second state DB here without a sqlite_home setting.
+/// Only discover an existing regular store. Deletion journals require every
+/// recorded home to be available, so a missing directory must stay optional.
+/// Adapted from farion1231/cc-switch 8fb0f4bca9 (MIT).
+fn desktop_store(
+    config_dir: &Path,
+    metadata: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<Option<PathBuf>> {
+    let desktop = config_dir.join("sqlite");
+    let db = desktop.join(CODEX_STATE_DB_FILENAME);
+    for path in [&desktop, &db] {
+        let meta = match metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if crate::security_limits::is_link_or_reparse_point(&meta)
+            || (path == &desktop && !meta.is_dir())
+            || (path == &db && !meta.is_file())
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(desktop))
+}
+
+/// Later databases win for duplicate titles and rollout paths. Keep an explicit
+/// home last even when it names one of the local stores.
+fn assemble_homes(
+    config_dir: &Path,
+    config_text: Option<&str>,
+    desktop: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut homes = vec![config_dir.to_path_buf()];
+    homes.extend(desktop);
+    if let Some(explicit) = config_text.and_then(|text| {
+        sqlite_home_from_codex_config(config_dir, text).or_else(|| sqlite_home_from_env(config_dir))
+    }) {
+        homes.retain(|home| home != &explicit);
+        homes.push(explicit);
     }
     homes
+}
+
+fn codex_sqlite_homes(config_dir: &Path, config_text: &str) -> Vec<PathBuf> {
+    let desktop = desktop_store(config_dir, Path::symlink_metadata)
+        .ok()
+        .flatten();
+    assemble_homes(config_dir, Some(config_text), desktop)
+}
+
+/// A read-only scan may skip an unavailable optional store. Deletion must
+/// stop before touching files if its existence cannot be determined.
+pub(crate) fn deletion_sqlite_homes(
+    config_dir: &Path,
+    config_text: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let desktop = desktop_store(config_dir, Path::symlink_metadata).map_err(|error| {
+        format!(
+            "无法检查 Codex 桌面会话库 {}：{error}",
+            config_dir.join("sqlite").display()
+        )
+    })?;
+    Ok(assemble_homes(config_dir, config_text, desktop))
 }
 
 // Adapted from openai/codex codex-rs/core/src/config/mod.rs &
@@ -155,6 +204,7 @@ pub(crate) fn backup_sqlite_online(
     result
 }
 
+#[cfg(test)]
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.contains(&path) {
         paths.push(path);
@@ -220,6 +270,83 @@ fn resolve_user_path(raw: &str) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn desktop_home_requires_a_real_state_file_and_explicit_homes_stay_last() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let desktop = root.join("sqlite");
+        std::fs::create_dir(&desktop).unwrap();
+        assert_eq!(deletion_sqlite_homes(root, None).unwrap(), [root]);
+        std::fs::write(desktop.join(CODEX_STATE_DB_FILENAME), b"").unwrap();
+        assert_eq!(
+            deletion_sqlite_homes(root, None).unwrap(),
+            [root, desktop.as_path()]
+        );
+        let explicit_root = format!("sqlite_home = '{}'", root.display());
+        assert_eq!(
+            codex_sqlite_homes(root, &explicit_root),
+            [desktop.as_path(), root]
+        );
+        assert_eq!(
+            codex_sqlite_homes(root, "sqlite_home = 'sqlite'"),
+            [root, desktop.as_path()]
+        );
+        assert_eq!(
+            codex_sqlite_homes(root, "sqlite_home = 'custom'"),
+            [root.to_path_buf(), desktop, root.join("custom")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_desktop_discovery_ignores_redirected_directories_and_files() {
+        let temp = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        let file = external.path().join(CODEX_STATE_DB_FILENAME);
+        std::fs::write(&file, b"").unwrap();
+        let desktop = temp.path().join("sqlite");
+        std::os::unix::fs::symlink(external.path(), &desktop).unwrap();
+        assert_eq!(
+            deletion_sqlite_homes(temp.path(), None).unwrap(),
+            [temp.path()]
+        );
+        std::fs::remove_file(&desktop).unwrap();
+        std::fs::create_dir(&desktop).unwrap();
+        std::os::unix::fs::symlink(file, desktop.join(CODEX_STATE_DB_FILENAME)).unwrap();
+        assert_eq!(
+            deletion_sqlite_homes(temp.path(), None).unwrap(),
+            [temp.path()]
+        );
+    }
+
+    #[test]
+    fn desktop_discovery_distinguishes_missing_and_unavailable_metadata() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let desktop = root.join("sqlite");
+        let db = desktop.join(CODEX_STATE_DB_FILENAME);
+        assert_eq!(desktop_store(root, Path::symlink_metadata).unwrap(), None);
+        std::fs::create_dir(&desktop).unwrap();
+        assert_eq!(desktop_store(root, Path::symlink_metadata).unwrap(), None);
+        std::fs::write(&db, b"").unwrap();
+        for inaccessible in [&desktop, &db] {
+            let result = desktop_store(root, |path| {
+                if path == inaccessible {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                path.symlink_metadata()
+            });
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(
+            deletion_sqlite_homes(root, None).unwrap(),
+            [root, desktop.as_path()]
+        );
+    }
 
     #[test]
     fn includes_config_sqlite_home() {

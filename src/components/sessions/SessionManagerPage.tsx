@@ -147,13 +147,26 @@ export const READ_ONLY_DELETE_PROVIDERS = new Set([
   "mcode",
 ]);
 
-export const canDeleteSession = (session: SessionMeta) =>
-  Boolean(session.sourcePath) &&
-  !READ_ONLY_DELETE_PROVIDERS.has(session.providerId);
+const isOpenClawStore = (session: SessionMeta) =>
+  session.providerId === "openclaw" &&
+  session.sourcePath?.startsWith("openclaw-sqlite:");
+
+/** The database locator includes a session id and is not a filesystem path. */
+export const sessionSourceFile = (session: SessionMeta) => {
+  const source = session.sourcePath;
+  if (!source || !isOpenClawStore(session)) return source;
+  const suffix = `:${session.sessionId}`;
+  return source.endsWith(suffix)
+    ? source.slice("openclaw-sqlite:".length, -suffix.length)
+    : undefined;
+};
 
 const getDeleteUnavailableReason = (
   session: SessionMeta,
 ): string | undefined => {
+  if (isOpenClawStore(session)) {
+    return "此会话由 OpenClaw 管理，请在 OpenClaw 中删除";
+  }
   if (READ_ONLY_DELETE_PROVIDERS.has(session.providerId)) {
     return `${getProviderLabel(session.providerId)} 会话不支持在此删除，请前往对应工具内删除`;
   }
@@ -162,6 +175,9 @@ const getDeleteUnavailableReason = (
   }
   return undefined;
 };
+
+export const canDeleteSession = (session: SessionMeta) =>
+  getDeleteUnavailableReason(session) === undefined;
 
 type SessionListViewMode = "flat" | "grouped";
 
@@ -457,6 +473,9 @@ export function SessionManagerPage({ appId }: { appId: string }) {
       ) || null
     );
   }, [filteredSessions, selectedKey]);
+  const selectedSourceFile = selectedSession
+    ? sessionSourceFile(selectedSession)
+    : undefined;
 
   useEffect(() => {
     if (!seedGroups || !selectedSession) return;
@@ -2079,14 +2098,14 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                             </TooltipContent>
                           </Tooltip>
                         )}
-                        {selectedSession.sourcePath && (
+                        {selectedSourceFile && (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <button
                                 type="button"
                                 onClick={() =>
                                   void handleCopy(
-                                    selectedSession.sourcePath!,
+                                    selectedSourceFile,
                                     t("sessionManager.sourcePathCopied"),
                                   )
                                 }
@@ -2097,13 +2116,15 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                                   aria-hidden
                                 />
                                 <span className="font-mono truncate">
-                                  {getBaseName(selectedSession.sourcePath)}
+                                  {isOpenClawStore(selectedSession)
+                                    ? "OpenClaw 会话库（只读）"
+                                    : getBaseName(selectedSourceFile)}
                                 </span>
                               </button>
                             </TooltipTrigger>
                             <TooltipContent side="bottom" className="max-w-xs">
                               <p className="font-mono text-xs break-all">
-                                {selectedSession.sourcePath}
+                                {selectedSourceFile}
                               </p>
                               <p className="text-muted-foreground mt-1">
                                 点击复制记录文件路径

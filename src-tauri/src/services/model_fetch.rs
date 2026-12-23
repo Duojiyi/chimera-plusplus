@@ -14,6 +14,8 @@ use url::Url;
 
 use crate::proxy::codex_url::{codex_upstream_url, CodexUpstreamProtocol};
 
+mod pagination;
+
 /// 获取到的模型信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +36,10 @@ pub struct FetchedModel {
 struct ModelsResponse {
     data: Option<Vec<ModelEntry>>,
     models: Option<serde_json::Value>,
+    has_more: Option<serde_json::Value>,
+    last_id: Option<serde_json::Value>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,15 +281,16 @@ async fn fetch_models_unredacted(
         } else {
             ("Authorization", format!("Bearer {api_key}"))
         };
-        let mut request = client
-            .get(url)
-            .header(auth_header, auth_value)
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
-        // 自定义 User-Agent / 自定义请求头：部分 /models 端点同样有 UA 白名单
-        // （如 Kimi Coding Plan）或企业网关识别头，与转发 / 检测路径保持一致，
-        // 避免"代理可用但取模型失败"。
-        request = headers.apply(request);
-        let response = match request.send().await {
+        // Every page uses the same authenticated client and gateway headers.
+        let request = |endpoint: &str| {
+            headers.apply(
+                client
+                    .get(endpoint)
+                    .header(auth_header, auth_value.as_str())
+                    .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS)),
+            )
+        };
+        let response = match request(url).send().await {
             Ok(r) => r,
             Err(e) => {
                 return Err(sanitize_probe_error(
@@ -296,42 +303,12 @@ async fn fetch_models_unredacted(
         let status = response.status();
 
         if status.is_success() {
-            let body = read_response_body_limited(
-                response,
-                MAX_MODEL_DISCOVERY_RESPONSE_BYTES,
-                "model discovery response",
+            return tokio::time::timeout(
+                Duration::from_secs(FETCH_TIMEOUT_SECS),
+                pagination::collect_pages(url, response, request, api_key),
             )
             .await
-            .map_err(|error| sanitize_probe_error(&error, api_key))?;
-            // A business error wrapped in a 2xx must not pass as a model list:
-            // its placeholder `data` would otherwise be reported as success.
-            if let Some(message) = model_list_error_envelope(&body) {
-                return Err(format!(
-                    "HTTP {status}: {}",
-                    truncate_body(sanitize_probe_error(&message, api_key))
-                ));
-            }
-            let resp: ModelsResponse = serde_json::from_slice(&body).map_err(|error| {
-                sanitize_probe_error(&format!("Failed to parse response: {error}"), api_key)
-            })?;
-
-            let mut models: Vec<FetchedModel> = match resp.data {
-                Some(data) => data
-                    .into_iter()
-                    .filter(|m| !is_non_chat_model(m))
-                    .map(|m| FetchedModel {
-                        id: m.id,
-                        owned_by: m.owned_by,
-                    })
-                    .collect(),
-                None => catalog_model_ids(resp.models)
-                    .into_iter()
-                    .map(|id| FetchedModel { id, owned_by: None })
-                    .collect(),
-            };
-
-            models.sort_by(|a, b| a.id.cmp(&b.id));
-            return Ok(models);
+            .map_err(|_| "Model discovery timed out".to_string())?;
         }
 
         let body = read_response_text_limited(
@@ -1903,6 +1880,86 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (url, server)
+    }
+
+    #[tokio::test]
+    async fn model_pages_keep_auth_and_query_and_merge_filtered_ids() {
+        use axum::http::{HeaderMap, Uri};
+        use serde_json::json;
+        let (origin, server) = serve_test_router(axum::Router::new().fallback(
+            |uri: Uri, headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-discovery-key");
+                assert_eq!(uri.path(), "/list");
+                let pairs: HashMap<_, _> = url::form_urlencoded::parse(uri.query().unwrap().as_bytes()).into_owned().collect();
+                assert_eq!(pairs["team"], "abc");
+                let body = match pairs.get("after_id").map(String::as_str) {
+                    Some("start") => json!({"data":[{"id":"z","owned_by":"first"}],"has_more":true,"last_id":"x&team=other"}),
+                    Some("x&team=other") => json!({"data":[{"id":"a"},{"id":"z"},{"id":"img","supported_endpoint_types":["image-generation"]}],"has_more":false}),
+                    _ => panic!("wrong cursor"),
+                };
+                axum::Json(body)
+            }
+        )).await;
+        let url = format!("{origin}/list?team=abc&after_id=start");
+        let models = fetch_models(
+            &origin,
+            "test-discovery-key",
+            false,
+            Some(&url),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        assert_eq!(models[1].owned_by.as_deref(), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn model_pages_follow_catalog_tokens_and_reject_incomplete_lists() {
+        use axum::http::Uri;
+        use serde_json::json;
+        let (origin, server) =
+            serve_test_router(axum::Router::new().fallback(|uri: Uri| async move {
+                axum::Json(match (uri.path(), uri.query()) {
+                    ("/catalog", None) => {
+                        json!({"models":[{"name":"models/b"}],"nextPageToken":"a+b"})
+                    }
+                    ("/catalog", Some("pageToken=a%2Bb")) => {
+                        json!({"models":[{"name":"models/a"}]})
+                    }
+                    ("/loop", _) => json!({"data":[{"id":"a"}],"has_more":true,"last_id":"same"}),
+                    ("/missing", _) => json!({"data":[{"id":"a"}],"has_more":true}),
+                    ("/bad", None) => json!({"data":[{"id":"a"}],"has_more":true,"last_id":"next"}),
+                    ("/bad", _) => json!({"success":false,"msg":"page rejected","data":[]}),
+                    _ => panic!("unexpected page"),
+                })
+            }))
+            .await;
+        for path in ["catalog", "loop", "missing", "bad"] {
+            let url = format!("{origin}/{path}");
+            let result = fetch_models(
+                &origin,
+                "test-discovery-key",
+                false,
+                Some(&url),
+                Default::default(),
+            )
+            .await;
+            if path == "catalog" {
+                let models = result.unwrap();
+                assert_eq!(
+                    models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                    ["a", "b"]
+                );
+            } else {
+                assert!(result.is_err(), "{path}");
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]

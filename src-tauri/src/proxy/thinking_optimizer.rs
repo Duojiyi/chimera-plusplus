@@ -105,13 +105,24 @@ pub(crate) fn adaptive_thinking_is_default(model: &str) -> bool {
     .any(|needle| normalized.contains(needle))
 }
 
-/// Models that reject `thinking: {"type":"disabled"}` at every effort level
-/// (Fable / Mythos 5.x, Opus 5.5 and Sonnet 5.5).
+// Adapted from farion1231/cc-switch da8ed8d18f (MIT). Both rules must
+// agree on these releases, including dotted and version-suffixed IDs.
+fn adaptive_only_opus_or_sonnet(normalized: &str) -> bool {
+    ["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]
+        .iter()
+        .any(|needle| {
+            normalized.match_indices(*needle).any(|(at, name)| {
+                !normalized[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+}
+
+/// Models that reject `thinking: {"type":"disabled"}` at every effort level.
 pub(crate) fn thinking_cannot_be_disabled(model: &str) -> bool {
     let normalized = normalize_model_name(model);
-    ["fable-5", "mythos-5", "opus-5-5", "sonnet-5-5"]
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    normalized.contains("fable-5")
+        || normalized.contains("mythos-5")
+        || adaptive_only_opus_or_sonnet(&normalized)
 }
 
 /// Adaptive-only models that accept a replayed tool turn without a thinking
@@ -121,9 +132,7 @@ pub(crate) fn thinking_cannot_be_disabled(model: &str) -> bool {
 /// Fable / Mythos generations stay on the local rejection until verified.
 pub(crate) fn accepts_unsigned_tool_history(model: &str) -> bool {
     let normalized = normalize_model_name(model);
-    ["opus-5-5", "sonnet-5-5"]
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    adaptive_only_opus_or_sonnet(&normalized)
         // `fable-5-2` is also a prefix of dated Fable 5 snapshots such as
         // `fable-5-20260609`, so require a non-digit after the minor version.
         || normalized.match_indices("fable-5-2").any(|(at, needle)| {
@@ -215,6 +224,8 @@ mod tests {
             "claude-opus-5-5[1m]",
             "claude-opus-5-5@20261101",
             "claude-sonnet-5-5",
+            "claude-opus-5.6",
+            "claude-sonnet-5-6[1m]",
             "claude-fable-5-2",
             "claude-fable-5.2",
             "anthropic/claude-fable-5-2-20261101",
@@ -225,6 +236,7 @@ mod tests {
         for model in [
             "claude-fable-5-1",
             "claude-fable-5-20260609",
+            "claude-opus-5-60",
             "claude-opus-5",
             "claude-sonnet-5",
         ] {

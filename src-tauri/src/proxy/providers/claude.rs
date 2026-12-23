@@ -1332,7 +1332,7 @@ mod tests {
             .collect();
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(headers["originator"], "codex_cli_rs");
-        assert_eq!(headers["version"], "0.173.0");
+        assert_eq!(headers["version"], "0.180.0");
     }
 
     #[test]

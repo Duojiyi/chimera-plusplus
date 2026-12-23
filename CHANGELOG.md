@@ -10,6 +10,20 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.12] - 2026-12-23
+
+### Added
+
+- 会话页支持读取新版 OpenClaw 的每个智能体会话库，按当前分支展示消息，兼容压缩记录和旧版 JSONL。数据库会话只读，冷归档内容需在 OpenClaw 中查看。
+- Codex 模型目录和官方账号请求同步到客户端版本 `0.180.0`，补充 GPT-6.3 Astra、Claude Opus / Sonnet 5.6 和 Mistral 5 Flash / Nano 的标准估价。模型可用性仍以账号返回的目录为准。
+
+### Fixed
+
+- 修复部分第三方 Responses 服务在没有工具时拒绝压缩请求的问题。保留内联工具和已有压缩结果，避免流式或普通响应生成重复摘要。转发到 Chat 时，并行工具调用期间追加的用户消息会排在对应结果之后。
+- 获取模型时跟进 Anthropic 和 Gemini 格式的后续页，合并重复模型。Codex 转发给 Claude Opus / Sonnet 5.6 时保留自适应思考，避免回放工具历史时被拒绝。
+- Codex 会话管理可识别已有的 `sqlite/state_5.sqlite`，显式指定的数据库目录仍优先。同步 MCP 时把 `toolCallTimeoutMs` 换算为秒，保留原生超时值，并跳过桌面端管理的 `node_repl` 和 `computer-use`。
+- Windows 安装引擎更新到 Codex App Manager v0.5.23。主窗口超时时区分进程仍在运行、已退出和无法确认三种状态。Windows x64 与 ARM64 绿色版内置 Codex Desktop `26.1215.61830`。
+
 ## [2.9.11] - 2026-12-17
 
 ### Added

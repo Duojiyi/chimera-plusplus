@@ -4935,7 +4935,7 @@ value"
         set_managed_codex_identity(&mut headers);
         assert_eq!(headers.get_all("version").iter().count(), 1);
         assert_eq!(headers.get_all("originator").iter().count(), 1);
-        assert_eq!(headers["version"], "0.173.0");
+        assert_eq!(headers["version"], "0.180.0");
         assert_eq!(headers["originator"], "codex_cli_rs");
     }
 

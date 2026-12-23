@@ -73,7 +73,25 @@ fn is_ccswitch_envelope(encrypted_content: &str) -> bool {
 fn compaction_encrypted_content(item: &Value) -> Option<&str> {
     item.get("encrypted_content")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn is_empty_compaction(item: &Value) -> bool {
+    is_compaction_item(item) && compaction_encrypted_content(item).is_none()
+}
+
+fn discard_empty_compactions(response: &mut Value) {
+    if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+        output.retain(|item| !is_empty_compaction(item));
+    }
+}
+
+// Adapted from farion1231/cc-switch 8b57c574d6 (MIT). A placeholder
+// without a payload cannot restore context on the next turn.
+fn has_native_compaction(items: &[Value]) -> bool {
+    items
+        .iter()
+        .any(|item| is_compaction_item(item) && compaction_encrypted_content(item).is_some())
 }
 
 /// CC Switch 自己包装的压缩条目，解回摘要正文；别的条目返回 None。
@@ -160,14 +178,11 @@ pub(crate) fn apply_native_compaction_to_response(response: &mut Value) {
     if status != "completed" {
         return;
     }
+    discard_empty_compactions(response);
     if response
         .get("output")
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
-        })
+        .is_some_and(|items| has_native_compaction(items))
     {
         return;
     }
@@ -231,7 +246,7 @@ pub(crate) fn prepare_native_third_party_request(body: &mut Value) -> bool {
 /// [`prepare_native_third_party_request`]，但不带 `tool_choice`。有的上游不收
 /// `tool_choice: "none"`，整个请求只回一句「Invalid request」（Kimi For Coding 实测）。
 pub(crate) fn compaction_retry_without_tool_choice(request: &Value) -> Option<Value> {
-    if !is_compaction_request(request) || request.get("tools").is_none() {
+    if !is_compaction_request(request) || !request_has_tools(request) {
         return None;
     }
     let mut body = request.clone();
@@ -240,11 +255,34 @@ pub(crate) fn compaction_retry_without_tool_choice(request: &Value) -> Option<Va
     Some(body)
 }
 
+/// Responses Lite can supply tools in input even with an empty top-level array.
+/// Adapted from farion1231/cc-switch 8b57c574d6 and 56ac21cf1a (MIT).
+pub(super) fn request_has_tools(body: &Value) -> bool {
+    let declares_tools = |item: &Value| {
+        item.get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
+    };
+    declares_tools(body)
+        || body
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("additional_tools" | "tool_search_output")
+                    ) && declares_tools(item)
+                })
+            })
+}
+
 fn shape_summary_turn_request(body: &mut Value) {
+    let has_tools = request_has_tools(body);
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    if obj.contains_key("tools") {
+    if has_tools {
         obj.insert("tool_choice".to_string(), json!("none"));
     } else {
         obj.remove("tool_choice");
@@ -382,9 +420,17 @@ where
 struct NativeCompactionState {
     done_items: Vec<Value>,
     next_output_index: u64,
+    // An added item can start empty and acquire its payload at done. Hold
+    // that event until the item is known to be usable.
+    pending_added: std::collections::HashMap<u64, Value>,
+    discarded: Vec<u64>,
 }
 
 impl NativeCompactionState {
+    fn forwarded_index(&self, index: u64) -> u64 {
+        index.saturating_sub(self.discarded.partition_point(|&n| n < index) as u64)
+    }
+
     fn handle_block(&mut self, block: &str) -> Vec<Bytes> {
         let passthrough = || vec![Bytes::from(format!("{block}\n\n"))];
         let data = split_sse_lines(block)
@@ -392,23 +438,61 @@ impl NativeCompactionState {
             .filter_map(|line| strip_sse_field(line, "data"))
             .collect::<Vec<_>>()
             .join("\n");
-        let Ok(event) = serde_json::from_str::<Value>(&data) else {
+        let Ok(mut event) = serde_json::from_str::<Value>(&data) else {
             return passthrough();
         };
 
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.output_item.done") => {
-                if let Some(index) = event.get("output_index").and_then(Value::as_u64) {
-                    self.next_output_index = self.next_output_index.max(index + 1);
-                }
-                if let Some(item) = event.get("item") {
-                    self.done_items.push(item.clone());
-                }
-                passthrough()
-            }
-            Some("response.completed") => self.finish(event),
-            _ => passthrough(),
+        let Some(kind) = event.get("type").and_then(Value::as_str) else {
+            return passthrough();
+        };
+        if kind == "response.completed" {
+            return self.finish(event);
         }
+        let index = event.get("output_index").and_then(Value::as_u64);
+        let mut forwarded = Vec::new();
+        if kind == "response.output_item.added"
+            && event.get("item").is_some_and(is_empty_compaction)
+        {
+            if let Some(index) = index {
+                self.pending_added.insert(index, event);
+            }
+            return forwarded;
+        }
+        if kind == "response.output_item.done" {
+            let added = index.and_then(|i| self.pending_added.remove(&i));
+            if event.get("item").is_some_and(is_empty_compaction) {
+                if let Some(index) = index {
+                    if let Err(at) = self.discarded.binary_search(&index) {
+                        self.discarded.insert(at, index);
+                    }
+                }
+                return forwarded;
+            }
+            if let Some(index) = index {
+                let mapped = self.forwarded_index(index);
+                self.next_output_index = self.next_output_index.max(mapped.saturating_add(1));
+                if let Some(mut added) = added {
+                    added["output_index"] = json!(mapped);
+                    forwarded.push(response_event_with("response.output_item.added", added));
+                }
+            }
+            if let Some(item) = event.get("item") {
+                self.done_items.push(item.clone());
+            }
+        }
+        // Content parts, text deltas and item events share one index space.
+        // Only re-encode events whose indices actually change.
+        if let Some(index) = index {
+            let mapped = self.forwarded_index(index);
+            if mapped != index {
+                let kind = kind.to_string();
+                event["output_index"] = json!(mapped);
+                forwarded.push(response_event_with(&kind, event));
+                return forwarded;
+            }
+        }
+        forwarded.push(Bytes::from(format!("{block}\n\n")));
+        forwarded
     }
 
     fn finish(&mut self, event: Value) -> Vec<Bytes> {
@@ -420,18 +504,12 @@ impl NativeCompactionState {
         if status == "incomplete" {
             return vec![response_event("response.incomplete", response)];
         }
-        let already_has_compaction = self
-            .done_items
-            .iter()
-            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+        discard_empty_compactions(&mut response);
+        let already_has_compaction = has_native_compaction(&self.done_items)
             || response
                 .get("output")
                 .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
-                });
+                .is_some_and(|items| has_native_compaction(items));
         if already_has_compaction {
             return vec![response_event("response.completed", response)];
         }
@@ -451,6 +529,14 @@ impl NativeCompactionState {
             return vec![response_event("response.failed", response)];
         }
 
+        if response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+            && !self.done_items.is_empty()
+        {
+            response["output"] = Value::Array(std::mem::take(&mut self.done_items));
+        }
         let item = compaction_output_item(&summary);
         let output_index = response
             .get("output")
@@ -524,6 +610,150 @@ mod tests {
             Some("进度：修好了压缩\nnext: test")
         );
         assert_eq!(decode_compaction_summary("gAAAAABopenai-blob"), None);
+    }
+
+    #[test]
+    fn summary_recognizes_inline_tools_and_only_retries_real_tool_choices() {
+        for kind in ["additional_tools", "tool_search_output"] {
+            for available in [false, true] {
+                let tools = if available {
+                    json!([{"type":"function","name":"lookup"}])
+                } else {
+                    json!([])
+                };
+                let request = json!({
+                    "input": [{"type":kind,"tools":tools},{"type":"compaction_trigger"}],
+                    "tools": [], "tool_choice": "auto", "parallel_tool_calls": false
+                });
+                let mut forwarded = request.clone();
+                assert!(prepare_native_third_party_request(&mut forwarded));
+                assert_eq!(forwarded["input"][0], request["input"][0]);
+                assert_eq!(
+                    forwarded.get("tool_choice").and_then(Value::as_str),
+                    available.then_some("none")
+                );
+                assert_eq!(forwarded.get("parallel_tool_calls").is_some(), available);
+                let retry = compaction_retry_without_tool_choice(&request);
+                assert_eq!(retry.is_some(), available);
+                if let Some(mut retry) = retry {
+                    assert!(retry.get("tool_choice").is_none());
+                    assert!(!prepare_native_third_party_request(&mut retry));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_compaction_aliases_survive_stream_and_json_without_a_duplicate() {
+        for kind in ["compaction", "compaction_summary", "context_compaction"] {
+            let item = json!({"type":kind,"encrypted_content":"upstream-payload"});
+            let response = json!({"status":"completed","output":[item]});
+            let mut non_streaming = response.clone();
+            apply_native_compaction_to_response(&mut non_streaming);
+            assert_eq!(non_streaming, response);
+            let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            let completed = json!({"type":"response.completed","response":response});
+            let events = run_native(&format!("data: {completed}\n\n")).await;
+            assert_eq!(events, [completed]);
+            let terminal =
+                json!({"type":"response.completed","response":{"status":"completed","output":[]}});
+            let events = run_native(&format!("data: {done}\n\ndata: {terminal}\n\n")).await;
+            assert_eq!(events, [done, terminal]);
+        }
+        let mut empty = json!({"output":[{"type":"compaction","encrypted_content":""}]});
+        apply_native_compaction_to_response(&mut empty);
+        assert_eq!(empty["error"]["type"], "compaction_summary_empty");
+    }
+
+    #[tokio::test]
+    async fn empty_compaction_placeholders_do_not_duplicate_real_summaries() {
+        for kind in ["compaction", "compaction_summary", "context_compaction"] {
+            for payload in [json!(""), json!(" \t\n"), Value::Null] {
+                let empty = json!({"type":kind, "encrypted_content":payload});
+                let done =
+                    json!({"type":"response.output_item.done","output_index":0,"item":empty});
+                for with_summary in [false, true] {
+                    let mut output = vec![empty.clone()];
+                    if with_summary {
+                        output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"actual summary"}]}));
+                    }
+                    let mut response = json!({"status":"completed","output":output});
+                    let completed = json!({"type":"response.completed","response":response});
+                    let events =
+                        run_native(&format!("data: {done}\n\ndata: {completed}\n\n")).await;
+                    apply_native_compaction_to_response(&mut response);
+                    let streamed = &events.last().unwrap()["response"];
+                    if with_summary {
+                        assert_eq!(events.len(), 2);
+                        assert_eq!(events[0]["type"], "response.output_item.done");
+                        assert_eq!(streamed["output"][1], events[0]["item"]);
+                        for result in [&response, streamed] {
+                            let items = result["output"].as_array().unwrap();
+                            assert_eq!(items.len(), 2);
+                            assert_eq!(items[0]["type"], "message");
+                            assert_eq!(
+                                own_compaction_summary(&items[1]).as_deref(),
+                                Some("actual summary")
+                            );
+                        }
+                    } else {
+                        assert_eq!(events.len(), 1);
+                        assert_eq!(events[0]["type"], "response.failed");
+                        assert_eq!(*streamed, response);
+                        assert_eq!(response["error"]["type"], "compaction_summary_empty");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_sse_placeholder_preserves_the_indices_of_every_surviving_event() {
+        let blank = json!({"type":"compaction","id":"empty","encrypted_content":" "});
+        let message = json!({"type":"message","id":"answer","role":"assistant",
+            "content":[{"type":"output_text","text":"summary"}]});
+        for output in [json!([blank, message]), json!([])] {
+            let stream = [
+                json!({"type":"response.output_item.added","item":blank,"output_index":0}),
+                json!({"type":"response.output_item.done","item":blank,"output_index":0}),
+                json!({"type":"response.output_item.added","item":message,"output_index":1}),
+                json!({"type":"response.content_part.added","output_index":1,"content_index":0}),
+                json!({"type":"response.output_text.delta","delta":"summary","output_index":1}),
+                json!({"type":"response.output_item.done","item":message,"output_index":1}),
+                json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+            ].into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+            let events = run_native(&stream).await;
+            assert_eq!(events.len(), 6);
+            let items = events[5]["response"]["output"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], message);
+            assert_eq!(
+                own_compaction_summary(&items[1]).as_deref(),
+                Some("summary")
+            );
+            for event in &events[..4] {
+                assert_eq!(event["output_index"], 0);
+            }
+            assert_eq!(events[4]["output_index"], 1);
+            for event in [&events[0], &events[3], &events[4]] {
+                let i = event["output_index"].as_u64().unwrap() as usize;
+                assert_eq!(event["item"], items[i]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn initially_empty_native_item_can_finish_with_an_opaque_payload() {
+        let initial = json!({"type":"compaction","id":"cmp"});
+        let item = json!({"type":"compaction","id":"cmp","encrypted_content":" native "});
+        let added = json!({"type":"response.output_item.added","item":initial,"output_index":0});
+        let done = json!({"type":"response.output_item.done","item":item,"output_index":0});
+        let completed = json!({"type":"response.completed","response":{"output":[item]}});
+        let events = run_native(&format!(
+            "data: {added}\n\ndata: {done}\n\ndata: {completed}\n\n"
+        ))
+        .await;
+        assert_eq!(events, [added, done, completed]);
     }
 
     #[test]
