@@ -19,7 +19,9 @@ use super::providers::codex_compaction::{
     compaction_item_replay_text, is_compaction_item, is_unrecognized_compaction_item,
     strip_mismatched_item_id, user_message_item,
 };
-use super::providers::reasoning_bridge::openai_reasoning_item_from_anthropic_block;
+use super::providers::reasoning_bridge::{
+    has_replay_content, openai_reasoning_item_from_anthropic_block,
+};
 use super::types::RectifierConfig;
 use serde_json::{json, Value};
 
@@ -266,18 +268,26 @@ fn is_content_array_rejection(message: &str) -> bool {
 }
 
 fn carries_plaintext_reasoning(request: &Value) -> bool {
-    request
+    let direct = request
         .get("input")
         .and_then(Value::as_array)
         .is_some_and(|items| {
             items.iter().any(|item| {
                 item.get("type").and_then(Value::as_str) == Some("reasoning")
-                    && item
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|content| !content.is_empty())
+                    && has_replay_content(item)
             })
-        })
+        });
+    direct
+        || request
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+            .filter_map(|message| message.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter_map(openai_reasoning_item_from_anthropic_block)
+            .any(|item| has_replay_content(&item))
 }
 
 /// 去掉请求里上游可能验不了的状态（按 `rejection` 的开关）。
@@ -537,6 +547,34 @@ mod tests {
         assert!(input[0].get("id").is_none());
         assert!(input[1].get("id").is_none());
         assert_eq!(input[2]["id"], "msg_01a3");
+    }
+
+    #[test]
+    fn claude_content_rejection_requires_a_replayable_gateway_item() {
+        use crate::proxy::providers::reasoning_bridge::encode_openai_reasoning_item;
+        let error = upstream(
+            400,
+            json!({"error":{
+                "message":"Invalid 'input[1].content': array too long, maximum length 0"
+            }}),
+        );
+        for content in [
+            json!([]),
+            json!([{"type":"reasoning_text","text":"sample"}]),
+        ] {
+            let signature = encode_openai_reasoning_item(&json!({
+                "type":"reasoning", "content":content,"encrypted_content":"placeholder"
+            }))
+            .unwrap();
+            let messages = json!({"messages":[{"role":"assistant","content":[
+                {"type":"thinking","thinking":"","signature":signature},
+                {"type":"text","text":"reply"}
+            ]}]});
+            assert_eq!(
+                detect_with(&error, &messages, false).is_some(),
+                content != json!([])
+            );
+        }
     }
 
     #[test]

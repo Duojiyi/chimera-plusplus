@@ -8,7 +8,9 @@
 //!
 //! 与 Chat Completions 的 delta chunk 模型完全不同，需要独立的状态机处理。
 
-use super::reasoning_bridge::{encode_openai_reasoning_item, reasoning_summary_text};
+use super::reasoning_bridge::{
+    encode_openai_reasoning_item, needs_replay_envelope, reasoning_summary_text,
+};
 use super::transform_responses::{
     build_anthropic_usage_from_responses, map_responses_stop_reason, responses_to_anthropic,
     sanitize_anthropic_tool_use_input_json,
@@ -1424,11 +1426,7 @@ pub fn create_anthropic_sse_stream_from_responses<E: std::error::Error + Send + 
                                             }
                                         }
 
-                                        let encrypted = final_item
-                                            .get("encrypted_content")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|value| !value.is_empty());
-                                        if encrypted {
+                                        if needs_replay_envelope(&final_item) {
                                             if let Some(envelope) = encode_openai_reasoning_item(&final_item) {
                                                 if open_indices.contains(&index) {
                                                     let signature_event = json!({
@@ -2017,6 +2015,32 @@ mod tests {
                 serde_json::from_str::<Value>(data).ok()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn gateway_replay_content_survives_streaming_without_a_placeholder() {
+        let item = json!({
+            "id":"rs_1", "type":"reasoning", "summary":[],
+            "content":[{"type":"reasoning_text","text":"sample"}]
+        });
+        let input = [
+            json!({"type":"response.created","response":{"id":"resp_gw","model":"m"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"status":"completed"}})
+        ].iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect::<String>();
+        let merged = convert_stream_text(input).await;
+        let events = sse_data_values(&merged);
+        let signature = events
+            .iter()
+            .find_map(|event| event.pointer("/delta/signature").and_then(Value::as_str))
+            .unwrap();
+        assert_eq!(
+            super::super::reasoning_bridge::decode_openai_reasoning_item(signature),
+            Some(item)
+        );
+        assert_eq!(merged.matches("event: content_block_start").count(), 1);
+        assert_eq!(merged.matches("event: content_block_stop").count(), 1);
     }
 
     #[tokio::test]

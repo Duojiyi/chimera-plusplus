@@ -635,8 +635,8 @@ async fn query_siliconflow(api_key: &str, is_cn: bool) -> Result<UsageResult, St
 // ── OpenRouter ──────────────────────────────────────────────
 // GET https://openrouter.ai/api/v1/key      → { data: { limit, usage, limit_remaining } }
 // GET https://openrouter.ai/api/v1/credits  → { data: { total_credits, total_usage } }
-// A key with a spending limit reports what is left of that limit; otherwise
-// the account credits are shown, which needs management permission.
+// Prefer the key's spending limit, then account credits. When an ordinary
+// unbounded key cannot read credits, usage is still available (CC Switch 9508d02945, MIT).
 
 enum JsonReply {
     Body(serde_json::Value),
@@ -670,8 +670,26 @@ fn is_auth_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
+fn openrouter_key_usage(body: &serde_json::Value) -> Option<UsageData> {
+    let data = body.get("data").filter(|d| d.is_object()).unwrap_or(body);
+    if !data.get("limit")?.is_null() || data.get("limit_remaining").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let usage = parse_f64_field(data, "usage").filter(|amount| *amount >= 0.0)?;
+    Some(UsageData {
+        plan_name: Some("OpenRouter Key".to_string()),
+        remaining: None,
+        total: None,
+        used: Some(round_money(usage)),
+        unit: Some("USD".to_string()),
+        is_valid: Some(true),
+        invalid_message: None,
+        extra: None,
+    })
+}
+
 async fn query_openrouter(api_key: &str) -> Result<UsageResult, String> {
-    let key_accepted = match get_json("https://openrouter.ai/api/v1/key", api_key).await? {
+    let key_info = match get_json("https://openrouter.ai/api/v1/key", api_key).await? {
         JsonReply::Body(body) => {
             if let Some(data) = parse_openrouter_key_response(&body) {
                 return Ok(UsageResult {
@@ -680,12 +698,12 @@ async fn query_openrouter(api_key: &str) -> Result<UsageResult, String> {
                     error: None,
                 });
             }
-            true
+            Some(body)
         }
         JsonReply::Status(status) if status == reqwest::StatusCode::UNAUTHORIZED => {
             return Ok(make_auth_error(status));
         }
-        JsonReply::Status(_) | JsonReply::Unparsable(_) => false,
+        JsonReply::Status(_) | JsonReply::Unparsable(_) => None,
     };
 
     match get_json("https://openrouter.ai/api/v1/credits", api_key).await? {
@@ -699,10 +717,19 @@ async fn query_openrouter(api_key: &str) -> Result<UsageResult, String> {
         },
         // `/key` already accepted this key: a refusal here is about the
         // permission to read account credits, not about the key working.
-        JsonReply::Status(status) if is_auth_status(status) && key_accepted => Ok(make_error(
-            "此 Key 未设消费上限，也没有读取账户余额的权限".to_string(),
-        )),
-        JsonReply::Status(status) if is_auth_status(status) => Ok(make_auth_error(status)),
+        JsonReply::Status(status) if is_auth_status(status) => match key_info {
+            Some(body) => match openrouter_key_usage(&body) {
+                Some(data) => Ok(UsageResult {
+                    success: true,
+                    data: Some(vec![data]),
+                    error: None,
+                }),
+                None => Ok(make_error(
+                    "此 Key 没有读取账户余额的权限，且未返回有效用量".to_string(),
+                )),
+            },
+            None => Ok(make_auth_error(status)),
+        },
         JsonReply::Status(status) => Ok(make_error(format!("API error (HTTP {status})"))),
         JsonReply::Unparsable(err) => Ok(make_error(err)),
     }
@@ -1056,6 +1083,28 @@ mod tests {
             "data": { "limit": null, "usage": 3, "limit_remaining": null }
         }))
         .is_none());
+    }
+
+    #[test]
+    fn openrouter_usage_only_requires_an_unlimited_key_and_a_valid_amount() {
+        for amount in [0.0, 2.45] {
+            let data = openrouter_key_usage(&json!({"data":{
+                "limit":null,"limit_remaining":null,"usage":amount
+            }}))
+            .unwrap();
+            assert_eq!(data.used, Some(amount));
+            assert!(data.total.is_none() && data.remaining.is_none());
+            assert_eq!(data.plan_name.as_deref(), Some("OpenRouter Key"));
+        }
+        for body in [
+            json!({"usage":3}),
+            json!({"limit":3,"usage":1}),
+            json!({"limit":null,"usage":-1}),
+            json!({"limit":null,"usage":"NaN"}),
+            json!({"limit":null,"usage":1,"limit_remaining":2}),
+        ] {
+            assert!(openrouter_key_usage(&body).is_none());
+        }
     }
 
     #[test]

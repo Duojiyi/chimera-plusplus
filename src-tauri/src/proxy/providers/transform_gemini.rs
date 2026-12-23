@@ -640,10 +640,10 @@ fn convert_messages_to_contents(
                 .filter(|index| {
                     !has_tools
                         && effective_shadow_turns[*index].tool_calls.is_empty()
-                        && !stored_parts(&effective_shadow_turns[*index].assistant_content)
-                            .is_some_and(|parts| {
-                                parts.iter().any(|part| part.get("functionCall").is_some())
-                            })
+                        && matches_shadow_text(
+                            message.get("content"),
+                            &effective_shadow_turns[*index].assistant_content,
+                        )
                 });
             let tool_use_match_index = find_matching_shadow_turn_for_assistant_message(
                 message.get("content"),
@@ -845,6 +845,49 @@ fn find_matching_shadow_turn_for_assistant_message(
             })
             .then_some(index)
     })
+}
+
+// Adapted from CC Switch 50ebdaba7b (MIT). Position alone cannot distinguish a
+// background answer from the client's actual turn. Only reuse plain text turns
+// with matching visible blocks, never replace client media or restore extra calls.
+fn matches_shadow_text(content: Option<&Value>, shadow: &Value) -> bool {
+    let Some(parts) = stored_parts(shadow) else {
+        return false;
+    };
+    let mut visible = Vec::new();
+    for part in parts {
+        if part.get("functionCall").is_some() || part.get("inlineData").is_some() {
+            return false;
+        }
+        if part.get("thought").and_then(Value::as_bool) != Some(true) {
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                return false;
+            };
+            visible.push(text);
+        }
+    }
+    if !visible.iter().any(|text| !text.is_empty()) {
+        return false;
+    }
+    match content {
+        Some(Value::String(text)) => visible == [text.as_str()],
+        Some(Value::Array(blocks)) => {
+            let mut texts = visible.into_iter();
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("thinking" | "redacted_thinking") => continue,
+                    Some("text")
+                        if block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| texts.next() == Some(text)) => {}
+                    _ => return false,
+                }
+            }
+            texts.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 fn extract_assistant_tool_use_keys(content: Option<&Value>) -> (HashSet<String>, HashSet<String>) {
@@ -2215,6 +2258,56 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("SAFETY"));
+    }
+
+    #[test]
+    fn positional_shadow_requires_matching_text_and_keeps_later_turns_aligned() {
+        let store = GeminiShadowStore::with_limits(8, 4);
+        for (text, signature) in [("Other answer", "side"), ("Same answer", "main")] {
+            store.record_assistant_turn(
+                "prov",
+                "sess",
+                json!({
+                    "parts": [{"text":text, "thoughtSignature":signature}]
+                }),
+                vec![],
+            );
+        }
+        let request = json!({"messages":[
+            {"role":"user","content":"Start"},
+            {"role":"assistant","content":[{"type":"text","text":"Original answer"}]},
+            {"role":"user","content":"Continue"},
+            {"role":"assistant","content":"Same answer"}
+        ]});
+        let result =
+            anthropic_to_gemini_with_shadow(request, Some(&store), Some("prov"), Some("sess"))
+                .unwrap();
+        assert_eq!(
+            result["contents"][1]["parts"],
+            json!([{"text":"Original answer"}])
+        );
+        assert_eq!(
+            result["contents"][3]["parts"],
+            json!([{"text":"Same answer","thoughtSignature":"main"}])
+        );
+    }
+
+    #[test]
+    fn positional_replay_excludes_media_empty_and_tool_turns() {
+        let shadow = json!({"parts":[{"thought":true,"text":"hidden"}, {"text":"reply"}]});
+        let text =
+            json!([{"type":"thinking","thinking":"thought"}, {"type":"text","text":"reply"}]);
+        assert!(matches_shadow_text(Some(&text), &shadow));
+        let media = json!([{"type":"image"}, {"type":"text","text":"reply"}]);
+        assert!(!matches_shadow_text(Some(&media), &shadow));
+        assert!(!matches_shadow_text(
+            Some(&json!("")),
+            &json!([{"text":""}])
+        ));
+        assert!(!matches_shadow_text(
+            Some(&text),
+            &json!([{"text":"reply"},{"functionCall":{}}])
+        ));
     }
 
     #[test]

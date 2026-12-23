@@ -1123,6 +1123,12 @@ pub struct UniversalProvider {
     pub sort_index: Option<usize>,
 }
 
+// Clearing a model in the UI can store an empty string rather than None.
+// Match existing defaults without changing any selected models (CC Switch 12c76c1839, MIT).
+fn nonblank_setting(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
 impl UniversalProvider {
     /// 创建新的统一供应商
     pub fn new(
@@ -1157,18 +1163,13 @@ impl UniversalProvider {
         }
 
         let models = self.models.claude.as_ref();
-        let model = models
-            .and_then(|m| m.model.clone())
-            .unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
-        let haiku = models
-            .and_then(|m| m.haiku_model.clone())
-            .unwrap_or_else(|| model.clone());
-        let sonnet = models
-            .and_then(|m| m.sonnet_model.clone())
-            .unwrap_or_else(|| model.clone());
-        let opus = models
-            .and_then(|m| m.opus_model.clone())
-            .unwrap_or_else(|| model.clone());
+        let model = nonblank_setting(models.and_then(|m| m.model.as_deref()))
+            .unwrap_or("claude-sonnet-4-20250514");
+        let haiku =
+            nonblank_setting(models.and_then(|m| m.haiku_model.as_deref())).unwrap_or(model);
+        let sonnet =
+            nonblank_setting(models.and_then(|m| m.sonnet_model.as_deref())).unwrap_or(model);
+        let opus = nonblank_setting(models.and_then(|m| m.opus_model.as_deref())).unwrap_or(model);
 
         let settings_config = serde_json::json!({
             "env": {
@@ -1204,12 +1205,9 @@ impl UniversalProvider {
         }
 
         let models = self.models.codex.as_ref();
-        let model = models
-            .and_then(|m| m.model.clone())
-            .unwrap_or_else(|| "gpt-4o".to_string());
-        let reasoning_effort = models
-            .and_then(|m| m.reasoning_effort.clone())
-            .unwrap_or_else(|| "high".to_string());
+        let model = nonblank_setting(models.and_then(|m| m.model.as_deref())).unwrap_or("gpt-4o");
+        let reasoning_effort =
+            nonblank_setting(models.and_then(|m| m.reasoning_effort.as_deref())).unwrap_or("high");
 
         // Codex/OpenAI 的 base_url 既可能是纯 origin（需要补 /v1），也可能包含自定义前缀（不应强行补版本）
         let base_trimmed = self.base_url.trim_end_matches('/');
@@ -1268,9 +1266,8 @@ requires_openai_auth = false"#
         }
 
         let models = self.models.gemini.as_ref();
-        let model = models
-            .and_then(|m| m.model.clone())
-            .unwrap_or_else(|| "gemini-2.5-pro".to_string());
+        let model =
+            nonblank_setting(models.and_then(|m| m.model.as_deref())).unwrap_or("gemini-2.5-pro");
 
         let settings_config = serde_json::json!({
             "env": {
@@ -1898,6 +1895,48 @@ mod tests {
                 .pointer("/env/ANTHROPIC_DEFAULT_OPUS_MODEL")
                 .and_then(|item| item.as_str()),
             Some("claude-opus")
+        );
+    }
+
+    #[test]
+    fn universal_blank_models_use_the_same_defaults_as_missing_models() {
+        let mut provider = UniversalProvider::new(
+            "u1".into(),
+            "Universal".into(),
+            "newapi".into(),
+            "https://example.com/gateway/".into(),
+            "key".into(),
+        );
+        provider.apps.claude = true;
+        provider.apps.codex = true;
+        provider.apps.gemini = true;
+        let defaults = |p: &UniversalProvider| {
+            [
+                p.to_claude_provider().unwrap().settings_config,
+                p.to_codex_provider().unwrap().settings_config,
+                p.to_gemini_provider().unwrap().settings_config,
+            ]
+        };
+        let expected = defaults(&provider);
+        provider.models.claude = Some(ClaudeModelConfig {
+            model: Some(" ".into()),
+            haiku_model: Some("".into()),
+            sonnet_model: Some("  ".into()),
+            opus_model: Some("\t".into()),
+        });
+        provider.models.codex = Some(CodexModelConfig {
+            model: Some(" ".into()),
+            reasoning_effort: Some("".into()),
+        });
+        provider.models.gemini = Some(GeminiModelConfig {
+            model: Some("\n".into()),
+        });
+        assert_eq!(defaults(&provider), expected);
+        provider.models.claude.as_mut().unwrap().model = Some(" chosen ".into());
+        let claude = provider.to_claude_provider().unwrap();
+        assert_eq!(
+            claude.settings_config["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+            "chosen"
         );
     }
 

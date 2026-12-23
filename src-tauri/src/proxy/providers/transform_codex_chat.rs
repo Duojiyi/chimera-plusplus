@@ -48,6 +48,8 @@ const TOOL_SEARCH_PROXY_NAME: &str = "tool_search";
 pub(crate) const RAW_TOOL_ARGUMENTS_FIELD: &str = "__raw_arguments";
 const CUSTOM_TOOL_INPUT_FIELD: &str = "input";
 const CHAT_TOOL_NAME_MAX_LEN: usize = 64;
+// Responses Lite wraps top-level tools in this namespace (CC Switch a2ab4f4318, MIT).
+const DEFAULT_TOOL_NAMESPACE: &str = "functions";
 const CUSTOM_TOOL_INPUT_DESCRIPTION: &str = "Raw string input for the original custom tool. Preserve formatting exactly and follow the original tool definition embedded in the description.";
 const CUSTOM_TOOL_PRESERVED_METADATA_HEADING: &str = "Original tool definition:";
 
@@ -261,9 +263,21 @@ fn collect_response_tool(
                 };
 
                 for child in children {
-                    if child.get("type").and_then(|v| v.as_str()) != Some("function") {
-                        continue;
-                    }
+                    let (spec_kind, payload) = match child.get("type").and_then(Value::as_str) {
+                        Some("function") => (
+                            CodexToolKind::Namespace,
+                            PendingToolPayload::Function {
+                                tool: child.clone(),
+                            },
+                        ),
+                        Some("custom") => (
+                            CodexToolKind::Custom,
+                            PendingToolPayload::Custom {
+                                tool: child.clone(),
+                            },
+                        ),
+                        _ => continue,
+                    };
                     let Some(name) = responses_tool_name(child) else {
                         continue;
                     };
@@ -275,11 +289,9 @@ fn collect_response_tool(
                     out.push(PendingCodexTool {
                         namespace: ns,
                         name,
-                        spec_kind: CodexToolKind::Namespace,
+                        spec_kind,
                         preferred_chat_name,
-                        payload: PendingToolPayload::Function {
-                            tool: child.clone(),
-                        },
+                        payload,
                     });
                 }
             }
@@ -295,7 +307,29 @@ impl CodexToolContext {
     }
 
     pub(crate) fn lookup_chat_name(&self, chat_name: &str) -> Option<&CodexToolSpec> {
-        self.chat_name_to_spec.get(chat_name)
+        if let Some(spec) = self.chat_name_to_spec.get(chat_name) {
+            return Some(spec);
+        }
+        // A bare name can refer to a default-namespace tool. Never reinterpret the
+        // suffix of a different declared tool as a call to that tool.
+        let qualified = self.identity_to_chat_name.get(&(
+            Some(DEFAULT_TOOL_NAMESPACE.to_string()),
+            chat_name.to_string(),
+        ))?;
+        if self
+            .chat_name_to_spec
+            .keys()
+            .any(|other| other != qualified && other.ends_with(chat_name))
+        {
+            return None;
+        }
+        self.chat_name_to_spec.get(qualified)
+    }
+
+    pub(crate) fn has_longer_chat_name(&self, prefix: &str) -> bool {
+        self.chat_name_to_spec
+            .keys()
+            .any(|name| name.len() > prefix.len() && name.starts_with(prefix))
     }
 
     pub(crate) fn is_custom_tool_chat_name(&self, chat_name: &str) -> bool {
@@ -315,6 +349,18 @@ impl CodexToolContext {
                 .identity_to_chat_name
                 .get(&(normalized_ns.clone(), trimmed_name.to_string()))
             {
+                return chat_name.clone();
+            }
+            // Replayed history can predate the switch to Responses Lite or vice versa.
+            let alternate = match normalized_ns.as_deref() {
+                None => Some(Some(DEFAULT_TOOL_NAMESPACE.to_string())),
+                Some(DEFAULT_TOOL_NAMESPACE) => Some(None),
+                Some(_) => None,
+            };
+            if let Some(chat_name) = alternate.and_then(|ns| {
+                self.identity_to_chat_name
+                    .get(&(ns, trimmed_name.to_string()))
+            }) {
                 return chat_name.clone();
             }
         }
@@ -2371,7 +2417,8 @@ fn responses_custom_tool_call_to_chat_tool_call(
 ) -> Value {
     let call_id = responses_call_item_chat_id(item);
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let chat_name = tool_context.chat_name_for_response_function(name, None);
+    let namespace = item.get("namespace").and_then(Value::as_str);
+    let chat_name = tool_context.chat_name_for_response_function(name, namespace);
     let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
 
     json!({
@@ -2432,12 +2479,9 @@ fn allowed_tools_choice_to_chat(
     for entry in entries {
         let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
         match entry.get("type").and_then(Value::as_str) {
-            Some("function") => {
+            Some("function" | "custom") => {
                 let namespace = entry.get("namespace").and_then(Value::as_str);
                 requested.insert(tool_context.chat_name_for_response_function(name, namespace));
-            }
-            Some("custom") => {
-                requested.insert(tool_context.chat_name_for_response_function(name, None));
             }
             Some("tool_search") => {
                 requested.insert(TOOL_SEARCH_PROXY_NAME.to_string());
@@ -2478,7 +2522,12 @@ fn allowed_tools_choice_to_chat(
 
 fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolContext) -> Value {
     match tool_choice {
-        Value::Object(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("function") => {
+        Value::Object(obj)
+            if matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            ) =>
+        {
             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let namespace = obj.get("namespace").and_then(|v| v.as_str());
             let chat_name = tool_context.chat_name_for_response_function(name, namespace);
@@ -2494,16 +2543,6 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolCo
                 "type": "function",
                 "function": {
                     "name": TOOL_SEARCH_PROXY_NAME
-                }
-            })
-        }
-        Value::Object(obj) if obj.get("type").and_then(|v| v.as_str()) == Some("custom") => {
-            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let chat_name = tool_context.chat_name_for_response_function(name, None);
-            json!({
-                "type": "function",
-                "function": {
-                    "name": chat_name
                 }
             })
         }
@@ -2834,9 +2873,9 @@ pub(crate) fn response_tool_call_item_from_chat_name(
         Some(spec) if spec.kind == CodexToolKind::ToolSearch => {
             response_tool_search_call_item(call_id, status, arguments, reasoning)
         }
-        Some(spec) if spec.kind == CodexToolKind::Custom => response_custom_tool_call_item(
-            item_id, status, call_id, &spec.name, arguments, reasoning,
-        ),
+        Some(spec) if spec.kind == CodexToolKind::Custom => {
+            response_custom_tool_call_item(item_id, status, call_id, spec, arguments, reasoning)
+        }
         Some(spec) => response_function_call_item_with_namespace(
             item_id,
             status,
@@ -2874,7 +2913,7 @@ fn response_custom_tool_call_item(
     item_id: &str,
     status: &str,
     call_id: &str,
-    name: &str,
+    spec: &CodexToolSpec,
     arguments: &str,
     reasoning: Option<&str>,
 ) -> Value {
@@ -2884,9 +2923,12 @@ fn response_custom_tool_call_item(
         "type": "custom_tool_call",
         "status": status,
         "call_id": call_id,
-        "name": name,
+        "name": spec.name,
         "input": input
     });
+    if let Some(namespace) = &spec.namespace {
+        item["namespace"] = json!(namespace);
+    }
     super::codex_chat_common::attach_optional_reasoning_content_field(&mut item, reasoning);
     item
 }
@@ -5963,6 +6005,78 @@ late-b"
             "Gmail search emails"
         );
         assert_eq!(result["output"][0]["arguments"]["limit"], 10);
+    }
+
+    #[test]
+    fn responses_lite_custom_tools_round_trip_with_mixed_history() {
+        let request = json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type":"additional_tools","role":"developer","tools":[{
+                    "type":"namespace","name":"functions","tools":[
+                        {"type":"custom","name":"apply_patch","description":"Edit files."},
+                        {"type":"function","name":"wait","parameters":{"type":"object"}}
+                    ]
+                }]},
+                {"role":"user","content":"Edit."},
+                {"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"sample"},
+                {"type":"custom_tool_call_output","call_id":"c1","output":"ok"}
+            ],
+            "tool_choice":{"type":"custom","name":"apply_patch"}
+        });
+        let context = build_codex_tool_context_from_request(&request);
+        let chat = responses_to_chat_completions(request).unwrap();
+        assert_eq!(
+            chat_tool_names(&chat),
+            ["functions__apply_patch", "functions__wait"]
+        );
+        assert_eq!(
+            chat["tool_choice"]["function"]["name"],
+            "functions__apply_patch"
+        );
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["name"],
+            "functions__apply_patch"
+        );
+        for name in ["functions__apply_patch", "apply_patch"] {
+            let result = chat_completion_to_response_with_context(json!({
+                "id": "r1", "model": "m",
+                "choices": [{"message":{"role":"assistant","tool_calls":[{
+                    "id":"c2","type":"function","function":{"name":name,"arguments":r#"{"input":"sample"}"#}
+                }]}, "finish_reason":"tool_calls"}]
+            }), &context).unwrap();
+            let call = &result["output"][0];
+            assert_eq!(call["type"], "custom_tool_call");
+            assert_eq!(call["name"], "apply_patch");
+            assert_eq!(call["namespace"], "functions");
+            assert_eq!(call["input"], "sample");
+        }
+    }
+
+    #[test]
+    fn custom_tool_selection_preserves_explicit_and_default_namespaces() {
+        let request = json!({
+            "model":"m",
+            "tools":[
+                {"type":"custom","name":"edit"},
+                {"type":"namespace","name":"workspace","children":[{"type":"custom","name":"edit"}]}
+            ],
+            "tool_choice":{"type":"allowed_tools","mode":"required","tools":[
+                {"type":"custom","namespace":"workspace","name":"edit"}
+            ]},
+            "input":[
+                {"role":"user","content":"Edit."},
+                {"type":"custom_tool_call","call_id":"c1","namespace":"functions","name":"edit","input":"a"},
+                {"type":"custom_tool_call_output","call_id":"c1","output":"ok"}
+            ]
+        });
+        let chat = responses_to_chat_completions(request).unwrap();
+        assert_eq!(chat_tool_names(&chat), ["workspace__edit"]);
+        assert_eq!(chat["tool_choice"]["function"]["name"], "workspace__edit");
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["name"],
+            "edit"
+        );
     }
 
     #[test]

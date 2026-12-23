@@ -503,19 +503,10 @@ fn map_tool_choice_to_anthropic(tool_choice: &Value, tool_context: &CodexToolCon
             _ => json!({ "type": "auto" }),
         },
         Value::Object(obj) => match obj.get("type").and_then(|t| t.as_str()) {
-            Some("function") => {
+            Some("function" | "custom") => {
                 let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let namespace = obj.get("namespace").and_then(|value| value.as_str());
                 let upstream_name = tool_context.chat_name_for_response_function(name, namespace);
-                json!({ "type": "tool", "name": upstream_name })
-            }
-            // Adapted from farion1231/cc-switch c73d8a48 (MIT)
-            Some("custom") => {
-                let name = obj
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                let upstream_name = tool_context.chat_name_for_response_function(name, None);
                 json!({ "type": "tool", "name": upstream_name })
             }
             Some("tool_search") => {
@@ -616,7 +607,8 @@ fn convert_input_to_messages(
                     .get("name")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                let upstream_name = tool_context.chat_name_for_response_function(name, None);
+                let namespace = item.get("namespace").and_then(Value::as_str);
+                let upstream_name = tool_context.chat_name_for_response_function(name, namespace);
                 let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
                 push_block(
                     &mut messages,
@@ -2937,6 +2929,35 @@ mod tests {
         .unwrap();
         assert_eq!(response["output"][0]["summary"], json!([]));
         assert!(response["output"][0]["encrypted_content"].is_string());
+    }
+
+    #[test]
+    fn custom_namespace_is_consistent_in_declaration_choice_history_and_reply() {
+        let request = json!({
+            "model": "claude",
+            "tools": [{"type":"namespace","name":"workspace","tools":[{"type":"custom","name":"edit"}]}],
+            "tool_choice": {"type":"custom","namespace":"workspace","name":"edit"},
+            "input":[
+                {"role":"user","content":"Edit."},
+                {"type":"custom_tool_call","call_id":"c1","namespace":"workspace","name":"edit","input":"a"},
+                {"type":"custom_tool_call_output","call_id":"c1","output":"ok"}
+            ]
+        });
+        let context = build_codex_tool_context_from_request(&request);
+        let converted = responses_request_to_anthropic(request, 4096).unwrap();
+        assert_eq!(converted["tools"][0]["name"], "workspace__edit");
+        assert_eq!(converted["tool_choice"]["name"], "workspace__edit");
+        assert_eq!(
+            converted["messages"][1]["content"][0]["name"],
+            "workspace__edit"
+        );
+        let response = anthropic_response_to_responses_with_context(json!({
+            "id":"r1", "content":[{"type":"tool_use","id":"c2","name":"workspace__edit","input":{"input":"b"}}]
+        }), &context).unwrap();
+        assert_eq!(response["output"][0]["type"], "custom_tool_call");
+        assert_eq!(response["output"][0]["name"], "edit");
+        assert_eq!(response["output"][0]["namespace"], "workspace");
+        assert_eq!(response["output"][0]["input"], "b");
     }
 
     #[test]

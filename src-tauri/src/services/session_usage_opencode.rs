@@ -146,8 +146,9 @@ fn sync_opencode_usage_from_path(
 
     let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
 
-    // 文件未变化则跳过
-    if file_modified <= last_modified {
+    // A clock correction can put the saved file cursor in the future. Session
+    // cursors still prevent reimport of rolled-up records (CC Switch 029a67b85f, MIT).
+    if file_modified == last_modified {
         return Ok(SessionSyncResult {
             imported: 0,
             skipped: 0,
@@ -850,6 +851,64 @@ mod tests {
         assert_eq!(by_id["v1-only"], 20);
         assert_eq!(by_id["c1"], 50);
         assert!(!result.has_incomplete_usage);
+    }
+
+    #[test]
+    fn clock_correction_resumes_new_sessions_without_reimporting_pruned_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let source = rusqlite::Connection::open(&path).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER);
+             CREATE TABLE session_message (
+                 id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                 time_created INTEGER, time_updated INTEGER, data TEXT
+             );",
+            )
+            .unwrap();
+        let add =
+            |id: &str, updated: i64| {
+                source
+                    .execute(
+                        "INSERT INTO session_v2 VALUES (?1, ?2)",
+                        rusqlite::params![id, updated],
+                    )
+                    .unwrap();
+                source.execute(
+                "INSERT INTO session_message VALUES ('m-' || ?1, ?1, 'assistant', 100, ?2, ?3)",
+                rusqlite::params![id, updated, usage_message(20, true)]
+            ).unwrap();
+            };
+        let db = Database::memory().unwrap();
+        add("old", 2000);
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            1
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM proxy_request_logs", [])
+            .unwrap();
+        update_sync_state(&db, &path.to_string_lossy(), i64::MAX, 0).unwrap();
+        add("new", 1000);
+        let result = sync_opencode_usage_from_path(&db, &path).unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.imported, 1);
+        let id: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT request_id FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(id, "opencode_session:new:m-new");
+        assert_eq!(
+            sync_opencode_usage_from_path(&db, &path).unwrap().imported,
+            0
+        );
     }
 
     #[test]

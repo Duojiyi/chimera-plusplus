@@ -1,7 +1,7 @@
 //! Opaque reasoning transport helpers shared by the Messages ↔ Responses bridge.
 //!
 //! The Anthropic Messages protocol has no field for an OpenAI Responses
-//! `reasoning` item. To keep stateless tool loops lossless, the complete item is
+//! `reasoning` item. To keep stateless tool loops lossless, its replayable data is
 //! carried in a versioned thinking signature/redacted-thinking payload and
 //! restored when the client replays the assistant message.
 
@@ -9,6 +9,36 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 
 pub(crate) const OPENAI_REASONING_ITEM_PREFIX: &str = "ccswitch-openai-reasoning-v1:";
+
+// Adapted from CC Switch 335270b156 (MIT). A gateway can send both a
+// placeholder and real replay content. Keep both, including for old histories,
+// while dropping output-only fields that strict Responses inputs reject.
+fn replay_item(item: &Value) -> Value {
+    let mut result = json!({"type":"reasoning"});
+    for key in ["id", "summary", "encrypted_content"] {
+        if let Some(value) = item.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    if has_replay_content(item) {
+        result["content"] = item["content"].clone();
+    }
+    result
+}
+
+pub(crate) fn has_replay_content(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| !parts.is_empty())
+}
+
+pub(crate) fn needs_replay_envelope(item: &Value) -> bool {
+    has_replay_content(item)
+        || item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+}
 
 pub(crate) fn reasoning_summary_text(item: &Value) -> String {
     item.get("summary")
@@ -31,7 +61,7 @@ pub(crate) fn encode_openai_reasoning_item(item: &Value) -> Option<String> {
     if item.get("type").and_then(Value::as_str) != Some("reasoning") {
         return None;
     }
-    let bytes = serde_json::to_vec(item).ok()?;
+    let bytes = serde_json::to_vec(&replay_item(item)).ok()?;
     Some(format!(
         "{OPENAI_REASONING_ITEM_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(bytes)
@@ -42,7 +72,7 @@ pub(crate) fn decode_openai_reasoning_item(encoded: &str) -> Option<Value> {
     let payload = encoded.strip_prefix(OPENAI_REASONING_ITEM_PREFIX)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let item: Value = serde_json::from_slice(&bytes).ok()?;
-    (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(item)
+    (item.get("type").and_then(Value::as_str) == Some("reasoning")).then(|| replay_item(&item))
 }
 
 pub(crate) fn anthropic_block_from_openai_reasoning_item(item: &Value) -> Option<Value> {
@@ -51,12 +81,7 @@ pub(crate) fn anthropic_block_from_openai_reasoning_item(item: &Value) -> Option
     }
 
     let text = reasoning_summary_text(item);
-    let has_encrypted_content = item
-        .get("encrypted_content")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty());
-
-    if has_encrypted_content {
+    if needs_replay_envelope(item) {
         let envelope = encode_openai_reasoning_item(item)?;
         // 只有 encrypted_content、没有摘要时也发（空的）thinking 块，信封放进
         // signature：Claude Code 的 VS Code 扩展不认 redacted_thinking。回放侧
@@ -109,6 +134,38 @@ mod tests {
             openai_reasoning_item_from_anthropic_block(&block),
             Some(item)
         );
+    }
+
+    #[test]
+    fn gateway_content_is_preserved_without_replaying_output_only_fields() {
+        for encrypted in [false, true] {
+            let mut item = json!({
+                "type":"reasoning","id":"rs_gw","summary":[],
+                "content":[{"type":"reasoning_text","text":"sample"}]
+            });
+            if encrypted {
+                item["encrypted_content"] = json!("placeholder");
+            }
+            let mut raw = item.clone();
+            raw["status"] = json!("completed");
+            let block = anthropic_block_from_openai_reasoning_item(&raw).unwrap();
+            assert_eq!(block["thinking"], "");
+            assert_eq!(
+                openai_reasoning_item_from_anthropic_block(&block),
+                Some(item.clone())
+            );
+            let legacy = format!(
+                "{OPENAI_REASONING_ITEM_PREFIX}{}",
+                URL_SAFE_NO_PAD.encode(raw.to_string())
+            );
+            assert_eq!(decode_openai_reasoning_item(&legacy), Some(item));
+        }
+        let encrypted = json!({"type":"reasoning","encrypted_content":"opaque","content":[]});
+        let block = anthropic_block_from_openai_reasoning_item(&encrypted).unwrap();
+        assert!(openai_reasoning_item_from_anthropic_block(&block)
+            .unwrap()
+            .get("content")
+            .is_none());
     }
 
     #[test]

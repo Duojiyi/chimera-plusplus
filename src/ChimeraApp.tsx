@@ -95,6 +95,7 @@ import {
   codexRemoteCompactionAllowed,
 } from "@/utils/providerConfigUtils";
 import { subscriptionApi, type BalanceResult } from "@/lib/api/subscription";
+import { providerBalanceDisplay } from "@/lib/providerBalance";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useContext } from "react";
 import { generateUUID } from "@/utils/uuid";
@@ -4259,9 +4260,7 @@ export function NewProvidersView({
     retryDelay: 1500,
   });
   const balanceData = balanceQuery.data?.data?.[0];
-  const balanceExtra = balanceData?.extra ?? "";
-  const balanceUnlimited = balanceExtra.includes("unlimited_quota=true");
-  const hasAccountBalance = balanceExtra.includes("account_balance_points=");
+  const balanceDisplay = providerBalanceDisplay(balanceData);
   const balanceErrorText =
     balanceQuery.data && !balanceQuery.data.success
       ? balanceQuery.data.error
@@ -4278,18 +4277,7 @@ export function NewProvidersView({
       ? balanceNotice
       : balanceErrorText
         ? `查询失败：${balanceErrorText}`
-        : balanceData
-          ? hasAccountBalance
-            ? `${Number(balanceData.remaining ?? 0).toLocaleString("en-US", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}${balanceData.unit ?? ""}`
-            : balanceUnlimited
-              ? "不限量"
-              : `${
-                  balanceData.remaining ?? balanceData.total ?? 0
-                }${balanceData.unit ?? ""}`
-          : "暂无余额数据";
+        : balanceDisplay.value;
   if (loading) return <ProviderLineLoading />;
   if (!providers.length)
     return (
@@ -4541,7 +4529,9 @@ export function NewProvidersView({
       </div>
       {balanceEnabled && !balanceNotice && (
         <div className="route-balance-bar">
-          <span className="route-balance-bar-label">线路余额</span>
+          <span className="route-balance-bar-label">
+            {balanceDisplay.label}
+          </span>
           <span
             className={`route-balance-value${balanceNotice || !balanceData ? " is-muted" : ""}`}
             role="status"

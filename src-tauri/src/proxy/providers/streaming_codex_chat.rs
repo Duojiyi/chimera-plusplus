@@ -339,13 +339,19 @@ impl ChatToResponsesState {
         {
             let state = self.tools.entry(chat_index).or_default();
             if let Some(ref id) = id_delta {
-                if !id.is_empty() {
+                if !state.added && !id.is_empty() {
                     state.call_id.clone_from(id);
                 }
             }
             if let Some(ref name) = name_delta {
-                if !name.is_empty() {
-                    state.name.clone_from(name);
+                if !state.added && !name.is_empty() {
+                    // Gateways send either a cumulative name or separate fragments.
+                    // Keep the whole identity until the first arguments arrive.
+                    if name.starts_with(&state.name) {
+                        state.name.clone_from(name);
+                    } else {
+                        state.name.push_str(name);
+                    }
                 }
             }
             if !args_delta.is_empty() {
@@ -399,6 +405,9 @@ impl ChatToResponsesState {
                 continue;
             }
             if state.call_id.is_empty() || state.name.is_empty() {
+                break;
+            }
+            if state.arguments.is_empty() && self.tool_context.has_longer_chat_name(&state.name) {
                 break;
             }
 
@@ -1264,6 +1273,56 @@ mod tests {
         assert_eq!(items[0]["name"], "read_file");
         assert_eq!(items[0]["call_id"], "call_sparse");
         assert_eq!(items[0]["arguments"], r#"{"path":"README.md"}"#);
+    }
+
+    #[tokio::test]
+    async fn split_tool_names_keep_their_namespace_from_start_to_finish() {
+        let request = json!({
+            "tools": [
+                {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]},
+                {"type": "namespace", "name": "mcp__server", "tools": [{"type": "function", "name": "exec"}]}
+            ]
+        });
+        let context =
+            super::super::transform_codex_chat::build_codex_tool_context_from_request(&request);
+        assert!(context.lookup_chat_name("exec").is_none());
+        for (ns, kind, suffix) in [
+            ("mcp__server", "function_call", "exec"),
+            ("functions", "custom_tool_call", "exec"),
+            ("functions", "custom_tool_call", "functions__exec"),
+        ] {
+            let start = json!({"id":"c1", "function":{"name":format!("{ns}__")}});
+            let end = json!({"function":{"name":suffix, "arguments":r#"{"input":"sample"}"#}});
+            let frame = |call: Value| {
+                let chunk = json!({"id":"r1","choices":[{"delta":{"tool_calls":[call]}}]});
+                format!("data: {chunk}\n\n")
+            };
+            let output = collect_with_context(
+                vec![&frame(start), &frame(end), "data: [DONE]\n\n"],
+                context.clone(),
+            )
+            .await;
+            let events = parse_sse_events(&output);
+            let find = |kind: &str| events.iter().find(|event| event["type"] == kind).unwrap();
+            for item in [
+                &find("response.output_item.added")["item"],
+                &find("response.output_item.done")["item"],
+                &find("response.completed")["response"]["output"][0],
+            ] {
+                assert_eq!(item["type"], kind);
+                assert_eq!(item["namespace"], ns);
+                assert_eq!(item["name"], "exec");
+            }
+            if kind == "custom_tool_call" {
+                assert_eq!(
+                    find("response.custom_tool_call_input.done")["input"],
+                    "sample"
+                );
+                assert!(!output.contains("response.function_call_arguments"));
+            } else {
+                assert!(!output.contains("custom_tool_call"));
+            }
+        }
     }
 
     #[tokio::test]
