@@ -9,7 +9,7 @@ use crate::proxy::usage::parser::TokenUsage;
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
 use crate::services::{
     session_usage::{cost_columns, SessionSyncResult},
-    usage_stats::find_model_pricing,
+    usage_stats::{find_model_pricing, has_recorded_request_id},
 };
 use crate::session_manager::providers::mcode;
 use rusqlite::{params, OptionalExtension};
@@ -49,6 +49,8 @@ fn sync_from_database(
         [],
         |row| row.get(0),
     )?;
+    let mut late = Vec::new();
+    let mut choices = Vec::new();
     let mut rows = query.query([cursor])?;
     result.files_scanned = 1;
     while let Some(row) = rows.next()? {
@@ -65,14 +67,13 @@ fn sync_from_database(
                 .lookup(&session_id, ts)
                 .unwrap_or_else(|| "unknown".into()),
         };
-        let model = model.as_str();
         let usage = TokenUsage {
             input_tokens: row.get(4)?,
             output_tokens: row.get::<_, u32>(5)?.saturating_add(row.get(6)?),
             cache_read_tokens: row.get(7)?,
             cache_creation_tokens: row.get(8)?,
             cache_creation_1h_tokens: 0,
-            model: Some(model.into()),
+            model: Some(model),
             message_id: None,
         };
         let request_id = format!("mcode:{session_id}:{id}");
@@ -82,28 +83,89 @@ fn sync_from_database(
         // Process overlapping time windows in event order. A backfilled
         // record can have a higher ID and an earlier timestamp.
         cursor = cursor.max(id);
-        if has_advisor_receipts
-            && (crate::services::usage_stats::has_recorded_request_id(&tx, &request_id)?
-                || advisor::match_late_native(
-                    &tx,
-                    &request_id,
-                    &session_id,
-                    &usage,
-                    native_model.as_deref(),
-                    ts,
-                    native_cost,
-                )?)
-        {
-            result.skipped += 1;
-            continue;
+        let charge = NativeCharge {
+            request_id,
+            session_id,
+            usage,
+            ts,
+            native_cost,
+        };
+        if has_advisor_receipts {
+            if has_recorded_request_id(&tx, &charge.request_id)?
+                || advisor::native_is_paired(&tx, &charge.request_id)?
+            {
+                result.skipped += 1;
+                continue;
+            }
+            let candidates = advisor::late_candidates(
+                &tx,
+                &charge.session_id,
+                &charge.usage,
+                native_model.as_deref(),
+                ts,
+            )?;
+            if !candidates.is_empty() {
+                choices.push(candidates);
+                late.push(charge);
+                continue;
+            }
         }
+        charge.insert(&tx, &mut result)?;
+    }
+    drop(rows);
+    for (charge, matched) in late.into_iter().zip(advisor::pair_batch(&choices)) {
+        if let Some(id) = matched {
+            advisor::bind_native(&tx, &charge.request_id, id, charge.native_cost)?;
+            result.skipped += 1;
+        } else {
+            charge.insert(&tx, &mut result)?;
+        }
+    }
+    // Commit the watermark with the imported rows; pruned logs must never be reimported.
+    save_watermark(&tx, key, cursor)?;
+    fill_timings(&tx, source, key, cursor)?;
+    tx.commit()?;
+    drop(conn);
+    // The optional advisor projection has its own cursor. A malformed or
+    // unavailable message store must not roll back ordinary usage.
+    match advisor::sync(db, source, &format!("{key}#advisor"), cursor) {
+        Ok(advisor) => result.merge(advisor),
+        Err(error) => result
+            .errors
+            .push(format!("MiniMax Code 顾问用量同步失败: {error}")),
+    }
+    Ok(result)
+}
+
+struct NativeCharge {
+    request_id: String,
+    session_id: String,
+    usage: TokenUsage,
+    ts: i64,
+    native_cost: Option<f64>,
+}
+
+impl NativeCharge {
+    fn insert(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        result: &mut SessionSyncResult,
+    ) -> Result<(), AppError> {
+        let Self {
+            request_id,
+            session_id,
+            usage,
+            ts,
+            native_cost,
+        } = self;
+        let model = usage.model.as_deref().unwrap_or("unknown");
         let cost = match native_cost {
             Some(cost) => cost.to_string(),
-            _ => {
+            None => {
                 let [.., total] = cost_columns(
                     "mcode",
                     &usage,
-                    find_model_pricing(&tx, model).as_ref(),
+                    find_model_pricing(tx, model).as_ref(),
                     Decimal::ONE,
                 );
                 total
@@ -124,22 +186,8 @@ fn sync_from_database(
         )?;
         result.imported += changed as u32;
         result.skipped += u32::from(changed == 0);
+        Ok(())
     }
-    drop(rows);
-    // Commit the watermark with the imported rows; pruned logs must never be reimported.
-    save_watermark(&tx, key, cursor)?;
-    fill_timings(&tx, source, key, cursor)?;
-    tx.commit()?;
-    drop(conn);
-    // The optional advisor projection has its own cursor. A malformed or
-    // unavailable message store must not roll back ordinary usage.
-    match advisor::sync(db, source, &format!("{key}#advisor"), cursor) {
-        Ok(advisor) => result.merge(advisor),
-        Err(error) => result
-            .errors
-            .push(format!("MiniMax Code 顾问用量同步失败: {error}")),
-    }
-    Ok(result)
 }
 
 fn save_watermark(tx: &rusqlite::Transaction, key: &str, id: i64) -> Result<(), AppError> {

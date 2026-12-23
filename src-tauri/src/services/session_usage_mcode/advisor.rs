@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension, Statement, Transaction};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 
 const SETTLE_MS: i64 = 120_000;
 const LOOKBACK_MS: i64 = 600_000;
@@ -53,7 +54,7 @@ fn receipt_prefix(session: &str, model: &str, usage: &TokenUsage) -> String {
     format!("{identity}:")
 }
 
-fn native_is_paired(tx: &Transaction<'_>, request_id: &str) -> Result<bool, AppError> {
+pub(super) fn native_is_paired(tx: &Transaction<'_>, request_id: &str) -> Result<bool, AppError> {
     Ok(tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM session_usage_dedup
@@ -62,50 +63,90 @@ fn native_is_paired(tx: &Transaction<'_>, request_id: &str) -> Result<bool, AppE
         .query_row([request_id], |row| row.get(0))?)
 }
 
+/// Match a batch in either direction. An unqualified model can have multiple
+/// providers. When a later row needs a specific one, use an augmenting path
+/// to move the earlier row to another eligible match, without reusing any ID.
+pub(super) fn pair_batch(choices: &[Vec<String>]) -> Vec<Option<&str>> {
+    let mut selected = vec![None; choices.len()];
+    let mut owners = HashMap::<&str, usize>::new();
+    for (start, candidates) in choices.iter().enumerate() {
+        if candidates.is_empty() {
+            continue;
+        }
+        let mut queue = VecDeque::from([start]);
+        let mut parent = HashMap::<&str, usize>::new();
+        'search: while let Some(index) = queue.pop_front() {
+            for candidate in &choices[index] {
+                let key = candidate.as_str();
+                let Entry::Vacant(entry) = parent.entry(key) else {
+                    continue;
+                };
+                entry.insert(index);
+                if let Some(&owner) = owners.get(key) {
+                    queue.push_back(owner);
+                    continue;
+                }
+                let mut free = key;
+                loop {
+                    let row = parent[free];
+                    owners.insert(free, row);
+                    let Some(previous) = selected[row].replace(free) else {
+                        break 'search;
+                    };
+                    free = previous;
+                }
+            }
+        }
+    }
+    selected
+}
+
 /// Native usage can arrive after the advisor result, even after rollup.
-/// Bind at most one previously billed advisor call to this native row.
-pub(super) fn match_late_native(
+pub(super) fn late_candidates(
     tx: &Transaction<'_>,
-    request_id: &str,
     session: &str,
     usage: &TokenUsage,
     native_model: Option<&str>,
     ts: i64,
-    cost: Option<f64>,
-) -> Result<bool, AppError> {
-    if native_is_paired(tx, request_id)? {
-        return Ok(true);
-    }
+) -> Result<Vec<String>, AppError> {
     let model = usage.model.as_deref().unwrap_or_default();
     let provider = native_model
         .and_then(|raw| raw.split_once('/'))
         .map(|(id, _)| id);
-    let mut matched = pending_call(tx, session, model, usage, provider, ts)?;
+    let mut matched = pending_calls(tx, session, model, usage, provider, ts)?;
     // The source can also use a model namespace without a provider prefix.
     // Accept the same literal form as native_candidates in either arrival order.
-    if let Some(raw) = native_model.filter(|raw| matched.is_none() && *raw != model) {
-        matched = pending_call(tx, session, raw, usage, None, ts)?;
+    if let Some(raw) = native_model.filter(|raw| *raw != model) {
+        matched.extend(pending_calls(tx, session, raw, usage, None, ts)?);
     }
-    let Some(id) = matched else { return Ok(false) };
+    Ok(matched)
+}
+
+pub(super) fn bind_native(
+    tx: &Transaction<'_>,
+    request_id: &str,
+    id: &str,
+    cost: Option<f64>,
+) -> Result<(), AppError> {
     if let Some(actual) = cost {
-        reconcile_cost(tx, &id, actual)?;
+        reconcile_cost(tx, id, actual)?;
     }
     tx.execute(
         "UPDATE session_usage_dedup SET semantic_id=?1, has_entry_id=1
          WHERE data_source='mcode_advisor' AND request_id=?2 AND has_entry_id=0",
         params![request_id, id],
     )?;
-    Ok(true)
+    Ok(())
 }
 
-fn pending_call(
+fn pending_calls(
     tx: &Transaction<'_>,
     session: &str,
     model: &str,
     usage: &TokenUsage,
     provider: Option<&str>,
     ts: i64,
-) -> Result<Option<String>, AppError> {
+) -> Result<Vec<String>, AppError> {
     let prefix = receipt_prefix(session, model, usage);
     let start = ts.saturating_sub(FORWARD_MS).max(0);
     let end = ts.saturating_add(LOOKBACK_MS + 1);
@@ -118,6 +159,7 @@ fn pending_call(
         format!("{prefix}{start:019}:"),
         format!("{prefix}{end:019}:")
     ])?;
+    let mut matches = Vec::new();
     while let Some(row) = rows.next()? {
         let receipt: String = row.get(1)?;
         let Some((_, recorded_provider)) = receipt
@@ -129,9 +171,9 @@ fn pending_call(
         if !recorded_provider.is_empty() && provider.is_some_and(|id| id != recorded_provider) {
             continue;
         }
-        return Ok(Some(row.get(0)?));
+        matches.push(row.get(0)?);
     }
-    Ok(None)
+    Ok(matches)
 }
 
 fn reconcile_cost(tx: &Transaction<'_>, id: &str, actual: f64) -> Result<(), AppError> {
@@ -261,15 +303,8 @@ impl Charge {
         Ok(ids)
     }
 
-    fn insert(&self, tx: &Transaction<'_>, candidates: &[String]) -> Result<bool, AppError> {
-        let mut paired = None;
-        for id in candidates {
-            if !native_is_paired(tx, id)? {
-                paired = Some(id);
-                break;
-            }
-        }
-        let identity = paired.cloned().unwrap_or_else(|| {
+    fn insert(&self, tx: &Transaction<'_>, paired: Option<&str>) -> Result<bool, AppError> {
+        let identity = paired.map(str::to_owned).unwrap_or_else(|| {
             format!(
                 "{}{:019}:{}",
                 receipt_prefix(&self.session_id, &self.details.model_id, &self.usage),
@@ -420,14 +455,33 @@ pub(super) fn sync(
     if mark == cursor && pending == prior_pending && charges.is_empty() {
         return Ok(result);
     }
-    // Consume the earliest eligible native start for the earliest result.
-    // A later result can still use the newer start when the windows overlap.
+    // Prefer chronological ties independently of message insertion order.
     charges.sort_by_key(|(charge, _)| charge.created_ms);
     // Keep the application database unlocked while reading and parsing MCode.
     let mut conn = db.conn_guard()?;
     let tx = conn.transaction()?;
+    let mut seen = HashSet::new();
+    let mut pending_charges = Vec::new();
+    let mut choices = Vec::new();
     for (charge, candidates) in charges {
-        if charge.insert(&tx, &candidates)? {
+        if !seen.insert(charge.request_id.clone()) || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_usage_dedup WHERE data_source='mcode_advisor' AND request_id=?1)",
+            [&charge.request_id], |row| row.get::<_, bool>(0),
+        )? {
+            result.skipped += 1;
+            continue;
+        }
+        let mut available = Vec::new();
+        for id in candidates {
+            if !native_is_paired(&tx, &id)? {
+                available.push(id);
+            }
+        }
+        choices.push(available);
+        pending_charges.push(charge);
+    }
+    for (charge, paired) in pending_charges.into_iter().zip(pair_batch(&choices)) {
+        if charge.insert(&tx, paired)? {
             result.imported += 1;
         } else {
             result.skipped += 1;
@@ -650,6 +704,98 @@ mod tests {
             sync_from_database(&db, &source, "mcode").unwrap().imported,
             0
         );
+    }
+
+    #[test]
+    fn batch_pairing_finds_maximum_for_every_three_by_three_candidate_graph() {
+        // Every partial pairing extends to a permutation if its missing edges
+        // are ignored. Check all 512 graphs against the six permutations.
+        let ids = ["a", "b", "c"];
+        let permutations = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for mask in 0..512_u16 {
+            let choices: Vec<Vec<String>> = (0..3_usize)
+                .map(|row| {
+                    ids.iter()
+                        .enumerate()
+                        .filter(|(column, _)| mask & (1_u16 << (row * 3 + *column)) != 0)
+                        .map(|(_, id)| (*id).to_string())
+                        .collect()
+                })
+                .collect();
+            let best = permutations
+                .iter()
+                .map(|order| {
+                    choices
+                        .iter()
+                        .zip(order)
+                        .filter(|(available, column)| {
+                            available.iter().any(|id| id == ids[**column])
+                        })
+                        .count()
+                })
+                .max()
+                .unwrap();
+            let pairs = pair_batch(&choices);
+            let mut used = HashSet::new();
+            for (available, paired) in choices.iter().zip(pairs) {
+                if let Some(id) = paired {
+                    assert!(available.iter().any(|value| value == id));
+                    assert!(used.insert(id));
+                }
+            }
+            assert_eq!(used.len(), best, "mask {mask}");
+        }
+    }
+
+    #[test]
+    fn missing_provider_cannot_consume_another_calls_only_match() {
+        for advisor_first in [false, true] {
+            let source = source();
+            let db = Database::memory().unwrap();
+            let mut generic = call("advisor", "a");
+            let mut result: Value =
+                serde_json::from_str(generic["tool_call_result_data"].as_str().unwrap()).unwrap();
+            result["details"]
+                .as_object_mut()
+                .unwrap()
+                .remove("providerId");
+            generic["tool_call_result_data"] = Value::String(result.to_string());
+            message(&source, "s1", 350_000, json!([generic]));
+            message(&source, "s1", 400_000, json!([call("advisor", "b")]));
+            if advisor_first {
+                assert_eq!(
+                    sync_from_database(&db, &source, "mcode").unwrap().imported,
+                    2
+                );
+            }
+            source
+                .execute_batch(
+                    "INSERT INTO local_runtime_token_usage VALUES
+                 (1, 's1', 'q/vendor/model', 200000, 30, 30, 3, 60, 10, 0.2),
+                 (2, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
+                )
+                .unwrap();
+            let result = sync_from_database(&db, &source, "mcode").unwrap();
+            assert!(result.errors.is_empty());
+            assert_eq!(result.imported, if advisor_first { 0 } else { 2 });
+            let conn = db.conn.lock().unwrap();
+            let id: String = conn
+                .query_row(
+                    "SELECT semantic_id FROM session_usage_dedup
+                 WHERE data_source='mcode_advisor' AND request_id='mcode-advisor:s1:call:b'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(id, "mcode:s1:2");
+        }
     }
 
     #[test]
