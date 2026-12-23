@@ -370,6 +370,19 @@ impl Database {
             [cutoff],
         ).map_err(|e| AppError::Database(format!("保存归档去重凭据失败: {e}")))?;
 
+        // A late native MCode record can replace an estimated advisor charge.
+        // Save only unpaired advisors' actual contributions after cost backfill.
+        conn.execute(
+            "INSERT OR IGNORE INTO session_usage_dedup
+                 (data_source, request_id, semantic_id, has_entry_id)
+             SELECT 'mcode_advisor_archived_cost', l.request_id, l.total_cost_usd, 1
+               FROM session_usage_dedup AS d JOIN proxy_request_logs AS l
+                 ON l.request_id=d.request_id
+              WHERE d.data_source='mcode_advisor' AND d.has_entry_id=0
+                AND l.data_source='mcode_advisor' AND l.created_at < ?1",
+            [cutoff],
+        )?;
+
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.
         let deleted = conn

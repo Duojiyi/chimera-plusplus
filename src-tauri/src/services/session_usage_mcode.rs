@@ -41,7 +41,7 @@ fn sync_from_database(
     let mut query = source.prepare(
         "SELECT id, session_id, model, ts, input_tokens,
                 output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd
-         FROM local_runtime_token_usage WHERE id > ?1 ORDER BY id",
+         FROM local_runtime_token_usage WHERE id > ?1 ORDER BY ts, id",
     )?;
     let mut history = HistoryModels::prepare(source);
     let has_advisor_receipts: bool = tx.query_row(
@@ -76,21 +76,29 @@ fn sync_from_database(
             message_id: None,
         };
         let request_id = format!("mcode:{session_id}:{id}");
-        let provider = native_model
-            .as_deref()
-            .and_then(|value| value.split_once('/'))
-            .map(|(id, _)| id);
+        let native_cost = row
+            .get::<_, Option<f64>>(9)?
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
+        // Process overlapping time windows in event order. A backfilled
+        // record can have a higher ID and an earlier timestamp.
+        cursor = cursor.max(id);
         if has_advisor_receipts
             && (crate::services::usage_stats::has_recorded_request_id(&tx, &request_id)?
-                || advisor::match_late_native(&tx, &request_id, &session_id, &usage, provider, ts)?)
+                || advisor::match_late_native(
+                    &tx,
+                    &request_id,
+                    &session_id,
+                    &usage,
+                    native_model.as_deref(),
+                    ts,
+                    native_cost,
+                )?)
         {
             result.skipped += 1;
-            cursor = id;
             continue;
         }
-        let native_cost: Option<f64> = row.get(9)?;
         let cost = match native_cost {
-            Some(cost) if cost.is_finite() && cost >= 0.0 => cost.to_string(),
+            Some(cost) => cost.to_string(),
             _ => {
                 let [.., total] = cost_columns(
                     "mcode",
@@ -116,7 +124,6 @@ fn sync_from_database(
         )?;
         result.imported += changed as u32;
         result.skipped += u32::from(changed == 0);
-        cursor = id;
     }
     drop(rows);
     // Commit the watermark with the imported rows; pruned logs must never be reimported.

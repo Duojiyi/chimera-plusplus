@@ -41,10 +41,10 @@ struct Charge {
 // An unpaired receipt stores an indexed fingerprint, fixed-width end time
 // and optional provider. A paired receipt stores the exact native request ID.
 // The two states survive pruning and use the existing local-only receipt table.
-fn receipt_prefix(session: &str, usage: &TokenUsage) -> String {
+fn receipt_prefix(session: &str, model: &str, usage: &TokenUsage) -> String {
     let identity = serde_json::json!([
         session,
-        usage.model,
+        model,
         usage.input_tokens,
         usage.output_tokens,
         usage.cache_read_tokens,
@@ -69,13 +69,44 @@ pub(super) fn match_late_native(
     request_id: &str,
     session: &str,
     usage: &TokenUsage,
-    provider: Option<&str>,
+    native_model: Option<&str>,
     ts: i64,
+    cost: Option<f64>,
 ) -> Result<bool, AppError> {
     if native_is_paired(tx, request_id)? {
         return Ok(true);
     }
-    let prefix = receipt_prefix(session, usage);
+    let model = usage.model.as_deref().unwrap_or_default();
+    let provider = native_model
+        .and_then(|raw| raw.split_once('/'))
+        .map(|(id, _)| id);
+    let mut matched = pending_call(tx, session, model, usage, provider, ts)?;
+    // The source can also use a model namespace without a provider prefix.
+    // Accept the same literal form as native_candidates in either arrival order.
+    if let Some(raw) = native_model.filter(|raw| matched.is_none() && *raw != model) {
+        matched = pending_call(tx, session, raw, usage, None, ts)?;
+    }
+    let Some(id) = matched else { return Ok(false) };
+    if let Some(actual) = cost {
+        reconcile_cost(tx, &id, actual)?;
+    }
+    tx.execute(
+        "UPDATE session_usage_dedup SET semantic_id=?1, has_entry_id=1
+         WHERE data_source='mcode_advisor' AND request_id=?2 AND has_entry_id=0",
+        params![request_id, id],
+    )?;
+    Ok(true)
+}
+
+fn pending_call(
+    tx: &Transaction<'_>,
+    session: &str,
+    model: &str,
+    usage: &TokenUsage,
+    provider: Option<&str>,
+    ts: i64,
+) -> Result<Option<String>, AppError> {
+    let prefix = receipt_prefix(session, model, usage);
     let start = ts.saturating_sub(FORWARD_MS).max(0);
     let end = ts.saturating_add(LOOKBACK_MS + 1);
     let mut query = tx.prepare_cached(
@@ -98,16 +129,34 @@ pub(super) fn match_late_native(
         if !recorded_provider.is_empty() && provider.is_some_and(|id| id != recorded_provider) {
             continue;
         }
-        let id: String = row.get(0)?;
-        drop(rows);
-        tx.execute(
-            "UPDATE session_usage_dedup SET semantic_id=?1, has_entry_id=1
-             WHERE data_source='mcode_advisor' AND request_id=?2 AND has_entry_id=0",
-            params![request_id, id],
-        )?;
-        return Ok(true);
+        return Ok(Some(row.get(0)?));
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn reconcile_cost(tx: &Transaction<'_>, id: &str, actual: f64) -> Result<(), AppError> {
+    let updated = tx.execute(
+        "UPDATE proxy_request_logs SET total_cost_usd=?2, input_cost_usd='0',
+         output_cost_usd='0', cache_read_cost_usd='0', cache_creation_cost_usd='0'
+         WHERE request_id=?1 AND data_source='mcode_advisor'",
+        params![id, actual.to_string()],
+    )?;
+    if updated == 0 {
+        // Reconcile exactly once, using the actual amount at prune time.
+        // Never infer a single request's old cost from an aggregate.
+        tx.execute(
+            "UPDATE usage_daily_rollups AS r
+             SET total_cost_usd=CAST(MAX(0.0, CAST(r.total_cost_usd AS REAL)
+                                       - CAST(c.semantic_id AS REAL) + ?2) AS TEXT)
+             FROM usage_rollup_dedup AS d JOIN session_usage_dedup AS c
+               ON c.request_id=d.request_id AND c.data_source='mcode_advisor_archived_cost'
+             WHERE d.request_id=?1 AND d.data_source='mcode_advisor'
+               AND (r.date, r.app_type, r.provider_id, r.model, r.request_model, r.pricing_model)
+                 = (d.date, d.app_type, d.provider_id, d.model, d.request_model, d.pricing_model)",
+            params![id, actual],
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_call(
@@ -223,7 +272,7 @@ impl Charge {
         let identity = paired.cloned().unwrap_or_else(|| {
             format!(
                 "{}{:019}:{}",
-                receipt_prefix(&self.session_id, &self.usage),
+                receipt_prefix(&self.session_id, &self.details.model_id, &self.usage),
                 self.created_ms,
                 self.details.provider_id.as_deref().unwrap_or_default()
             )
@@ -312,7 +361,7 @@ pub(super) fn sync(
          AND ts BETWEEN ?4 AND ?5
          AND input_tokens = ?2 AND output_tokens + COALESCE(reasoning_tokens, 0) = ?3
          AND COALESCE(cache_read_tokens, 0) = ?6 AND COALESCE(cache_write_tokens, 0) = ?7
-         ORDER BY ts DESC, id",
+         ORDER BY ts, id",
     )?;
     let mut history = HistoryModels::prepare(source);
     let mut rows = messages.query(params![cursor, prior_pending])?;
@@ -371,6 +420,9 @@ pub(super) fn sync(
     if mark == cursor && pending == prior_pending && charges.is_empty() {
         return Ok(result);
     }
+    // Consume the earliest eligible native start for the earliest result.
+    // A later result can still use the newer start when the windows overlap.
+    charges.sort_by_key(|(charge, _)| charge.created_ms);
     // Keep the application database unlocked while reading and parsing MCode.
     let mut conn = db.conn_guard()?;
     let tx = conn.transaction()?;
@@ -587,12 +639,98 @@ mod tests {
             let conn = db.conn.lock().unwrap();
             assert!(!has_recorded_request_id(&conn, "mcode:s1:3").unwrap());
             assert!(has_recorded_request_id(&conn, "mcode:s1:4").unwrap());
+            let (count, cost): (i64, String) = conn.query_row(
+                "SELECT request_count, total_cost_usd FROM usage_daily_rollups WHERE provider_id='_mcode_advisor'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!((count, cost.as_str()), (1, "0.1"));
             conn.execute("DELETE FROM session_log_sync", []).unwrap();
         }
         assert_eq!(
             sync_from_database(&db, &source, "mcode").unwrap().imported,
             0
         );
+    }
+
+    #[test]
+    fn overlapping_windows_use_event_order_and_preserve_native_costs() {
+        for advisor_first in [false, true] {
+            for reversed in [false, true] {
+                let source = source();
+                let db = Database::memory().unwrap();
+                let mut calls = [(350_000, "a"), (750_000, "b")];
+                if reversed {
+                    calls.reverse();
+                }
+                for (ts, id) in calls {
+                    message(&source, "s1", ts, json!([call("advisor", id)]));
+                }
+                if advisor_first {
+                    assert_eq!(
+                        sync_from_database(&db, &source, "mcode").unwrap().imported,
+                        2
+                    );
+                }
+                source
+                    .execute_batch(
+                        "INSERT INTO local_runtime_token_usage VALUES
+                     (1, 's1', 'p/vendor/model', 300000, 30, 30, 3, 60, 10, 0.2),
+                     (2, 's1', 'p/vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
+                    )
+                    .unwrap();
+                let result = sync_from_database(&db, &source, "mcode").unwrap();
+                assert!(result.errors.is_empty());
+                assert_eq!(result.imported, if advisor_first { 0 } else { 2 });
+                assert_eq!(
+                    sync_from_database(&db, &source, "mcode").unwrap().imported,
+                    0
+                );
+                let conn = db.conn.lock().unwrap();
+                let (count, cost): (i64, f64) = conn
+                    .query_row(
+                        "SELECT COUNT(*), SUM(total_cost_usd) FROM proxy_request_logs",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(count, 2);
+                assert!((cost - 0.3).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_model_namespace_matches_in_either_arrival_order() {
+        for first in [false, true] {
+            let source = source();
+            let db = Database::memory().unwrap();
+            message(&source, "s1", 101_000, json!([call("advisor", "a")]));
+            if first {
+                assert_eq!(
+                    sync_from_database(&db, &source, "mcode").unwrap().imported,
+                    1
+                );
+            }
+            source
+                .execute_batch(
+                    "INSERT INTO local_runtime_token_usage VALUES
+                 (1, 's1', 'vendor/model', 100000, 30, 30, 3, 60, 10, 0.1);",
+                )
+                .unwrap();
+            let result = sync_from_database(&db, &source, "mcode").unwrap();
+            assert!(result.errors.is_empty());
+            let (count, cost): (i64, String) = db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*), total_cost_usd FROM proxy_request_logs",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((count, cost.as_str()), (1, "0.1"));
+        }
     }
 
     #[test]
