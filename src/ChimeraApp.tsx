@@ -3616,6 +3616,7 @@ export default function ChimeraApp({
                 <div className="chimera-sessions-host">
                   <SessionManagerPage
                     appId={multiToolEnabled ? "all" : "codex"}
+                    native={runningInTauri}
                   />
                 </div>
               )}

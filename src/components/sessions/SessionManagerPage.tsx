@@ -290,16 +290,27 @@ const INITIAL_LOCAL_DELETE_STATE: LocalDeleteState = {
   targets: [],
 };
 
-export function SessionManagerPage({ appId }: { appId: string }) {
+export function SessionManagerPage({
+  appId,
+  native,
+}: {
+  appId: string;
+  native: boolean;
+}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   // The browser design preview has no backend: show the L12 sample instead.
   const [designPreview] = useState(isSessionsDesignPreview);
-  const listQuery = useSessionsQuery();
+  const browserPreview = !native && !designPreview;
+  const listQuery = useSessionsQuery(native);
   const { isFetching: isFetchingList, refetch } = listQuery;
-  const data = designPreview ? SESSIONS_DESIGN_SAMPLE : listQuery.data;
-  const isLoading = designPreview ? false : listQuery.isLoading;
-  const isListError = designPreview ? false : listQuery.isError;
+  const data = designPreview
+    ? SESSIONS_DESIGN_SAMPLE
+    : native
+      ? listQuery.data
+      : undefined;
+  const isLoading = native && listQuery.isLoading;
+  const isListError = native && listQuery.isError;
   const listError = listQuery.error;
   const sessions = useMemo(() => data ?? [], [data]);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -327,8 +338,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const { isDeleting, targets: localRetryTargets } = localDeleteState;
   const pendingDeletes = useQuery({
     queryKey: PENDING_SESSION_DELETES_QUERY_KEY,
-    queryFn: () => sessionsApi.listPendingDeletes(),
-    enabled: !designPreview,
+    queryFn: native ? () => sessionsApi.listPendingDeletes() : skipToken,
   });
   const deleteRetryTargets = useMemo(() => {
     const restored = new Set((data ?? []).map(getSessionKey));
@@ -490,8 +500,8 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   const listViewModeLabel = listViewMode === "grouped" ? "按项目" : "列表";
 
   const messagesQuery = useSessionMessagesQuery(
-    designPreview ? undefined : selectedSession?.providerId,
-    designPreview ? undefined : selectedSession?.sourcePath,
+    native ? selectedSession?.providerId : undefined,
+    native ? selectedSession?.sourcePath : undefined,
   );
   const {
     error: messagesError,
@@ -1481,14 +1491,16 @@ export function SessionManagerPage({ appId }: { appId: string }) {
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setDeleteBackupsOpen(true)}
-            >
-              <History className="size-3.5" aria-hidden />
-              已删除的会话
-            </Button>
+            {native && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setDeleteBackupsOpen(true)}
+              >
+                <History className="size-3.5" aria-hidden />
+                已删除的会话
+              </Button>
+            )}
             <Select
               value={providerFilter}
               onValueChange={(value) =>
@@ -1526,7 +1538,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
           </div>
         </header>
         <div className="session-page-body">
-          {deleteRetryTargets.length > 0 && (
+          {native && deleteRetryTargets.length > 0 && (
             <div role="alert" className="session-retry-banner">
               <AlertTriangle className="size-4 shrink-0" aria-hidden />
               <span className="session-retry-banner-text">
@@ -1542,27 +1554,28 @@ export function SessionManagerPage({ appId }: { appId: string }) {
               </Button>
             </div>
           )}
-          {(pendingDeletes.isError ||
-            !!pendingDeletes.data?.warnings.length) && (
-            <div role="alert" className="session-retry-banner">
-              <AlertTriangle className="size-4 shrink-0" aria-hidden />
-              <span
-                className="session-retry-banner-text"
-                title={pendingDeletes.data?.warnings.join("\n") || undefined}
-              >
-                {pendingDeletes.isError
-                  ? "无法读取待清理的会话。"
-                  : "部分待清理的会话暂时无法读取。"}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void pendingDeletes.refetch()}
-              >
-                重试读取
-              </Button>
-            </div>
-          )}
+          {native &&
+            (pendingDeletes.isError ||
+              !!pendingDeletes.data?.warnings.length) && (
+              <div role="alert" className="session-retry-banner">
+                <AlertTriangle className="size-4 shrink-0" aria-hidden />
+                <span
+                  className="session-retry-banner-text"
+                  title={pendingDeletes.data?.warnings.join("\n") || undefined}
+                >
+                  {pendingDeletes.isError
+                    ? "无法读取待清理的会话。"
+                    : "部分待清理的会话暂时无法读取。"}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void pendingDeletes.refetch()}
+                >
+                  重试读取
+                </Button>
+              </div>
+            )}
           {isListError && sessions.length > 0 && (
             <div role="alert" className="session-retry-banner">
               <AlertTriangle className="size-4 shrink-0" aria-hidden />
@@ -1579,7 +1592,19 @@ export function SessionManagerPage({ appId }: { appId: string }) {
               </Button>
             </div>
           )}
-          {listUnavailable ? (
+          {browserPreview ? (
+            <div role="status" className="session-state is-page">
+              <MessageSquare className="session-state-icon" aria-hidden />
+              <h2>浏览器预览不读取本机会话记录</h2>
+              <p>
+                在 Chimera++ 桌面应用的「会话」页查看
+                {providerFilter === "all"
+                  ? "全部应用"
+                  : getProviderLabel(providerFilter)}
+                的会话。
+              </p>
+            </div>
+          ) : listUnavailable ? (
             <div role="alert" className="session-state is-error is-page">
               <AlertTriangle className="session-state-icon" aria-hidden />
               <h3>无法读取会话列表</h3>

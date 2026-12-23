@@ -7,9 +7,13 @@ vi.mock("@/views/NewSettingsView", () => ({
   NewSettingsView: () => <div>Connected settings</div>,
 }));
 vi.mock("@/components/sessions/SessionManagerPage", () => ({
-  SessionManagerPage: ({ appId }: { appId: string }) => (
-    <div>Connected sessions: {appId}</div>
-  ),
+  SessionManagerPage: ({
+    appId,
+    native,
+  }: {
+    appId: string;
+    native: boolean;
+  }) => <div data-native={String(native)}>Connected sessions: {appId}</div>,
 }));
 import App from "@/App";
 
@@ -99,10 +103,12 @@ describe("v2.8 shell keeps existing backend-connected routes", () => {
     expect(await screen.findByText("Connected settings")).toBeVisible();
   });
 
-  it("opens the backend-connected session manager", async () => {
+  it("opens the session manager without native access in browser preview", async () => {
     renderApp();
     fireEvent.click(screen.getByRole("button", { name: "会话" }));
-    expect(await screen.findByText("Connected sessions: all")).toBeVisible();
+    const sessions = await screen.findByText("Connected sessions: all");
+    expect(sessions).toBeVisible();
+    expect(sessions).toHaveAttribute("data-native", "false");
   });
 });
 

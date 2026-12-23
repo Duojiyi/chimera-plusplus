@@ -3,6 +3,7 @@ import {
   useQuery,
   type UseQueryResult,
   keepPreviousData,
+  skipToken,
 } from "@tanstack/react-query";
 import {
   providersApi,
@@ -304,10 +305,10 @@ export const useUsageQuery = (
   };
 };
 
-export const useSessionsQuery = () => {
+export const useSessionsQuery = (native: boolean) => {
   return useQuery<SessionMeta[]>({
     queryKey: ["sessions"],
-    queryFn: async () => sessionsApi.list(),
+    queryFn: native ? () => sessionsApi.list() : skipToken,
     staleTime: 30 * 1000,
   });
 };

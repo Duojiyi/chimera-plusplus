@@ -83,7 +83,7 @@ vi.mock("@/components/ConfirmDialog", () => ({
     ) : null,
 }));
 
-const renderPage = (appId = "codex") => {
+const renderPage = (appId = "codex", native = true) => {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -95,7 +95,7 @@ const renderPage = (appId = "codex") => {
     client,
     ...render(
       <QueryClientProvider client={client}>
-        <SessionManagerPage appId={appId} />
+        <SessionManagerPage appId={appId} native={native} />
       </QueryClientProvider>,
     ),
   };
@@ -277,6 +277,35 @@ describe("SessionManagerPage", () => {
     };
 
     setSessionFixtures(sessions, messages);
+  });
+
+  it("keeps browser previews disconnected while filtering applications", async () => {
+    const list = vi.spyOn(sessionsApi, "list");
+    const pending = vi.spyOn(sessionsApi, "listPendingDeletes");
+    const messages = vi.spyOn(sessionsApi, "getMessages");
+    try {
+      const { client } = renderPage("all", false);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "浏览器预览不读取本机会话记录",
+      );
+      expect(screen.getByRole("status")).toHaveTextContent("全部应用");
+      await switchProviderFilter(/OpenClaw/);
+      expect(screen.getByRole("status")).toHaveTextContent("OpenClaw");
+      await act(async () => {
+        await client.invalidateQueries();
+      });
+      expect(list).not.toHaveBeenCalled();
+      expect(pending).not.toHaveBeenCalled();
+      expect(messages).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "已删除的会话" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      list.mockRestore();
+      pending.mockRestore();
+      messages.mockRestore();
+    }
   });
 
   it("keeps the named application selector visible even while searching", async () => {
@@ -1117,7 +1146,7 @@ describe("SessionManagerPage", () => {
         ).not.toBeInTheDocument();
         rerender(
           <QueryClientProvider client={client}>
-            <SessionManagerPage appId="codex" />
+            <SessionManagerPage appId="codex" native />
           </QueryClientProvider>,
         );
         fireEvent.click(await screen.findByRole("button", { name: retryName }));

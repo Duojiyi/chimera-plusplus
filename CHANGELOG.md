@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OpenRouter 区分 Key 剩余额度、账户余额和 Key 累计用量。修复系统时间调回后 OpenCode 可能漏记新增用量的问题。
 - 获取模型时跟进 Anthropic 和 Gemini 格式的后续页，合并重复模型。Codex 转发给 Claude Opus / Sonnet 5.6 时保留自适应思考，避免回放工具历史时被拒绝。
 - Codex 会话管理可识别已有的 `sqlite/state_5.sqlite`，显式指定的数据库目录仍优先。同步 MCP 时把 `toolCallTimeoutMs` 换算为秒，保留原生超时值，并跳过桌面端管理的 `node_repl` 和 `computer-use`。
+- 会话页在浏览器预览时保留应用筛选，提示用户在桌面应用中查看本机记录，避免把缺少桌面连接误报为读取失败。
 - Windows 安装引擎更新到 Codex App Manager v0.5.23。主窗口超时时区分进程仍在运行、已退出和无法确认三种状态。Windows x64 与 ARM64 绿色版内置 Codex Desktop `26.1215.61830`。
 
 ### Security
