@@ -115,30 +115,18 @@ export function ThemeProvider({
 
   // Sync native window theme (Windows/macOS title bar)
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
       return;
     }
 
     let isCancelled = false;
 
-    const updateNativeTheme = async (nativeTheme: string) => {
-      if (isCancelled) return;
-      try {
-        await invoke("set_window_theme", { theme: nativeTheme });
-      } catch (e) {
-        // Ignore errors (e.g., when not running in Tauri)
-        console.debug("Failed to set native window theme:", e);
+    // Passing "system" lets the native title bar follow OS theme changes.
+    void invoke("set_window_theme", { theme }).catch((error) => {
+      if (!isCancelled) {
+        console.debug("Failed to set native window theme:", error);
       }
-    };
-
-    // When "system", pass "system" so Tauri uses None (follows OS theme natively).
-    // This keeps the WebView's prefers-color-scheme in sync with the real OS theme,
-    // allowing effect #3's media query listener to fire on system theme changes.
-    if (theme === "system") {
-      updateNativeTheme("system");
-    } else {
-      updateNativeTheme(theme);
-    }
+    });
 
     return () => {
       isCancelled = true;

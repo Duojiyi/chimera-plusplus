@@ -1,6 +1,13 @@
 import { http, HttpResponse } from "msw";
+import type { ManagedAuthProvider, ManagedAuthStatus } from "@/lib/api/auth";
+import type {
+  ClaudeCodeAccounts,
+  ClaudeDesktopQuota,
+  ClaudeDesktopSwapStatus,
+} from "@/lib/api/claudeAccounts";
 import type { AppId } from "@/lib/api/types";
 import type { McpServer, Provider, Settings } from "@/types";
+import type { SubscriptionQuota } from "@/types/subscription";
 import {
   addProvider,
   deleteProvider,
@@ -134,6 +141,67 @@ export const handlers = [
   }),
 
   http.post(`${TAURI_ENDPOINT}/open_external`, () => success(true)),
+  http.post(`${TAURI_ENDPOINT}/set_window_theme`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/list_live_backups`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/read_live_provider_settings`, () => success({})),
+  http.post(`${TAURI_ENDPOINT}/get_claude_code_config_path`, () =>
+    success("/default/claude/settings.json"),
+  ),
+
+  // Keep background queries inside MSW, including requests started during
+  // navigation. Tests for connected accounts supply their own responses.
+  http.post(`${TAURI_ENDPOINT}/auth_get_status`, async ({ request }) => {
+    const { authProvider } = await withJson<{
+      authProvider: ManagedAuthProvider;
+    }>(request);
+    return success<ManagedAuthStatus>({
+      provider: authProvider,
+      authenticated: false,
+      default_account_id: null,
+      accounts: [],
+    });
+  }),
+  http.post(`${TAURI_ENDPOINT}/get_codex_oauth_quota`, () =>
+    success<SubscriptionQuota>({
+      tool: "codex",
+      credentialStatus: "not_found",
+      credentialMessage: null,
+      success: false,
+      tiers: [],
+      extraUsage: null,
+      error: null,
+      queriedAt: null,
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/list_claude_code_accounts`, () =>
+    success<ClaudeCodeAccounts>({
+      supported: false,
+      browserLoginSupported: false,
+      sessionsSupported: false,
+      live: { signedIn: false },
+      accounts: [],
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/list_claude_bindings`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/list_claude_desktop_profiles`, () =>
+    success([]),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_claude_desktop_profile_quota`, () =>
+    success<ClaudeDesktopQuota>({
+      quota: { status: "not_signed_in", windows: [] },
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_claude_desktop_default_routes`, () =>
+    success([]),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_claude_desktop_swap_status`, () =>
+    success<ClaudeDesktopSwapStatus>({
+      supported: false,
+      running: false,
+      signedIn: false,
+      snapshots: [],
+    }),
+  ),
 
   http.post(`${TAURI_ENDPOINT}/list_sessions`, () => success(listSessions())),
   http.post(`${TAURI_ENDPOINT}/list_pending_session_deletes`, () =>
