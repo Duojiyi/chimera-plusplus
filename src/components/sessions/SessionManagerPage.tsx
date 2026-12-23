@@ -1597,11 +1597,9 @@ export function SessionManagerPage({
               <MessageSquare className="session-state-icon" aria-hidden />
               <h2>浏览器预览不读取本机会话记录</h2>
               <p>
-                在 Chimera++ 桌面应用的「会话」页查看
                 {providerFilter === "all"
-                  ? "全部应用"
-                  : getProviderLabel(providerFilter)}
-                的会话。
+                  ? "在 Chimera++ 桌面应用的「会话」页查看全部应用的会话。"
+                  : `在 Chimera++ 桌面应用的「会话」页查看 ${getProviderLabel(providerFilter)} 的会话。`}
               </p>
             </div>
           ) : listUnavailable ? (

@@ -1078,7 +1078,7 @@
 }
 
 /* 错误态不再独占整页：回到文档流，靠左，宽 360。 */
-.chimera-shell .session-page-body:has(> .session-state.is-page) {
+.chimera-shell .session-page-body:has(> .session-state.is-page.is-error) {
   display: grid;
   grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
   gap: 16px;
@@ -1087,6 +1087,16 @@
 }
 
 .chimera-shell .session-state.is-page {
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  background: var(--v3-glass-fill);
+}
+
+.chimera-shell .session-state.is-page:not(.is-error) > svg {
+  color: var(--glass-accent);
+}
+
+.chimera-shell .session-state.is-page.is-error {
   align-self: start;
   justify-self: stretch;
   width: 100%;
@@ -1094,13 +1104,11 @@
   padding: 20px 18px;
   border: 1px solid var(--danger-border);
   border-left: 3px solid var(--danger-solid);
-  border-radius: 16px;
-  background: var(--v3-glass-fill);
   text-align: left;
   align-items: flex-start;
 }
 
-.chimera-shell .session-state.is-page > svg {
+.chimera-shell .session-state.is-page.is-error > svg {
   width: 22px;
   height: 22px;
   color: var(--danger-fg);
