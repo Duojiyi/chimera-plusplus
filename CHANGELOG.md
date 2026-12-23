@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - 用量查询脚本使用的 QuickJS 绑定升级至 `rquickjs 0.15.0`，修复 RUSTSEC-2026-0709。同步更新图表、样式和测试依赖中的 es-toolkit、postcss-selector-parser 和 parse5。
+- 将主应用锁文件中已撤回的 6 个 Rust 依赖版本更新至 `async-executor 1.14.1`、`clipboard-win 5.5.0`、`pin-project-lite 0.2.19` 及 `serde`、`serde_core`、`serde_derive` 各 `1.0.230`。
 
 ## [2.9.11] - 2026-12-17
 
