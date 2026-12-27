@@ -193,7 +193,13 @@ export const claudeDesktopProviderPresets: ClaudeDesktopProviderPreset[] = [
     baseUrl: "https://api.kimi.com/coding/",
     mode: "proxy",
     apiFormat: "anthropic",
-    modelRoutes: passthroughRoutes(),
+    // The [1m] marker is for Claude Code, not a Desktop model name.
+    modelRoutes: brandedRoutes(
+      "kimi-for-coding",
+      "kimi-for-coding",
+      "kimi-for-coding",
+      true,
+    ),
     icon: "kimi",
     iconColor: "#6366F1",
   },
@@ -864,7 +870,7 @@ export const claudeDesktopProviderPresets: ClaudeDesktopProviderPreset[] = [
     category: "aggregator",
     baseUrl: "https://aihubmix.com",
     apiKeyField: "ANTHROPIC_API_KEY",
-    mode: "direct",
+    mode: "proxy",
     apiFormat: "anthropic",
     modelRoutes: passthroughRoutes(),
     endpointCandidates: ["https://aihubmix.com", "https://api.aihubmix.com"],

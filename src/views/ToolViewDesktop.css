@@ -1,146 +1,140 @@
-.tool-desktop-panel {
-  container-type: inline-size;
+/* Desktop shares Codex's heading and line table. Day-to-day controls stay
+   above the table; installation and paths belong to the diagnostics dialog. */
+.chimera-shell .tool-view[data-tool="claude-desktop"] {
+  container: desktop-view / inline-size;
+}
+.chimera-shell .tool-view[data-tool="claude-desktop"] > .provider-page-heading {
+  height: auto;
+  align-items: center;
+  gap: 12px;
+}
+.chimera-shell
+  .tool-view[data-tool="claude-desktop"]
+  .provider-page-heading-actions {
+  flex-wrap: wrap;
+}
+.tool-desktop-panel,
+.tool-desktop-lines {
   flex-shrink: 0;
   min-width: 0;
 }
-.tool-desktop-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+.tool-desktop-panel {
+  padding-top: 10px;
 }
-.tool-desktop-card {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-  padding: 18px 20px;
-  border: 1px solid var(--v3-glass-border, rgba(255, 255, 255, 0.92));
-  border-radius: 16px;
-  background: var(--v3-glass-fill, rgba(255, 255, 255, 0.78));
-  box-shadow:
-    var(--v3-shadow-inner-top, inset 0 1px 0 #ffffff),
-    var(--v3-shadow-inner-bottom, inset 0 -1px 0 rgba(17, 19, 24, 0.03)),
-    var(--v3-shadow-outer, 0 10px 30px rgba(17, 19, 24, 0.06));
-  -webkit-backdrop-filter: blur(var(--v3-glass-blur, 22px)) saturate(150%);
-  backdrop-filter: blur(var(--v3-glass-blur, 22px)) saturate(150%);
-}
-.tool-desktop-card-heading {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.tool-desktop-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  background: color-mix(in srgb, #c46d50 12%, var(--bg-surface));
-  color: #c46d50;
-}
-.tool-desktop-icon-route {
-  background: color-mix(in srgb, var(--accent-petrol, #0e6470) 11%, #ffffff);
-  color: var(--accent-petrol, #0e6470);
-}
-.tool-desktop-card h2,
-.tool-desktop-card h3,
-.tool-desktop-card p {
-  margin: 0;
-}
-.tool-desktop-card h2 {
-  flex: 1;
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--text-1);
-}
-.tool-desktop-card h3 {
-  margin-top: 2px;
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: -0.2px;
-  color: var(--text-1);
-}
-.tool-desktop-badge {
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(17, 19, 24, 0.055);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-weight: 550;
-  line-height: 1.6;
-}
-.tool-desktop-badge[data-tone="success"] {
-  background: var(--success-bg);
-  color: var(--success-fg);
-}
-.tool-desktop-description {
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  line-height: 1.75;
-}
+.tool-desktop-status,
+.tool-desktop-route-control,
 .tool-desktop-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
+}
+.tool-desktop-status {
+  justify-content: space-between;
+  gap: 10px 20px;
+}
+.tool-desktop-summary {
+  flex: 1 1 300px;
+  min-width: 0;
+  font-size: var(--fs-base);
+  line-height: 1.6;
+}
+.tool-desktop-summary strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+.tool-desktop-summary p {
+  margin: 1px 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.tool-desktop-actions {
+  gap: 4px 10px;
+}
+.tool-desktop-link,
+.tool-desktop-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 4px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 7px;
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  color: var(--accent-petrol);
+  background: transparent;
+  white-space: nowrap;
+}
+.tool-desktop-status .tool-desktop-link,
+.tool-desktop-refresh {
+  color: var(--text-2);
+}
+.tool-desktop-refresh {
+  min-width: 32px;
+}
+.tool-desktop-link:hover:not(:disabled),
+.tool-desktop-refresh:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--accent-petrol);
+}
+.tool-desktop-actions button:disabled,
+.tool-view[data-tool="claude-desktop"] .provider-page-heading button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.tool-view[data-tool="claude-desktop"]
+  :is(.provider-page-heading, .tool-desktop-panel, .tool-desktop-lines)
+  button:focus-visible,
+.tool-desktop-downloads a:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--focus));
+  outline-offset: 2px;
+}
+.tool-desktop-route-control {
   gap: 8px;
-  margin-top: auto;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.tool-desktop-route-control strong,
+.tool-desktop-tips strong {
+  color: var(--text-1);
+  font-weight: 600;
 }
 .tool-desktop-hint {
   color: var(--text-3);
   font-size: var(--fs-xs);
   line-height: 1.65;
 }
-.tool-desktop-route-control {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid rgba(17, 19, 24, 0.065);
-  border-radius: 12px;
-  background: rgba(17, 19, 24, 0.032);
+.tool-desktop-diagnostics {
+  width: min(560px, calc(100vw - 32px));
+  max-width: 560px;
 }
-.tool-desktop-route-control strong {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-}
-.tool-desktop-route-control p {
-  margin-top: 3px;
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-}
-.tool-desktop-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 2px;
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  line-height: 1.7;
-}
-.tool-desktop-note svg {
-  flex-shrink: 0;
-  margin-top: 3px;
-}
-/* 诊断与兼容性: the shared disclosure card (disclosure.css) draws the frame,
-   chevron and an inset focus ring; only the body text is set here. */
-.tool-desktop-details > .chimera-disclosure-body {
+.tool-desktop-details {
+  display: grid;
+  gap: 16px;
+  padding: 20px 24px;
+  overflow: auto;
   color: var(--text-2);
-  font-size: var(--fs-xs);
-  line-height: 1.8;
+  font-size: var(--fs-sm);
+  line-height: 1.65;
 }
-.tool-desktop-downloads a:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
+.tool-desktop-details .tool-desktop-route-control {
+  justify-content: space-between;
+  padding-block: 12px;
+  border-block: 1px solid var(--border-subtle);
+}
+.tool-desktop-details .chimera-disclosure {
+  min-width: 0;
 }
 .tool-desktop-details dl {
   display: grid;
   grid-template-columns: 80px minmax(0, 1fr);
   gap: 8px 12px;
-  margin: 0 0 12px;
+  margin: 0;
 }
 .tool-desktop-details dt {
   color: var(--text-3);
@@ -148,10 +142,88 @@
 .tool-desktop-details dd {
   margin: 0;
   overflow-wrap: anywhere;
+  user-select: text;
 }
-.tool-desktop-details p {
-  margin: 6px 0 0;
-  color: var(--text-3);
+.tool-desktop-details code {
+  white-space: normal;
+  word-break: break-all;
+  font-size: var(--fs-xs);
+}
+.tool-desktop-tips p,
+.tool-desktop-route-control p {
+  margin: 5px 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.tool-desktop-lines .provider-selected-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.tool-desktop-lines .provider-selected-name > span {
+  flex: none;
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+  font-weight: 550;
+  color: var(--accent-petrol);
+}
+.tool-desktop-lines .provider-row-name .provider-route-inline {
+  font-family: var(--font-sans);
+}
+.tool-desktop-lines .provider-row-name:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.tool-desktop-lines .provider-row-model {
+  justify-content: flex-start;
+}
+.tool-desktop-lines .is-timeout {
+  color: var(--danger-fg);
+}
+.tool-desktop-lines .is-slow {
+  color: var(--warning-fg);
+}
+
+@container desktop-view (max-width: 765px) {
+  .tool-view[data-tool="claude-desktop"] .provider-page-heading-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .tool-view[data-tool="claude-desktop"] .provider-page-heading-tools {
+    flex: 1;
+    min-width: min(100%, 242px);
+  }
+  .tool-view[data-tool="claude-desktop"] .provider-table-search {
+    width: auto;
+    flex: 1;
+    min-width: 0;
+  }
+}
+@container desktop-view (max-width: 620px) {
+  .tool-view[data-tool="claude-desktop"] .provider-table-search kbd {
+    display: none;
+  }
+  .tool-desktop-lines .provider-table-head {
+    display: none;
+  }
+  .tool-desktop-lines .provider-row-indicator,
+  .tool-desktop-lines .provider-row-swatch {
+    grid-row: span 2;
+  }
+  .tool-desktop-lines .provider-row-model {
+    grid-row: 2;
+    grid-column: 3;
+  }
+  .tool-desktop-lines .provider-row-latency {
+    grid-row: 2;
+    grid-column: 4;
+  }
+  .tool-desktop-lines .provider-row-actions {
+    grid-row: 1;
+    grid-column: 4;
+  }
 }
 .tool-desktop-feedback {
   margin: 10px 0 0;
@@ -223,12 +295,4 @@
   margin-top: 3px;
   color: var(--text-3);
   font-size: var(--fs-xs);
-}
-@container (max-width: 760px) {
-  .tool-desktop-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .tool-desktop-card {
-    padding: 16px;
-  }
 }

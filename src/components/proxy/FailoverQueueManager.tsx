@@ -9,7 +9,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Plus, Trash2, Loader2, Info, AlertTriangle } from "lucide-react";
+import { Plus, Trash2, Loader2, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -45,21 +45,32 @@ export function FailoverQueueManager({
   const [selectedProviderId, setSelectedProviderId] = useState<string>("");
 
   // 故障转移开关状态（每个应用独立）
-  const { data: isFailoverEnabled = false } = useAutoFailoverEnabled(appType);
+  const flag = useAutoFailoverEnabled(appType);
+  const isFailoverEnabled = flag.data;
   const setFailoverEnabled = useSetAutoFailoverEnabled();
 
   // 查询数据
-  const {
-    data: queue,
-    isLoading: isQueueLoading,
-    error: queueError,
-  } = useFailoverQueue(appType);
-  const { data: availableProviders, isLoading: isProvidersLoading } =
-    useAvailableProvidersForFailover(appType);
+  const queueQuery = useFailoverQueue(appType);
+  const { data: queue } = queueQuery;
+  const available = useAvailableProvidersForFailover(appType);
+  const availableProviders = available.data;
 
   // Mutations
   const addToQueue = useAddToFailoverQueue();
   const removeFromQueue = useRemoveFromFailoverQueue();
+
+  const busy =
+    flag.isFetching ||
+    queueQuery.isFetching ||
+    setFailoverEnabled.isPending ||
+    addToQueue.isPending ||
+    removeFromQueue.isPending;
+  const canAdd =
+    !disabled &&
+    !busy &&
+    !available.isFetching &&
+    !available.isError &&
+    availableProviders?.some((provider) => provider.id === selectedProviderId);
 
   // 切换故障转移开关
   const handleToggleFailover = (enabled: boolean) => {
@@ -68,7 +79,7 @@ export function FailoverQueueManager({
 
   // 添加供应商到队列
   const handleAddProvider = async () => {
-    if (!selectedProviderId) return;
+    if (!canAdd) return;
 
     try {
       await addToQueue.mutateAsync({
@@ -104,21 +115,22 @@ export function FailoverQueueManager({
     }
   };
 
-  if (isQueueLoading) {
-    return (
-      <div className="flex items-center justify-center p-8">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
-  if (queueError) {
+  const failed = flag.isError ? flag : queueQuery.isError ? queueQuery : null;
+  if (failed) {
     return (
       <Alert variant="destructive">
         <AlertTriangle className="h-4 w-4" />
-        <AlertDescription>{String(queueError)}</AlertDescription>
+        <AlertDescription>
+          {String(failed.error)}{" "}
+          <button type="button" onClick={() => void failed.refetch()}>
+            {t("common.refresh")}
+          </button>
+        </AlertDescription>
       </Alert>
     );
+  }
+  if (flag.isPending || queueQuery.isPending) {
+    return <p role="status">{t("common.loading")}</p>;
   }
 
   return (
@@ -151,82 +163,83 @@ export function FailoverQueueManager({
           })}
           checked={isFailoverEnabled}
           onCheckedChange={handleToggleFailover}
-          disabled={disabled || setFailoverEnabled.isPending}
+          disabled={disabled || busy}
         />
       </div>
 
-      {/* 说明信息 */}
-      <Alert className="border-[var(--accent-petrol)]/30 bg-[var(--accent-petrol)]/5">
-        <Info className="h-4 w-4" />
-        <AlertDescription className="text-sm">
-          {t(
-            "proxy.failoverQueue.info",
-            "请求失败时按队列顺序换用下一条线路。",
-          )}
-        </AlertDescription>
-      </Alert>
-
       {/* 添加供应商 */}
-      <div className="flex items-center gap-2">
-        <Select
-          value={selectedProviderId}
-          onValueChange={setSelectedProviderId}
-          disabled={disabled || isProvidersLoading}
-        >
-          <SelectTrigger className="flex-1">
-            <SelectValue
-              placeholder={t(
-                "proxy.failoverQueue.selectProvider",
-                "选择供应商添加到队列",
+      {!disabled &&
+        (available.isError ? (
+          <p role="alert">
+            {String(available.error)}{" "}
+            <button type="button" onClick={() => void available.refetch()}>
+              {t("common.refresh")}
+            </button>
+          </p>
+        ) : (
+          <div className="flex items-center gap-2">
+            <Select
+              value={selectedProviderId}
+              onValueChange={setSelectedProviderId}
+              disabled={busy || available.isFetching}
+            >
+              <SelectTrigger className="flex-1">
+                <SelectValue
+                  placeholder={t(
+                    "proxy.failoverQueue.selectProvider",
+                    "选择供应商添加到队列",
+                  )}
+                />
+              </SelectTrigger>
+              <SelectContent>
+                {availableProviders?.map((provider) => (
+                  <SelectItem key={provider.id} value={provider.id}>
+                    {provider.name}
+                    {provider.notes && (
+                      <span className="ml-1 text-xs text-muted-foreground">
+                        ({provider.notes})
+                      </span>
+                    )}
+                  </SelectItem>
+                ))}
+                {(!availableProviders || availableProviders.length === 0) && (
+                  <div className="px-2 py-4 text-center text-sm text-muted-foreground">
+                    {t(
+                      "proxy.failoverQueue.noAvailableProviders",
+                      "没有可添加的供应商",
+                    )}
+                  </div>
+                )}
+              </SelectContent>
+            </Select>
+            <Button
+              onClick={handleAddProvider}
+              disabled={!canAdd}
+              size="icon"
+              variant="outline"
+              aria-label={t("proxy.failoverQueue.addProvider", {
+                defaultValue: "添加到故障转移队列",
+              })}
+            >
+              {addToQueue.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Plus className="h-4 w-4" />
               )}
-            />
-          </SelectTrigger>
-          <SelectContent>
-            {availableProviders?.map((provider) => (
-              <SelectItem key={provider.id} value={provider.id}>
-                {provider.name}
-                {provider.notes && (
-                  <span className="ml-1 text-xs text-muted-foreground">
-                    ({provider.notes})
-                  </span>
-                )}
-              </SelectItem>
-            ))}
-            {(!availableProviders || availableProviders.length === 0) && (
-              <div className="px-2 py-4 text-center text-sm text-muted-foreground">
-                {t(
-                  "proxy.failoverQueue.noAvailableProviders",
-                  "没有可添加的供应商",
-                )}
-              </div>
-            )}
-          </SelectContent>
-        </Select>
-        <Button
-          onClick={handleAddProvider}
-          disabled={disabled || !selectedProviderId || addToQueue.isPending}
-          size="icon"
-          variant="outline"
-          aria-label={t("proxy.failoverQueue.addProvider", {
-            defaultValue: "添加到故障转移队列",
-          })}
-        >
-          {addToQueue.isPending ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Plus className="h-4 w-4" />
-          )}
-        </Button>
-      </div>
+            </Button>
+          </div>
+        ))}
 
       {/* 队列列表 */}
       {!queue || queue.length === 0 ? (
         <div className="rounded-lg border border-dashed border-muted-foreground/40 p-8 text-center">
           <p className="text-sm text-muted-foreground">
-            {t(
-              "proxy.failoverQueue.empty",
-              "故障转移队列为空。添加供应商以启用自动故障转移。",
-            )}
+            {disabled
+              ? t("proxy.failoverQueue.emptyReadOnly", "队列为空（只读）。")
+              : t(
+                  "proxy.failoverQueue.empty",
+                  "队列为空。直接开启时，当前线路将成为第一条。",
+                )}
           </p>
         </div>
       ) : (
@@ -236,7 +249,11 @@ export function FailoverQueueManager({
               key={item.providerId}
               item={item}
               index={index}
-              disabled={disabled}
+              disabled={
+                disabled ||
+                busy ||
+                (isFailoverEnabled === true && queue.length === 1)
+              }
               onRemove={handleRemoveProvider}
               isRemoving={removeFromQueue.isPending}
             />
@@ -247,7 +264,12 @@ export function FailoverQueueManager({
       {/* 队列说明 */}
       {queue && queue.length > 0 && (
         <p className="text-xs text-muted-foreground">
-          {t("proxy.failoverQueue.orderHint", "顺序与「线路」页一致。")}
+          {!disabled && isFailoverEnabled && queue.length === 1
+            ? t(
+                "proxy.failoverQueue.lastRequired",
+                "自动故障转移至少需要一条线路。请先添加其他线路或关闭自动故障转移。",
+              )
+            : t("proxy.failoverQueue.orderHint", "顺序与「线路」页一致。")}
         </p>
       )}
     </div>

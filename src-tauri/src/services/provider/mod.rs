@@ -24,6 +24,40 @@ use crate::services::mcp::McpService;
 use crate::settings::CustomEndpoint;
 use crate::store::AppState;
 
+/// Codex-family clients speak Responses natively. Chat Completions, Anthropic
+/// Messages, full endpoint URLs, and managed OAuth credentials require the
+/// local router to translate or inject authentication.
+pub(crate) fn provider_requires_automatic_routing(app_type: &AppType, provider: &Provider) -> bool {
+    if !matches!(app_type, AppType::Codex | AppType::GrokBuild)
+        || provider.category.as_deref() == Some("official")
+    {
+        return false;
+    }
+
+    let meta = provider.meta.as_ref();
+    let is_full_url = meta.and_then(|meta| meta.is_full_url).unwrap_or(false);
+    let uses_local_proxy_features = meta.is_some_and(|meta| {
+        meta.custom_user_agent
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || meta
+                .local_proxy_request_overrides
+                .as_ref()
+                .is_some_and(|overrides| !overrides.is_empty())
+            // Only the local router can rewrite the auto-review model.
+            || meta.codex_auto_review_model().is_some()
+    });
+
+    provider.uses_managed_account_auth()
+        || is_full_url
+        || uses_local_proxy_features
+        || crate::proxy::providers::codex_provider_uses_chat_completions(provider)
+        || crate::proxy::providers::codex_provider_uses_anthropic(provider)
+        || crate::proxy::providers::codex_provider_has_model_level_routing(provider)
+        // api_format=None ("自动") 的供应商需走代理，代理层才能触发 Responses→Chat 自动检测
+        || crate::proxy::providers::codex_provider_is_auto_detect_candidate(provider)
+}
+
 // Re-export sub-module functions for external access
 pub use live::{
     import_default_config, import_opencode_providers_from_live, read_live_settings,
@@ -38,7 +72,8 @@ pub(crate) use live::{
     build_effective_settings_with_common_config, codex_common_snippet, initialize_dsh_profiles,
     normalize_provider_common_config_for_storage, provider_exists_in_live_config,
     provider_uses_common_config, strip_common_config_from_live_settings,
-    sync_current_provider_for_app_to_live, write_live_with_common_config, LiveSnapshot,
+    sync_current_provider_for_app_to_live, sync_reviewed_codex_to_live,
+    write_live_with_common_config, LiveSnapshot,
 };
 pub(crate) use live::{
     flush_claude_tombstones, sanitize_claude_settings_for_live,
@@ -384,6 +419,19 @@ impl ProviderService {
                             provider.settings_config["models"] = models.clone();
                         }
                     } else {
+                        // MCode owns the visible name in config.yaml. An empty
+                        // name does not replace a saved alias. Read-only like
+                        // the rest of the native overlay: never write on list.
+                        if app_type == AppType::Mcode {
+                            if let Some(name) = config
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                            {
+                                provider.name = name.to_owned();
+                            }
+                        }
                         provider.settings_config = config.clone();
                     }
                 }

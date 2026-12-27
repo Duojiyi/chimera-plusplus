@@ -10,6 +10,13 @@ use crate::store::AppState;
 use crate::AppType;
 use std::str::FromStr;
 
+pub(super) fn decode_prompt_content(app: &AppType, encoded: &str) -> Result<String, AppError> {
+    let content = String::from_utf8(decode_base64_param("content", encoded)?)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid UTF-8 in content: {e}")))?;
+    crate::prompt_files::PromptApp::from(app.clone()).validate_content(&content, false)?;
+    Ok(content)
+}
+
 /// Import a prompt from deep link request
 pub fn import_prompt_from_deeplink(
     state: &AppState,
@@ -43,9 +50,7 @@ pub fn import_prompt_from_deeplink(
         .as_ref()
         .ok_or_else(|| AppError::InvalidInput("Missing 'content' field for prompt".to_string()))?;
 
-    let content = decode_base64_param("content", content_b64)?;
-    let content = String::from_utf8(content)
-        .map_err(|e| AppError::InvalidInput(format!("Invalid UTF-8 in content: {e}")))?;
+    let content = decode_prompt_content(&app_type, content_b64)?;
 
     // Generate ID
     let timestamp = chrono::Utc::now().timestamp_millis();

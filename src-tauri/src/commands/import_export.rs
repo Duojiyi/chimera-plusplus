@@ -7,8 +7,8 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::codex_key_ownership::CodexImportReview;
 use crate::commands::sync_support::{
-    pending_codex_import_review, post_import_warning, replace_database, run_live_sync,
-    success_payload_with_warning, with_stopped_proxy, CODEX_IMPORT_REVIEW_KEY,
+    confirm_codex_review, post_import_warning, read_codex_import_review_locked, replace_database,
+    run_live_sync, success_payload_with_warning, with_stopped_proxy,
 };
 use crate::database::backup::BackupEntry;
 use crate::database::Database;
@@ -81,27 +81,35 @@ pub async fn sync_current_providers_live(state: State<'_, AppState>) -> Result<V
 pub async fn get_codex_import_review(
     state: State<'_, AppState>,
 ) -> Result<Option<CodexImportReview>, String> {
-    pending_codex_import_review(&state).map_err(|e| e.to_string())
-}
-
-/// MH-13b: the user confirmed the imported Codex config; clear the review and
-/// run the live sync that was held back.
-#[tauri::command]
-pub async fn confirm_codex_import_sync(state: State<'_, AppState>) -> Result<Value, String> {
     let state = state.inner().clone();
+    // Wait for an in-flight import without occupying a blocking worker.
+    let profile = state.profile_apply_lock.clone().lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || {
-        with_stopped_proxy(&state, || {
-            state.db.delete_setting(CODEX_IMPORT_REVIEW_KEY)?;
-            run_live_sync(&state)?;
-            Ok(json!({
-                "success": true,
-                "message": "Live configuration synchronized"
-            }))
-        })
+        let _profile = profile;
+        read_codex_import_review_locked(&state)
     })
     .await
-    .map_err(|e| format!("同步当前供应商失败: {e}"))?
-    .map_err(|e: AppError| e.to_string())
+    .map_err(|_| "无法读取 Codex 导入审核状态".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Apply only the displayed Codex import batch. On failure it remains pending.
+#[tauri::command]
+pub async fn confirm_codex_import_sync(
+    state: State<'_, AppState>,
+    review_id: String,
+) -> Result<Value, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_codex_review(&state, &review_id)?;
+        Ok::<_, AppError>(json!({
+            "success": true,
+            "message": "Codex import confirmed"
+        }))
+    })
+    .await
+    .map_err(|_| "同步 Codex 配置失败，请重新审核".to_string())?
+    .map_err(|e| e.to_string())
 }
 
 fn restore_outcome(backup_id: String, warning: Option<String>) -> Result<String, Value> {

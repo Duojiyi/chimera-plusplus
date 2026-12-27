@@ -97,6 +97,7 @@ import {
 import { subscriptionApi, type BalanceResult } from "@/lib/api/subscription";
 import { providerBalanceDisplay } from "@/lib/providerBalance";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { invalidateProviderRouting } from "@/lib/query/providerRouting";
 import { useContext } from "react";
 import { generateUUID } from "@/utils/uuid";
 import { openDialogCount, useDialogFocus } from "@/hooks/useDialogFocus";
@@ -411,6 +412,48 @@ type CodexModelCatalogStatus = {
   runtimeVerified: boolean;
   runtimeMessage?: string | null;
 };
+const CODEX_LAUNCH_ERROR_ID = "codex-launch-error";
+type CodexLaunchPhase = "starting" | "restarting" | "checking";
+const codexLaunchLabels = {
+  starting: { button: "正在启动…", status: "正在启动 Codex" },
+  restarting: { button: "正在重启…", status: "正在重启 Codex" },
+  checking: { button: "检查中…", status: "Codex 已打开 · 正在检查模型列表" },
+} as const;
+
+async function requestCodexLaunch(
+  launchId: string,
+  forCatalog: boolean,
+  onRestart: () => void,
+): Promise<CodexLaunchResult | null> {
+  if (forCatalog) {
+    return invoke<CodexLaunchResult>("restart_codex_for_model_catalog", {
+      confirm: true,
+      launchId,
+    });
+  }
+  // The last poll can be stale. Only the backend can decide whether an
+  // existing instance must be closed; never pre-authorize that from a poll.
+  try {
+    return await invoke<CodexLaunchResult>("open_codex_runtime", {
+      confirmRestart: false,
+      launchId,
+    });
+  } catch (error) {
+    if (!String(error).startsWith("CONFIRM_RESTART_REQUIRED:")) throw error;
+    if (
+      !window.confirm(
+        `Codex 正在运行，重启后才会使用最新配置。${CODEX_RESTART_SCOPE}是否继续？`,
+      )
+    )
+      return null;
+    onRestart();
+    return invoke<CodexLaunchResult>("open_codex_runtime", {
+      confirmRestart: true,
+      launchId,
+    });
+  }
+}
+
 type CodexLaunchResult = {
   wasRunning: boolean;
   running: boolean;
@@ -419,7 +462,7 @@ type CodexLaunchResult = {
   modelUnlockInjected: boolean;
   modelUnlockModelCount: number;
   modelUnlockError?: string | null;
-  /** Running, but no stable main window within 30 s: launched, not failed. */
+  /** Running, but no stable main window within the startup budget. */
   startupSlow?: boolean;
   startupNotice?: string | null;
   layoutMigration?: { state: string; message: string } | null;
@@ -434,8 +477,12 @@ const shownLayoutWarnings = new Set<string>();
 
 /** Startup and layout follow-ups of a launch, shown after its success toast. */
 export function notifyLaunchFollowUps(result: CodexLaunchResult) {
-  if (result.startupSlow && result.startupNotice) {
-    toast.warning("Codex 启动较慢", { description: result.startupNotice });
+  if (result.startupSlow) {
+    toast.warning("Codex 启动较慢", {
+      description:
+        result.startupNotice ||
+        "进程已启动，尚未确认主窗口，请稍候查看 Codex。",
+    });
   }
   const migration = result.layoutMigration;
   if (migration?.state === "migrated" || migration?.state === "recovered") {
@@ -1097,7 +1144,10 @@ export default function ChimeraApp({
   // useCallback with an empty dep array, so the closed-over `codexProcess`
   // state variable itself is always stale).
   const codexProcessRef = useRef<CodexProcessStatus | null>(null);
-  const [launchingCodex, setLaunchingCodex] = useState(false);
+  const codexLaunchId = useRef<string | null>(null);
+  const codexConfigRevision = useRef(0);
+  const [codexLaunchPhase, setCodexLaunchPhase] =
+    useState<CodexLaunchPhase | null>(null);
   const [codexRestartRequired, setCodexRestartRequired] = useState(false);
   const [rendererUnlock, setRendererUnlock] =
     useState<CodexRendererUnlockProbe | null>(null);
@@ -1441,6 +1491,7 @@ export default function ChimeraApp({
   // into 设置 just to find out whether a release is waiting.
   const {
     hasUpdate: titlebarHasUpdate,
+    delivery: titlebarDelivery,
     updateInfo: titlebarUpdateInfo,
     isChecking: _titlebarChecking,
     isInstalling: titlebarInstalling,
@@ -1459,7 +1510,7 @@ export default function ChimeraApp({
       runtimeOperation ||
       downloadProgress ||
       pendingAction ||
-      launchingCodex ||
+      codexLaunchPhase ||
       diagnosing ||
       titlebarInstalling ||
       titlebarStaging ||
@@ -1472,7 +1523,7 @@ export default function ChimeraApp({
       toast.info("预览模式无法检查更新");
       return;
     }
-    if (titlebarHasUpdate) {
+    if (titlebarHasUpdate && titlebarDelivery !== "unknown") {
       try {
         const outcome = await titlebarInstallUpdate();
         if (outcome === "unavailable") {
@@ -1494,7 +1545,7 @@ export default function ChimeraApp({
         // explicit click is a request to see it again.
         titlebarResetDismiss();
         toast.success("发现新版本", {
-          description: "再次点击标题栏更新按钮即可下载并安装。",
+          description: "请查看标题栏或设置中的更新方式。",
         });
       } else {
         toast.success("已是最新版本");
@@ -1507,6 +1558,7 @@ export default function ChimeraApp({
   }, [
     titlebarCheckUpdate,
     titlebarHasUpdate,
+    titlebarDelivery,
     titlebarInstallUpdate,
     titlebarResetDismiss,
   ]);
@@ -1592,11 +1644,15 @@ export default function ChimeraApp({
     if (runningInTauri) {
       void providersApi
         .onSwitched((event) => {
-          if (!active || event.appType !== "codex") return;
+          if (!active) return;
+          invalidateProviderRouting(queryClient, event.appType);
+          if (event.appType !== "codex") return;
           // The main switch_provider command returns its own result without
           // emitting this event. Tray/profile/failover changes invalidate undo
           // before the asynchronous read or even the next React commit.
           externalSwitchEpoch.current += 1;
+          ++codexConfigRevision.current;
+          setPendingModelReload(null);
           setLineUndoReceipt(null);
           void loadProviders();
         })
@@ -1623,11 +1679,18 @@ export default function ChimeraApp({
       providerLoadSeqRef.current += 1;
       dispose?.();
     };
-  }, [loadProviders]);
+  }, [loadProviders, queryClient]);
 
   useEffect(() => {
     if (providerRefreshVersion > 0) void loadProviders();
   }, [providerRefreshVersion, loadProviders]);
+
+  useEffect(() => {
+    const refreshReview = () => void loadProviders();
+    window.addEventListener("chimera-codex-review-changed", refreshReview);
+    return () =>
+      window.removeEventListener("chimera-codex-review-changed", refreshReview);
+  }, [loadProviders]);
 
   const retryLoadProviders = async () => {
     setLoading(true);
@@ -1680,6 +1743,9 @@ export default function ChimeraApp({
       setRendererUnlock(null);
       return null;
     }
+    // A poll during a restart can still see the outgoing instance. The
+    // owner of the launch schedules a fresh read on completion.
+    if (codexLaunchId.current) return codexProcessRef.current;
     // Polls, focus events and launch/switch flows all call this; a slow older
     // probe resolving after a newer one must not roll the status backwards.
     const seq = ++codexProcessSeqRef.current;
@@ -1716,15 +1782,23 @@ export default function ChimeraApp({
     }
   }, []);
 
-  const openCodex = async () => {
-    if (designPreview) return;
+  const openCodex = async (forCatalog: boolean) => {
+    if (designPreview || codexLaunchId.current) return;
     if (
-      launchingCodex ||
-      codexProcess?.supported === false ||
-      codexProcess?.installed === false
+      !forCatalog &&
+      (codexProcess?.supported === false || codexProcess?.installed === false)
     )
       return;
-    setLaunchingCodex(true);
+    // All entry points share a synchronous guard, including the undo bar.
+    // The dialog is a confirmation, not a progress screen.
+    const launchId = generateUUID();
+    codexLaunchId.current = launchId;
+    const revision = codexConfigRevision.current;
+    ++codexProcessSeqRef.current;
+    ++rendererUnlockSeqRef.current;
+    setRendererUnlock(null);
+    if (forCatalog) setPendingModelReload(null);
+    setCodexLaunchPhase(forCatalog ? "restarting" : "starting");
     try {
       if (!runningInTauri) {
         await new Promise((resolve) => window.setTimeout(resolve, 500));
@@ -1735,53 +1809,45 @@ export default function ChimeraApp({
           installMode: current?.installMode ?? "standard",
           officialLoginAvailable: current?.officialLoginAvailable ?? false,
         }));
-        setCodexRestartRequired(false);
+        if (revision === codexConfigRevision.current)
+          setCodexRestartRequired(false);
         toast.success("Codex 已启动");
         return;
       }
-      // Runtime policy belongs to the backend: it independently detects
-      // whether Codex is running — the source of truth, not this
-      // component's polled `codexProcess`, which can be stale (refreshed
-      // only every few seconds, and only while the window is visible). A
-      // pre-emptive confirm here gated on that stale read could skip
-      // asking the user even though the backend's live check finds Codex
-      // running. So always attempt without confirmation first; only if the
-      // backend rejects with its `CONFIRM_RESTART_REQUIRED:` sentinel
-      // (meaning it just found Codex running for real) do we ask the user
-      // and retry with `confirmRestart: true` — "open" used to silently
-      // force-close (30s grace, then a hard kill) and relaunch Codex with
-      // no warning that whatever the user was doing would be interrupted.
-      let result: CodexLaunchResult;
-      try {
-        result = await invoke<CodexLaunchResult>("open_codex_runtime", {
-          confirmRestart: false,
-        });
-      } catch (error) {
-        if (String(error).startsWith("CONFIRM_RESTART_REQUIRED:")) {
-          if (
-            !window.confirm(
-              `Codex 正在运行，重启后才会使用最新配置。${CODEX_RESTART_SCOPE}是否继续？`,
-            )
-          ) {
-            return;
-          }
-          result = await invoke<CodexLaunchResult>("open_codex_runtime", {
-            confirmRestart: true,
-          });
-        } else {
-          throw error;
-        }
-      }
-      await loadCodexProcess();
-      await refreshRendererUnlock();
-      setCodexRestartRequired(false);
-      toast.success(
-        result.action === "restarted"
-          ? "Codex 已重启"
-          : result.wasRunning
-            ? "已打开 Codex"
-            : "Codex 已启动",
+      const result = await requestCodexLaunch(launchId, forCatalog, () =>
+        setCodexLaunchPhase("restarting"),
       );
+      if (!result) return; // The user declined the backend's restart prompt.
+      if (!result.running) throw new Error("Codex 启动后未保持运行");
+      // A confirmed launch supersedes a previous failure, even when the
+      // pre-launch process read failed and the next one is still pending.
+      toast.dismiss(CODEX_LAUNCH_ERROR_ID);
+      const last = codexProcessRef.current;
+      if (!last?.running || !last.installed || !last.supported) {
+        codexProcessRef.current = {
+          ...last,
+          supported: true,
+          installed: true,
+          running: true,
+          officialLoginAvailable: last?.officialLoginAvailable ?? false,
+        };
+        setCodexProcess(codexProcessRef.current);
+      }
+      // Another save/switch can commit while the window is starting. It
+      // still needs a restart and owns any newer confirmation.
+      if (revision !== codexConfigRevision.current) {
+        setCodexRestartRequired(true);
+        toast.info("启动期间线路已更改，请重新启动 Codex 以应用最新配置");
+      } else if (!result.startupSlow) {
+        setCodexRestartRequired(false);
+        toast.success(
+          result.action === "restarted"
+            ? "Codex 已重启"
+            : result.wasRunning
+              ? "已打开 Codex"
+              : "Codex 已启动",
+        );
+      }
       notifyLaunchFollowUps(result);
       if (result.modelUnlockError) {
         toast.warning("模型目录已保存；桌面端模型选择器增强未连接", {
@@ -1789,10 +1855,24 @@ export default function ChimeraApp({
         });
       }
     } catch (error) {
-      toast.error("无法启动 Codex", { description: String(error) });
-      await loadCodexProcess();
+      if (forCatalog) {
+        toast.error("无法自动重启 Codex", {
+          id: CODEX_LAUNCH_ERROR_ID,
+          description: `${String(error)}。请彻底退出并重新打开 Codex。`,
+          duration: Infinity,
+        });
+      } else {
+        toast.error("无法启动 Codex", {
+          id: CODEX_LAUNCH_ERROR_ID,
+          description: String(error),
+        });
+      }
     } finally {
-      setLaunchingCodex(false);
+      codexLaunchId.current = null;
+      setCodexLaunchPhase(null);
+      // This refresh already schedules a renderer probe. Neither should
+      // hold the UI open after the runtime command has settled.
+      if (runningInTauri) void loadCodexProcess();
     }
   };
 
@@ -1854,6 +1934,18 @@ export default function ChimeraApp({
         );
       },
     ).catch(() => () => {});
+    const unlistenWindowReady = listen<string>(
+      "codex-runtime-window-ready",
+      (event) => {
+        if (
+          active &&
+          codexLaunchId.current &&
+          event.payload === codexLaunchId.current
+        ) {
+          setCodexLaunchPhase("checking");
+        }
+      },
+    ).catch(() => () => {});
     const unlistenOfficialWarning = listen<{
       appType?: string;
       providerName?: string;
@@ -1866,6 +1958,7 @@ export default function ChimeraApp({
     return () => {
       active = false;
       void unlisten.then((dispose) => dispose()).catch(() => {});
+      void unlistenWindowReady.then((dispose) => dispose()).catch(() => {});
       void unlistenOfficialWarning.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
@@ -1921,16 +2014,24 @@ export default function ChimeraApp({
       selectedProvider?.category === "official";
     try {
       const result = await providersApi.switch(id, "codex");
+      invalidateProviderRouting(queryClient, "codex");
       setCurrentId(id);
+      const revision = ++codexConfigRevision.current;
+      setPendingModelReload(null);
+      setCodexRestartRequired(true);
       const [, latestProcess] = await Promise.all([
         loadProviders(),
         loadCodexProcess(),
       ]);
-      setCodexRestartRequired(true);
       const selectedModel = extractCodexModelName(
         String(selectedProvider?.settingsConfig?.config ?? ""),
       );
-      if (latestProcess?.running && !isOfficial && selectedModel) {
+      if (
+        revision === codexConfigRevision.current &&
+        latestProcess?.running &&
+        !isOfficial &&
+        selectedModel
+      ) {
         setPendingModelReload(selectedModel);
       }
       const warnings = new Set(
@@ -2127,6 +2228,24 @@ export default function ChimeraApp({
       });
   }, [activeProvider, loading]);
 
+  // Do not silently turn "save" into "apply" if an external switch happened.
+  // A rejected submission keeps the draft and refreshes the notice for retry.
+  const refreshEditorSelection = async (error: unknown) => {
+    if (!String(error).includes("线路使用状态已变化") || !editor?.original)
+      return;
+    const id = editor.original.id;
+    try {
+      const current =
+        editorAppId === "codex"
+          ? (await providersApi.getCodexCurrentResolution()).id
+          : await providersApi.getCurrent(editorAppId);
+      if (editorRef.current?.original?.id === id)
+        setEditorInUse(current === id);
+    } catch {
+      // Keep the old expectation. The next save is still checked under lock.
+    }
+  };
+
   // `formatOverride` backs the "按 Chat / Responses / Anthropic 保存" quick
   // actions shown when detection fails: the choice is applied to the draft and
   // saved in one step, so a failed probe never strands the user.
@@ -2190,12 +2309,14 @@ export default function ChimeraApp({
                 provider,
                 editorAppId,
                 draft.original.id,
+                { expectedInUse: editorInUse },
               );
             } else {
               await providersApi.update(
                 provider,
                 editorAppId,
                 draft.original.id,
+                { expectedInUse: editorInUse },
               );
             }
           } else if (activate) {
@@ -2203,6 +2324,7 @@ export default function ChimeraApp({
           } else {
             await providersApi.add(provider, editorAppId, false);
           }
+          invalidateProviderRouting(queryClient, editorAppId);
           window.dispatchEvent(
             new CustomEvent("chimera-provider-mutated", {
               detail: { appId: editorAppId },
@@ -2215,6 +2337,7 @@ export default function ChimeraApp({
           );
           closeEditor();
         } catch (error) {
+          await refreshEditorSelection(error);
           setEditorSaveError(`保存失败，编辑内容已保留：${String(error)}`);
           toast.error("保存失败", { description: String(error) });
         }
@@ -2422,7 +2545,10 @@ export default function ChimeraApp({
               provider,
               editorAppId,
               draft.original.id,
-              { clearApiKey: codexApiKeyCleared(draft.original, draft.apiKey) },
+              {
+                clearApiKey: codexApiKeyCleared(draft.original, draft.apiKey),
+                expectedInUse: editorInUse,
+              },
             );
           } else {
             await providersApi.add(provider, editorAppId, false);
@@ -2431,6 +2557,7 @@ export default function ChimeraApp({
           void queryClient?.invalidateQueries({
             queryKey: ["provider-balance"],
           });
+          invalidateProviderRouting(queryClient, editorAppId);
           window.dispatchEvent(
             new CustomEvent("chimera-provider-mutated", {
               detail: { appId: editorAppId },
@@ -2454,6 +2581,7 @@ export default function ChimeraApp({
             {
               clearApiKey: codexApiKeyCleared(draft.original, draft.apiKey),
               commonConfigSnippet: commonConfigDraft,
+              expectedInUse: editorInUse,
             },
           );
         } else {
@@ -2465,7 +2593,11 @@ export default function ChimeraApp({
           );
         }
         providerCommitted = true;
-        if (editorAppId === "codex") setCodexRestartRequired(true);
+        setEditorInUse(true);
+        invalidateProviderRouting(queryClient, editorAppId);
+        const revision = ++codexConfigRevision.current;
+        setPendingModelReload(null);
+        setCodexRestartRequired(true);
         // A later failure must retry an update, not add the same route again.
         const savedDraft = { ...draft, original: provider };
         editorRef.current = savedDraft;
@@ -2511,7 +2643,8 @@ export default function ChimeraApp({
           }),
         );
         closeEditor();
-        setPendingModelReload(draft.model.trim());
+        if (revision === codexConfigRevision.current)
+          setPendingModelReload(draft.model.trim());
         const writtenSummary = automaticFetchFailed
           ? "供应商未返回模型列表，已确保默认模型可用。"
           : `已写入 ${catalogModels.length} 个模型，重启 Codex 后生效。`;
@@ -2543,6 +2676,7 @@ export default function ChimeraApp({
             description: `编辑内容已保留，可重试保存。${String(error)}`,
           });
         } else {
+          await refreshEditorSelection(error);
           setEditorSaveError(`保存失败，编辑内容已保留：${String(error)}`);
           toast.error("保存失败", { description: String(error) });
         }
@@ -3250,11 +3384,18 @@ export default function ChimeraApp({
               <button
                 type="button"
                 onClick={() => void runTitlebarUpdateCheck()}
-                title={`发现新版本 ${titlebarUpdateInfo?.availableVersion ?? ""}，点击更新`}
+                disabled={titlebarInstalling || _titlebarChecking}
+                title={`发现新版本 ${titlebarUpdateInfo?.availableVersion ?? ""}，${titlebarDelivery === "portable" ? "前往发布页手动下载" : titlebarDelivery === "unknown" ? "重新检查安装方式" : "点击更新"}`}
                 className="v3-update-chip"
               >
                 <Download size={13} aria-hidden="true" />
-                <span>更新</span>
+                <span>
+                  {titlebarDelivery === "portable"
+                    ? "手动下载"
+                    : titlebarDelivery === "unknown"
+                      ? "重新检查"
+                      : "更新"}
+                </span>
               </button>
             )}
             {!isMac() && <WindowControls onBeforeClose={guardWindowClose} />}
@@ -3299,9 +3440,11 @@ export default function ChimeraApp({
                   <span className="v3-tool-switch-name" title={currentToolName}>
                     {currentToolName}
                   </span>
-                  <span className="v5-tool-selected" aria-hidden="true">
-                    活跃
-                  </span>
+                  {currentToolKey !== "claude-desktop" && (
+                    <span className="v5-tool-selected" aria-hidden="true">
+                      活跃
+                    </span>
+                  )}
                 </span>
                 <ChevronsUpDown size={14} aria-hidden="true" />
               </button>
@@ -3537,9 +3680,9 @@ export default function ChimeraApp({
                 loading={loading}
                 codexProcess={codexProcess}
                 rendererUnlock={rendererUnlock}
-                launchingCodex={launchingCodex}
+                codexLaunchPhase={codexLaunchPhase}
                 restartRequired={codexRestartRequired}
-                onOpenCodex={openCodex}
+                onOpenCodex={() => openCodex(false)}
                 onSwitch={switchProvider}
                 externalSwitchingId={switchingLineId}
                 externalUndoReceipt={
@@ -3952,38 +4095,14 @@ export default function ChimeraApp({
           }}
         />
       )}
-      {pendingModelReload && (
+      {pendingModelReload && !codexLaunchPhase && (
         <ConfirmModelReload
           model={pendingModelReload}
           onCancel={() => {
             setPendingModelReload(null);
             toast.info("请稍后彻底退出并重新打开 Codex");
           }}
-          onConfirm={async () => {
-            try {
-              const result = await invoke<CodexLaunchResult>(
-                "restart_codex_for_model_catalog",
-                { confirm: true },
-              );
-              await loadCodexProcess();
-              await refreshRendererUnlock();
-              setPendingModelReload(null);
-              setCodexRestartRequired(false);
-              toast.success("Codex 已重新加载模型列表");
-              notifyLaunchFollowUps(result);
-              if (result.modelUnlockError) {
-                toast.warning("模型目录已保存；桌面端模型选择器增强未连接", {
-                  description: result.modelUnlockError,
-                });
-              }
-            } catch (error) {
-              // Stays until dismissed: the reason is needed to fix it.
-              toast.error("无法自动重启 Codex", {
-                description: `${String(error)}。请彻底退出并重新打开 Codex。`,
-                duration: Infinity,
-              });
-            }
-          }}
+          onConfirm={() => void openCodex(true)}
         />
       )}
       {pendingSkinAction && (
@@ -4123,7 +4242,7 @@ export function NewProvidersView({
   loading,
   codexProcess,
   rendererUnlock,
-  launchingCodex,
+  codexLaunchPhase,
   restartRequired,
   onOpenCodex,
   onSwitch,
@@ -4145,7 +4264,7 @@ export function NewProvidersView({
   loading: boolean;
   codexProcess: CodexProcessStatus | null;
   rendererUnlock?: CodexRendererUnlockProbe | null;
-  launchingCodex: boolean;
+  codexLaunchPhase: CodexLaunchPhase | null;
   restartRequired: boolean;
   onOpenCodex: () => Promise<void>;
   onSwitch: (id: string) => Promise<boolean | void>;
@@ -4171,6 +4290,9 @@ export function NewProvidersView({
   const {
     hasUpdate,
     updateInfo,
+    delivery,
+    checkUpdate,
+    isChecking,
     isDismissed,
     dismissUpdate,
     stagedVersion,
@@ -4351,6 +4473,8 @@ export function NewProvidersView({
     codexProcess?.running === true &&
     rendererUnlock != null &&
     rendererUnlock.attachable === false;
+  const launchProgress =
+    codexLaunchPhase && codexLaunchLabels[codexLaunchPhase];
   const codexStatusLabel =
     codexProcess === null
       ? "正在检测 Codex"
@@ -4374,8 +4498,8 @@ export function NewProvidersView({
   // show "正在检测…" forever; the sample mirrors a running CLI instead.
   const codexButtonLabel = designPreview
     ? "启动 Codex"
-    : launchingCodex
-      ? "正在启动…"
+    : launchProgress
+      ? launchProgress.button
       : codexProcess === null
         ? "正在检测…"
         : codexProcess?.supported === false
@@ -4404,21 +4528,25 @@ export function NewProvidersView({
           <div className="route-update-banner-copy">
             <b>Chimera++ {updateInfo.availableVersion} 可用</b>
             <small>
-              {isInstalling
-                ? downloadProgress?.phase === "preparing"
-                  ? "正在准备安装，完成后应用将自动重启。"
-                  : isStaging
-                    ? "正在完成后台下载，完成后自动安装并重启。"
-                    : progressPercent(downloadProgress) !== null
-                      ? `正在下载 ${progressPercent(downloadProgress)}%，完成后将自动安装并重启。`
-                      : downloadProgress?.phase === "transfer"
-                        ? "正在下载更新包，完成后将自动安装并重启。"
-                        : "正在准备更新，完成后将自动安装并重启。"
-                : isStaging
-                  ? "正在后台下载更新包，可在设置中查看进度。"
-                  : stagedVersion === updateInfo.availableVersion
-                    ? "安装包已下载并通过验证，点击即可安装并重启。"
-                    : "发现新版本，下载并验证后安装。"}
+              {delivery === "portable"
+                ? "便携版不自动安装，请到发布页手动下载更新。"
+                : delivery === "unknown"
+                  ? "无法识别安装方式，已暂停下载，请重新检查。"
+                  : isInstalling
+                    ? downloadProgress?.phase === "preparing"
+                      ? "正在准备安装，完成后应用将自动重启。"
+                      : isStaging
+                        ? "正在完成后台下载，完成后自动安装并重启。"
+                        : progressPercent(downloadProgress) !== null
+                          ? `正在下载 ${progressPercent(downloadProgress)}%，完成后将自动安装并重启。`
+                          : downloadProgress?.phase === "transfer"
+                            ? "正在下载更新包，完成后将自动安装并重启。"
+                            : "正在准备更新，完成后将自动安装并重启。"
+                    : isStaging
+                      ? "正在后台下载更新包，可在设置中查看进度。"
+                      : stagedVersion === updateInfo.availableVersion
+                        ? "安装包已下载并通过验证，点击即可安装并重启。"
+                        : "发现新版本，下载并验证后安装。"}
             </small>
           </div>
           <div className="route-update-banner-actions">
@@ -4432,20 +4560,28 @@ export function NewProvidersView({
             <button
               type="button"
               className="primary"
-              disabled={isInstalling}
+              disabled={isInstalling || isChecking}
               onClick={() =>
-                void installUpdate().catch((reason) =>
+                void (
+                  delivery === "unknown" ? checkUpdate() : installUpdate()
+                ).catch((reason) =>
                   toast.error("应用更新失败", {
                     description: String(reason),
                   }),
                 )
               }
             >
-              {isInstalling
-                ? "正在更新…"
-                : stagedVersion === updateInfo.availableVersion
-                  ? "安装并重启"
-                  : "下载并安装"}
+              {delivery === "portable"
+                ? isInstalling
+                  ? "正在打开…"
+                  : "手动下载"
+                : delivery === "unknown"
+                  ? "重新检查"
+                  : isInstalling
+                    ? "正在更新…"
+                    : stagedVersion === updateInfo.availableVersion
+                      ? "安装并重启"
+                      : "下载并安装"}
             </button>
           </div>
         </div>
@@ -4481,24 +4617,28 @@ export function NewProvidersView({
           currentProvider={current}
           designSample={designPreview ? DESIGN_STATION : undefined}
           runtimeLabel={
-            designPreview ? "设计预览 · 未检测本机" : codexStatusLabel
+            designPreview
+              ? "设计预览 · 未检测本机"
+              : (launchProgress?.status ?? codexStatusLabel)
           }
           runtimeHint={
-            restartRequired && codexProcess?.running
-              ? "线路配置已保存，当前 Codex 窗口可能仍显示上一条线路的模型。请完整重启后使用。"
-              : rendererUnlockPending
-                ? "暂时无法确认模型列表解锁状态，正在重新检测。"
-                : rendererUnlock?.attachable &&
-                    rendererUnlock.injected === false
-                  ? rendererUnlock.error ||
-                    "调试连接可用，模型解锁未确认/未安装。"
-                  : undefined
+            launchProgress
+              ? "后台检查期间可以继续使用其他功能，无需重复启动。"
+              : restartRequired && codexProcess?.running
+                ? "线路配置已保存，当前 Codex 窗口可能仍显示上一条线路的模型。请完整重启后使用。"
+                : rendererUnlockPending
+                  ? "暂时无法确认模型列表解锁状态，正在重新检测。"
+                  : rendererUnlock?.attachable &&
+                      rendererUnlock.injected === false
+                    ? rendererUnlock.error ||
+                      "调试连接可用，模型解锁未确认/未安装。"
+                    : undefined
           }
           onOpenCodex={() => void onOpenCodex()}
           openCodexLabel={codexButtonLabel}
           openCodexDisabled={
             designPreview ||
-            launchingCodex ||
+            Boolean(launchProgress) ||
             codexProcess === null ||
             !codexProcess.supported ||
             !codexProcess.installed
@@ -4522,7 +4662,10 @@ export function NewProvidersView({
           }
           undoReceipt={undoReceipt}
           onRestartCodex={
-            !designPreview && codexProcess?.running && restartRequired
+            !designPreview &&
+            !launchProgress &&
+            codexProcess?.running &&
+            restartRequired
               ? () => void onOpenCodex()
               : undefined
           }
@@ -6621,13 +6764,8 @@ function ConfirmModelReload({
 }: {
   model: string;
   onCancel: () => void;
-  onConfirm: () => Promise<void>;
+  onConfirm: () => void;
 }) {
-  // Closing and relaunching Codex takes tens of seconds. Without an in-flight
-  // guard a second click started a second restart, which then collided with
-  // the first one's runtime lock and surfaced as "another Chimera++ operation
-  // is in progress" even though only one window was open.
-  const [restarting, setRestarting] = useState(false);
   return (
     <AlertConfirmDialog
       titleId="model-reload-title"
@@ -6635,22 +6773,10 @@ function ConfirmModelReload({
       title="重新加载模型列表？"
       description={`默认模型“${model}”已写入。Codex 只在启动时读取模型目录，当前窗口可能仍显示上一条线路的模型。完整重启会中断正在进行的任务，请确认后继续。`}
       cancelLabel="稍后重启"
-      confirmLabel={
-        restarting ? (
-          <>
-            <LoaderCircle className="spin" size={15} /> 正在重启 Codex…
-          </>
-        ) : (
-          "立即重启 Codex"
-        )
-      }
+      confirmLabel="立即重启 Codex"
       confirmTone="primary"
-      busy={restarting}
       onCancel={onCancel}
-      onConfirm={() => {
-        setRestarting(true);
-        void onConfirm().finally(() => setRestarting(false));
-      }}
+      onConfirm={onConfirm}
     />
   );
 }

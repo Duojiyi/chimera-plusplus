@@ -41,6 +41,7 @@ pub struct RequestContext {
     pub provider: Provider,
     /// 完整的 Provider 列表（用于故障转移）
     providers: Vec<Provider>,
+    codex_failover_models: Option<super::providers::CodexFailoverModels>,
     /// 请求开始时的"当前供应商"（用于判断是否需要同步 UI/托盘）
     ///
     /// 这里使用本地 settings 的设备级 current provider。
@@ -137,9 +138,13 @@ impl RequestContext {
 
         // 使用共享的 ProviderRouter 选择 Provider（熔断器状态跨请求保持）
         // 注意：只在这里调用一次，结果传递给 forwarder，避免重复消耗 HalfOpen 名额
-        let providers = state
+        let (providers, codex_failover_models) = state
             .provider_router
-            .select_providers(app_type_str)
+            .select_for_request(
+                app_type_str,
+                app_config.auto_failover_enabled,
+                &current_provider_id,
+            )
             .await
             .map_err(|e| match e {
                 crate::error::AppError::AllProvidersCircuitOpen => {
@@ -168,6 +173,7 @@ impl RequestContext {
             app_config,
             provider,
             providers,
+            codex_failover_models,
             current_provider_id,
             route_revision,
             request_model,
@@ -255,7 +261,10 @@ impl RequestContext {
             self.copilot_optimizer_config.clone(),
             max_retries,
         )
-        .failover_chain(self.app_config.auto_failover_enabled)
+        .failover_chain(
+            self.app_config.auto_failover_enabled,
+            self.codex_failover_models.clone(),
+        )
         .route_revision(self.route_revision)
     }
 
@@ -390,6 +399,7 @@ pub(crate) mod tests {
             app_config: db.get_proxy_config_for_app(app_type_str).await.unwrap(),
             provider: provider("usage-provider"),
             providers: vec![provider("usage-provider")],
+            codex_failover_models: None,
             current_provider_id: "usage-provider".to_string(),
             route_revision: 0,
             request_model: "req-model".to_string(),

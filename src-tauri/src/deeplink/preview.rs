@@ -303,8 +303,7 @@ fn preview_prompt(request: &DeepLinkImportRequest) -> Result<DeepLinkImportPrevi
         .content
         .as_deref()
         .ok_or_else(|| AppError::InvalidInput("Missing 'content' field for prompt".to_string()))?;
-    let content = String::from_utf8(decode_base64_param("content", content_b64)?)
-        .map_err(|e| AppError::InvalidInput(format!("Invalid UTF-8 in content: {e}")))?;
+    let content = super::prompt::decode_prompt_content(&app_type, content_b64)?;
     Ok(DeepLinkImportPreview {
         target_paths: vec![absolute(crate::prompt_files::prompt_file_path(&app_type)?)],
         // Prompts always import disabled (see `import_prompt_from_deeplink`).

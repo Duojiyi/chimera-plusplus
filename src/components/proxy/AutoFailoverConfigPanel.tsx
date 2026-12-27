@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,6 +7,24 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Save, Loader2, Info } from "lucide-react";
 import { toast } from "sonner";
 import { useAppProxyConfig, useUpdateAppProxyConfig } from "@/lib/query/proxy";
+
+import type { AppProxyConfig } from "@/types/proxy";
+
+function editableFields(config: AppProxyConfig) {
+  return {
+    maxRetries: String(config.maxRetries),
+    streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
+    streamingIdleTimeout: String(config.streamingIdleTimeout),
+    nonStreamingTimeout: String(config.nonStreamingTimeout),
+    circuitFailureThreshold: String(config.circuitFailureThreshold),
+    circuitSuccessThreshold: String(config.circuitSuccessThreshold),
+    circuitTimeoutSeconds: String(config.circuitTimeoutSeconds),
+    circuitErrorRateThreshold: String(
+      Math.round(config.circuitErrorRateThreshold * 100),
+    ),
+    circuitMinRequests: String(config.circuitMinRequests),
+  };
+}
 
 export interface AutoFailoverConfigPanelProps {
   appType: string;
@@ -18,44 +36,39 @@ export function AutoFailoverConfigPanel({
   disabled = false,
 }: AutoFailoverConfigPanelProps) {
   const { t } = useTranslation();
-  const { data: config, isLoading, error } = useAppProxyConfig(appType);
+  const query = useAppProxyConfig(appType);
   const updateConfig = useUpdateAppProxyConfig();
-
-  // 使用字符串状态以支持完全清空数字输入框
-  const [formData, setFormData] = useState({
-    autoFailoverEnabled: false,
-    maxRetries: "3",
-    streamingFirstByteTimeout: "60",
-    streamingIdleTimeout: "120",
-    nonStreamingTimeout: "600",
-    circuitFailureThreshold: "5",
-    circuitSuccessThreshold: "2",
-    circuitTimeoutSeconds: "60",
-    circuitErrorRateThreshold: "50", // 存储百分比值
-    circuitMinRequests: "10",
-  });
-
-  useEffect(() => {
-    if (config) {
-      setFormData({
-        autoFailoverEnabled: config.autoFailoverEnabled,
-        maxRetries: String(config.maxRetries),
-        streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
-        streamingIdleTimeout: String(config.streamingIdleTimeout),
-        nonStreamingTimeout: String(config.nonStreamingTimeout),
-        circuitFailureThreshold: String(config.circuitFailureThreshold),
-        circuitSuccessThreshold: String(config.circuitSuccessThreshold),
-        circuitTimeoutSeconds: String(config.circuitTimeoutSeconds),
-        circuitErrorRateThreshold: String(
-          Math.round(config.circuitErrorRateThreshold * 100),
-        ),
-        circuitMinRequests: String(config.circuitMinRequests),
-      });
-    }
-  }, [config]);
-
-  const handleSave = async () => {
-    if (!config) return;
+  // A queue toggle also refreshes this query. Keep only fields actually
+  // edited by the user so refreshes neither drop nor re-save stale values.
+  const [edits, setEdits] = useState<
+    Partial<ReturnType<typeof editableFields>>
+  >({});
+  const config = query.data;
+  if (query.isLoading) {
+    return (
+      <div className="flex items-center justify-center p-4">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+  if (query.isError || !config) {
+    return (
+      <Alert variant="destructive">
+        <AlertDescription>
+          {String(query.error ?? t("common.unknown"))}{" "}
+          <button type="button" onClick={() => void query.refetch()}>
+            {t("common.refresh")}
+          </button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  const formData = { ...editableFields(config), ...edits };
+  const setField = (name: keyof typeof formData, value: string) =>
+    setEdits((previous) => ({ ...previous, [name]: value }));
+  const isDisabled = disabled || updateConfig.isPending;
+  const handleReset = () => setEdits({});
+  const handleSave = () => {
     // 解析数字，返回 NaN 表示无效输入
     const parseNum = (val: string) => {
       const trimmed = val.trim();
@@ -158,70 +171,23 @@ export function AutoFailoverConfigPanel({
       return;
     }
 
-    try {
-      await updateConfig.mutateAsync({
+    // The mutation hook owns the success/error notifications. On failure
+    // the draft must remain available for editing or an explicit reset.
+    updateConfig.mutate(
+      {
         appType,
         enabled: config.enabled,
-        autoFailoverEnabled: formData.autoFailoverEnabled,
-        maxRetries: raw.maxRetries,
-        streamingFirstByteTimeout: raw.streamingFirstByteTimeout,
-        streamingIdleTimeout: raw.streamingIdleTimeout,
-        nonStreamingTimeout: raw.nonStreamingTimeout,
-        circuitFailureThreshold: raw.circuitFailureThreshold,
-        circuitSuccessThreshold: raw.circuitSuccessThreshold,
-        circuitTimeoutSeconds: raw.circuitTimeoutSeconds,
-        circuitErrorRateThreshold: raw.circuitErrorRateThreshold / 100,
-        circuitMinRequests: raw.circuitMinRequests,
-      });
-      toast.success(
-        t("proxy.autoFailover.configSaved", "自动故障转移配置已保存"),
-        { closeButton: true },
-      );
-    } catch (e) {
-      toast.error(
-        t("proxy.autoFailover.configSaveFailed", "保存失败") + ": " + String(e),
-      );
-    }
-  };
-
-  const handleReset = () => {
-    if (config) {
-      setFormData({
         autoFailoverEnabled: config.autoFailoverEnabled,
-        maxRetries: String(config.maxRetries),
-        streamingFirstByteTimeout: String(config.streamingFirstByteTimeout),
-        streamingIdleTimeout: String(config.streamingIdleTimeout),
-        nonStreamingTimeout: String(config.nonStreamingTimeout),
-        circuitFailureThreshold: String(config.circuitFailureThreshold),
-        circuitSuccessThreshold: String(config.circuitSuccessThreshold),
-        circuitTimeoutSeconds: String(config.circuitTimeoutSeconds),
-        circuitErrorRateThreshold: String(
-          Math.round(config.circuitErrorRateThreshold * 100),
-        ),
-        circuitMinRequests: String(config.circuitMinRequests),
-      });
-    }
-  };
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center p-4">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
+        ...raw,
+        circuitErrorRateThreshold: raw.circuitErrorRateThreshold / 100,
+      },
+      { onSuccess: handleReset },
     );
-  }
-
-  const isDisabled = disabled || updateConfig.isPending;
+  };
 
   return (
     <div className="border-0 rounded-none shadow-none bg-transparent">
       <div className="space-y-4">
-        {error && (
-          <Alert variant="destructive">
-            <AlertDescription>{String(error)}</AlertDescription>
-          </Alert>
-        )}
-
         <Alert className="border-blue-500/40 bg-blue-500/10">
           <Info className="h-4 w-4" />
           <AlertDescription className="text-sm">
@@ -246,9 +212,7 @@ export function AutoFailoverConfigPanel({
                 min="0"
                 max="10"
                 value={formData.maxRetries}
-                onChange={(e) =>
-                  setFormData({ ...formData, maxRetries: e.target.value })
-                }
+                onChange={(e) => setField("maxRetries", e.target.value)}
                 disabled={isDisabled}
               />
               <p className="text-xs text-muted-foreground">
@@ -270,10 +234,7 @@ export function AutoFailoverConfigPanel({
                 max="20"
                 value={formData.circuitFailureThreshold}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    circuitFailureThreshold: e.target.value,
-                  })
+                  setField("circuitFailureThreshold", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -308,10 +269,7 @@ export function AutoFailoverConfigPanel({
                 max="120"
                 value={formData.streamingFirstByteTimeout}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    streamingFirstByteTimeout: e.target.value,
-                  })
+                  setField("streamingFirstByteTimeout", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -334,10 +292,7 @@ export function AutoFailoverConfigPanel({
                 max="600"
                 value={formData.streamingIdleTimeout}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    streamingIdleTimeout: e.target.value,
-                  })
+                  setField("streamingIdleTimeout", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -360,10 +315,7 @@ export function AutoFailoverConfigPanel({
                 max="1200"
                 value={formData.nonStreamingTimeout}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    nonStreamingTimeout: e.target.value,
-                  })
+                  setField("nonStreamingTimeout", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -395,10 +347,7 @@ export function AutoFailoverConfigPanel({
                 max="10"
                 value={formData.circuitSuccessThreshold}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    circuitSuccessThreshold: e.target.value,
-                  })
+                  setField("circuitSuccessThreshold", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -421,10 +370,7 @@ export function AutoFailoverConfigPanel({
                 max="300"
                 value={formData.circuitTimeoutSeconds}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    circuitTimeoutSeconds: e.target.value,
-                  })
+                  setField("circuitTimeoutSeconds", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -448,10 +394,7 @@ export function AutoFailoverConfigPanel({
                 step="5"
                 value={formData.circuitErrorRateThreshold}
                 onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    circuitErrorRateThreshold: e.target.value,
-                  })
+                  setField("circuitErrorRateThreshold", e.target.value)
                 }
                 disabled={isDisabled}
               />
@@ -473,12 +416,7 @@ export function AutoFailoverConfigPanel({
                 min="5"
                 max="100"
                 value={formData.circuitMinRequests}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    circuitMinRequests: e.target.value,
-                  })
-                }
+                onChange={(e) => setField("circuitMinRequests", e.target.value)}
                 disabled={isDisabled}
               />
               <p className="text-xs text-muted-foreground">

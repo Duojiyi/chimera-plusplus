@@ -192,6 +192,9 @@ fn normalize_gemini_base_path(path: &str) -> String {
         "/v1beta/openai/responses",
         "/v1/openai/responses",
         "/openai/responses",
+        // AI Studio compatibility base: strip before the generic /v1 suffix.
+        // Adapted from farion1231/cc-switch a91ff07b9 (MIT).
+        "/v1beta/openai/v1",
         "/v1beta/openai",
         "/v1/openai",
         "/openai",
@@ -292,6 +295,26 @@ mod tests {
         assert_eq!(
             url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+    }
+
+    #[test]
+    fn ai_studio_openai_v1_base_is_not_a_relay_prefix() {
+        let endpoint = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse";
+        for (origin, full) in [
+            ("https://generativelanguage.googleapis.com", true),
+            ("https://generativelanguage.googleapis.com", false),
+            ("https://proxy.example.com/google", false),
+        ] {
+            assert_eq!(
+                resolve_gemini_native_url(&format!("{origin}/v1beta/openai/v1/"), endpoint, full),
+                format!("{origin}{endpoint}")
+            );
+        }
+        let opaque = "https://proxy.example.com/google/v1beta/openai/v1";
+        assert_eq!(
+            resolve_gemini_native_url(opaque, endpoint, true),
+            format!("{opaque}?alt=sse")
         );
     }
 

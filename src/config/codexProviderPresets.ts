@@ -1563,10 +1563,10 @@ requires_openai_auth = false`,
     auth: generateThirdPartyAuth(""),
     config: generateThirdPartyConfig(
       "opencode_go",
-      "https://opencode.ai/zen/go/v1",
+      "https://opencode.ai/inference/go/openai/v1",
       "glm-5.2",
     ),
-    endpointCandidates: ["https://opencode.ai/zen/go/v1"],
+    endpointCandidates: ["https://opencode.ai/inference/go/openai/v1"],
     apiFormat: "openai_chat",
     modelCatalog: modelCatalog([
       { model: "glm-5.2", displayName: "GLM 5.2", contextWindow: 204800 },

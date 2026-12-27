@@ -34,6 +34,7 @@ vi.mock("@/lib/updater", () => ({
 vi.mock("@/lib/api/settings", () => ({
   settingsApi: {
     isPortable: vi.fn().mockResolvedValue(false),
+    openExternal: vi.fn().mockResolvedValue(undefined),
     installUpdateAndRestart: vi.fn().mockResolvedValue(true),
     stageUpdateDownload: vi.fn().mockResolvedValue("2.0.0"),
     takeUnfinishedUpdate: takeUnfinishedUpdateMock,
@@ -56,6 +57,10 @@ describe("UpdateProvider periodic checks", () => {
     checkForUpdateMock.mockResolvedValue({ status: "up-to-date" });
     takeUnfinishedUpdateMock.mockResolvedValue(null);
     warningMock.mockClear();
+    vi.mocked(settingsApi.isPortable).mockReset().mockResolvedValue(false);
+    vi.mocked(settingsApi.stageUpdateDownload).mockClear();
+    vi.mocked(settingsApi.installUpdateAndRestart).mockClear();
+    vi.mocked(settingsApi.openExternal).mockClear();
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "visible",
@@ -65,6 +70,71 @@ describe("UpdateProvider periodic checks", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("offers a portable download without staging an installer, even while detection is pending", async () => {
+    let release!: (value: boolean) => void;
+    vi.mocked(settingsApi.isPortable)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      )
+      .mockResolvedValue(true);
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.0" },
+    });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    let task!: Promise<boolean>;
+    await act(async () => {
+      task = update.checkUpdate();
+    });
+    expect(settingsApi.stageUpdateDownload).not.toHaveBeenCalled();
+    await act(async () => {
+      release(true);
+      await task;
+    });
+    expect(update.delivery).toBe("portable");
+    expect(update.isStaging).toBe(false);
+    await act(async () => {
+      await expect(update.installUpdate()).resolves.toBe("opened_releases");
+    });
+    expect(settingsApi.openExternal).toHaveBeenCalledOnce();
+    expect(settingsApi.installUpdateAndRestart).not.toHaveBeenCalled();
+    expect(settingsApi.stageUpdateDownload).not.toHaveBeenCalled();
+  });
+
+  it("does not treat an unreadable portable marker as an installed copy", async () => {
+    vi.mocked(settingsApi.isPortable).mockRejectedValueOnce(
+      new Error("private-path"),
+    );
+    checkForUpdateMock.mockResolvedValue({
+      status: "available",
+      info: { availableVersion: "3.0.0" },
+    });
+    render(
+      <UpdateProvider>
+        <UpdateProbe />
+      </UpdateProvider>,
+    );
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(update.hasUpdate).toBe(true);
+    expect(update.delivery).toBe("unknown");
+    expect(update.errorOperation).toBe("mode");
+    expect(update.error).not.toContain("private-path");
+    expect(settingsApi.stageUpdateDownload).not.toHaveBeenCalled();
+    await act(async () => {
+      await update.checkUpdate();
+    });
+    expect(update.delivery).toBe("installer");
+    expect(settingsApi.stageUpdateDownload).toHaveBeenCalledTimes(1);
   });
 
   it("joins the pre-download, ignores unrelated/stale progress, and waits for verification", async () => {

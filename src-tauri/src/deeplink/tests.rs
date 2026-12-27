@@ -959,6 +959,34 @@ fn legacy_scheme_is_provider_only() {
 
 #[test]
 #[serial_test::serial]
+fn mcode_prompt_preview_and_import_reject_the_same_oversized_body() {
+    let _home = TestHomeGuard::new();
+    let mut request = parse_deeplink_url(
+        "chimera://v1/import?resource=prompt&app=mcode&name=Example&content=YWJj",
+    )
+    .unwrap();
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    request.content = Some(BASE64_STANDARD.encode("中".repeat(10_923)));
+    let preview_error = super::preview_deeplink_import(&request).err().unwrap();
+    let import_error = import_prompt_from_deeplink(&state, request).unwrap_err();
+    for error in [&preview_error, &import_error] {
+        assert!(
+            matches!(
+                error,
+                crate::error::AppError::Localized {
+                    key: "prompt.body.mcode_too_large",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(preview_error.to_string(), import_error.to_string());
+    assert!(state.db.get_prompts("mcode").unwrap().is_empty());
+}
+
+#[test]
+#[serial_test::serial]
 fn prompt_deeplink_imports_disabled_and_leaves_live_file_alone() {
     let _test_home = TestHomeGuard::new();
     let live = crate::prompt_files::prompt_file_path(&AppType::Codex).expect("prompt path");

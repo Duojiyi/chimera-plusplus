@@ -7,6 +7,7 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::circuit_breaker::{AllowResult, CircuitBreaker, CircuitBreakerConfig};
+use crate::proxy::providers::CodexFailoverModels;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -88,10 +89,6 @@ impl ProviderRouter {
     /// - 故障转移关闭时：仅返回当前供应商
     /// - 故障转移开启时：仅使用故障转移队列，按队列顺序依次尝试（P1 → P2 → ...）
     pub async fn select_providers(&self, app_type: &str) -> Result<Vec<Provider>, AppError> {
-        let mut result = Vec::new();
-        let mut total_providers = 0usize;
-        let mut circuit_open_count = 0usize;
-
         // 检查该应用的自动故障转移开关是否开启（从 proxy_config 表读取）
         let auto_failover_enabled = match self.db.get_proxy_config_for_app(app_type).await {
             Ok(config) => config.auto_failover_enabled,
@@ -101,6 +98,24 @@ impl ProviderRouter {
             }
         };
 
+        Ok(self
+            .select_for_request(app_type, auto_failover_enabled, "")
+            .await?
+            .0)
+    }
+
+    /// Use the request's own failover flag and take the model policy and
+    /// eligible providers from the same ordered queue, without a second read.
+    pub(crate) async fn select_for_request(
+        &self,
+        app_type: &str,
+        auto_failover_enabled: bool,
+        active_id: &str,
+    ) -> Result<(Vec<Provider>, Option<CodexFailoverModels>), AppError> {
+        let mut result = Vec::new();
+        let mut models = None;
+        let mut total_providers = 0usize;
+        let mut circuit_open_count = 0usize;
         if auto_failover_enabled {
             // 故障转移开启：仅按队列顺序依次尝试（P1 → P2 → ...）
             let all_providers = self.db.get_all_providers(app_type)?;
@@ -113,6 +128,11 @@ impl ProviderRouter {
                 .map(|item| item.provider_id)
                 .collect();
 
+            if app_type == "codex" {
+                models = ordered_ids
+                    .first()
+                    .map(|primary| CodexFailoverModels::new(primary, all_providers.get(active_id)));
+            }
             total_providers = ordered_ids.len();
 
             for provider_id in ordered_ids {
@@ -131,14 +151,12 @@ impl ProviderRouter {
             }
         } else {
             // 故障转移关闭：仅使用当前供应商，跳过熔断器检查
-            let current_id = AppType::from_str(app_type)
-                .ok()
-                .and_then(|app_enum| {
-                    crate::settings::get_effective_current_provider(&self.db, &app_enum)
-                        .ok()
-                        .flatten()
-                })
-                .or_else(|| self.db.get_current_provider(app_type).ok().flatten());
+            // A directory change can intentionally leave this machine with
+            // no selection. The effective lookup already considers DB defaults.
+            let current_id = match AppType::from_str(app_type) {
+                Ok(app) => crate::settings::get_effective_current_provider(&self.db, &app)?,
+                Err(_) => self.db.get_current_provider(app_type)?,
+            };
 
             if let Some(current_id) = current_id {
                 if let Some(current) = self.db.get_provider_by_id(&current_id, app_type)? {
@@ -158,7 +176,7 @@ impl ProviderRouter {
             }
         }
 
-        Ok(result)
+        Ok((result, models))
     }
 
     /// 请求执行前获取熔断器“放行许可”
@@ -393,6 +411,9 @@ mod tests {
                 Some(value) => env::set_var("CC_SWITCH_TEST_HOME", value),
                 None => env::remove_var("CC_SWITCH_TEST_HOME"),
             }
+            // A scoped directory can deliberately suppress DB fallback;
+            // do not leave the next test with that temporary settings cache.
+            crate::settings::reload_settings().expect("restore settings after router test");
         }
     }
 
@@ -428,6 +449,89 @@ mod tests {
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, "a");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn manual_routing_does_not_revive_a_detached_directory_selection() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let provider =
+            Provider::with_id("previous".into(), "Old directory".into(), json!({}), None);
+        db.save_provider("codex", &provider).unwrap();
+        db.set_current_provider("codex", &provider.id).unwrap();
+        let router = ProviderRouter::new(db.clone());
+        assert_eq!(
+            router.select_providers("codex").await.unwrap()[0].id,
+            provider.id
+        );
+        crate::settings::mutate_settings(|s| {
+            crate::settings::detach_directory_selection(s, &AppType::Codex)
+        })
+        .unwrap();
+        let detached = router.select_providers("codex").await;
+        assert!(matches!(detached, Err(AppError::NoProvidersConfigured)));
+        assert_eq!(
+            db.get_current_provider("codex").unwrap().as_deref(),
+            Some("previous")
+        );
+        crate::settings::set_current_provider(&AppType::Codex, Some(&provider.id)).unwrap();
+        assert_eq!(
+            router.select_providers("codex").await.unwrap()[0].id,
+            provider.id
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_failover_keeps_primary_identity_when_the_breaker_is_open() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().unwrap());
+        for (index, id) in ["main", "backup"].into_iter().enumerate() {
+            let mut provider = Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({"model":format!("{id}-model")}),
+                None,
+            );
+            provider.sort_index = Some(index);
+            db.save_provider("codex", &provider).unwrap();
+            db.add_to_failover_queue("codex", id).unwrap();
+        }
+        db.set_current_provider("codex", "main").unwrap();
+        let mut config = db.get_proxy_config_for_app("codex").await.unwrap();
+        config.circuit_failure_threshold = 1;
+        config.circuit_timeout_seconds = 60;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        let router = ProviderRouter::new(db);
+        router
+            .record_result("main", "codex", false, false, None)
+            .await
+            .unwrap();
+        let (lines, policy) = router
+            .select_for_request("codex", true, "main")
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].id, "backup");
+        let mut body = json!({"model":"main-model"});
+        assert!(policy.unwrap().apply(&lines[0], &mut body));
+        assert_eq!(body["model"], "backup-model");
+
+        let (manual, policy) = router
+            .select_for_request("codex", false, "main")
+            .await
+            .unwrap();
+        assert!(policy.is_none());
+        assert_eq!(manual[0].id, "main");
+        router.reset_provider_breaker("main", "codex").await;
+        let (recovered, policy) = router
+            .select_for_request("codex", true, "backup")
+            .await
+            .unwrap();
+        assert_eq!(recovered[0].id, "main");
+        assert!(policy.unwrap().apply(&recovered[0], &mut body));
+        assert_eq!(body["model"], "main-model");
     }
 
     #[tokio::test]

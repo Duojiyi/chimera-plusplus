@@ -255,7 +255,7 @@ export function ToolVisibilityPage({ native }: { native: boolean }) {
             })}
           </ul>
           <p className="tool-visibility-foot">
-            隐藏只影响侧栏是否显示，不会卸载或改动任何工具的数据。
+            隐藏后，工具不再显示在侧栏，启动时的接管恢复和导入后的配置同步也可能跳过该工具。不会卸载工具或删除配置。
           </p>
         </div>
         <aside className="tool-visibility-card tool-visibility-preview">

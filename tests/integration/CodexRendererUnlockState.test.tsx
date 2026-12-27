@@ -51,7 +51,7 @@ function renderView(props: {
         loading={false}
         codexProcess={props.codexProcess ?? null}
         rendererUnlock={props.rendererUnlock ?? null}
-        launchingCodex={false}
+        codexLaunchPhase={null}
         restartRequired={false}
         onOpenCodex={vi.fn().mockResolvedValue(undefined)}
         onSwitch={vi.fn().mockResolvedValue(undefined)}

@@ -120,6 +120,14 @@ describe("Codex Chat provider presets", () => {
     expect(preset?.promptCacheRouting).toBeUndefined();
   });
 
+  it("uses the Go inference endpoint for both Chat routing and endpoint selection", () => {
+    const go = codexProviderPresets.find((p) => p.name === "OpenCode Go");
+    const endpoint = "https://opencode.ai/inference/go/openai/v1";
+    expect(go?.apiFormat).toBe("openai_chat");
+    expect(extractCodexBaseUrl(go?.config)).toBe(endpoint);
+    expect(go?.endpointCandidates).toEqual([endpoint]);
+  });
+
   it("marks migrated Chat Completions presets for local routing", () => {
     for (const [name, expected] of expectedChatPresets) {
       const preset = codexProviderPresets.find((item) => item.name === name);

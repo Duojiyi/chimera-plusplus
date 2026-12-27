@@ -807,6 +807,11 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_config_dir: Option<String>,
 
+    // A directory chosen on this device cannot inherit a DB-only selection
+    // from the old home. A new explicit local selection still takes priority.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub directory_scoped_providers: std::collections::BTreeSet<String>,
+
     // ===== 当前供应商 ID（设备级）=====
     /// 当前 Claude 供应商 ID（本地存储，优先于数据库 is_current）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -931,6 +936,7 @@ impl Default for AppSettings {
             omp_config_dir: None,
             dsh_config_dir: None,
 
+            directory_scoped_providers: Default::default(),
             current_provider_claude: None,
             current_provider_claude_desktop: None,
             current_provider_codex: None,
@@ -1371,6 +1377,7 @@ pub fn get_settings_for_frontend() -> AppSettings {
         s3.secret_access_key.clear();
     }
     settings.webdav_backup = None;
+    settings.directory_scoped_providers.clear();
     settings
 }
 
@@ -1655,6 +1662,21 @@ pub fn unify_codex_session_history() -> bool {
 
 // ===== 当前供应商管理函数 =====
 
+/// Change the directory and detach the old selection in ONE local settings
+/// write. Never clear the database selection shared with other devices.
+pub(crate) fn detach_directory_selection(settings: &mut AppSettings, app: &AppType) {
+    match app {
+        AppType::Claude => settings.current_provider_claude = None,
+        AppType::Codex => settings.current_provider_codex = None,
+        AppType::Gemini => settings.current_provider_gemini = None,
+        AppType::GrokBuild => settings.current_provider_grokbuild = None,
+        _ => return,
+    }
+    settings
+        .directory_scoped_providers
+        .insert(app.as_str().into());
+}
+
 /// 获取指定应用类型的当前供应商 ID（从本地 settings 读取）
 ///
 /// 这是设备级别的设置，不随数据库同步。
@@ -1743,7 +1765,16 @@ pub fn get_effective_current_provider(
         let _ = set_current_provider(app_type, None);
     }
 
-    // Fallback 到数据库的 is_current
+    // Local ownership does not follow a directory override. In particular
+    // the first switch must not backfill a new file into the old provider.
+    if settings_store()
+        .read()
+        .map_err(|_| AppError::Message("无法核对本机配置目录归属".into()))?
+        .directory_scoped_providers
+        .contains(app_type.as_str())
+    {
+        return Ok(None);
+    }
     db.get_current_provider(app_type.as_str())
 }
 

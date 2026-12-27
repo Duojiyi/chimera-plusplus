@@ -72,6 +72,7 @@ pub use claude::{
     ClaudeAdapter,
 };
 pub use codex::CodexAdapter;
+pub(crate) use codex::CodexFailoverModels;
 pub use codex::{
     // 自动协议检测
     apply_codex_auto_detected_api_format,

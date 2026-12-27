@@ -233,10 +233,11 @@ fn responses_system_text(item: &Value) -> Vec<String> {
 }
 
 pub fn responses_request_to_anthropic(
-    body: Value,
+    mut body: Value,
     default_max_tokens: u64,
 ) -> Result<Value, ProxyError> {
     reject_codex_remote_compaction_items(&body)?;
+    super::codex::sync_configuration_effort(&mut body);
     let mut result = json!({});
     let tool_context = build_codex_tool_context_from_request(&body);
     let model = body

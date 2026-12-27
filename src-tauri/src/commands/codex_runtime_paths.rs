@@ -21,26 +21,16 @@ pub(crate) async fn lock_codex_data_change(
     ];
     let requested = requested.map(str::trim).filter(|value| !value.is_empty());
     if settings::get_settings().codex_config_dir.as_deref() != requested {
-        ensure_codex_data_unowned(state).await?;
+        ensure_codex_data_unowned(state)?;
     }
     Ok(guards)
 }
 
-async fn ensure_codex_data_unowned(state: &crate::store::AppState) -> Result<(), String> {
-    let enabled = state
+fn ensure_codex_data_unowned(state: &crate::store::AppState) -> Result<(), String> {
+    if state
         .db
-        .get_proxy_config_for_app("codex")
-        .await
+        .has_takeover_state("codex")
         .map_err(|e| format!("无法确认 Codex 代理状态：{e}"))?
-        .enabled;
-    let backed_up = state
-        .db
-        .get_live_backup("codex")
-        .await
-        .map_err(|e| format!("无法确认 Codex 代理备份：{e}"))?
-        .is_some();
-    if enabled
-        || backed_up
         || state
             .proxy_service
             .detect_takeover_in_live_config_for_app(&crate::app_config::AppType::Codex)
@@ -233,7 +223,10 @@ pub(super) fn save_paths(
     }
     settings::mutate_settings(|current| {
         current.codex_portable_root = program;
-        current.codex_config_dir = data;
+        if current.codex_config_dir != data {
+            settings::detach_directory_selection(current, &crate::app_config::AppType::Codex);
+            current.codex_config_dir = data;
+        }
     })
     .map_err(|e| e.to_string())
 }
@@ -248,7 +241,6 @@ mod tests {
         let state = crate::store::AppState::new(db.clone());
         db.save_live_backup("codex", "{}").await.unwrap();
         assert!(ensure_codex_data_unowned(&state)
-            .await
             .unwrap_err()
             .contains("备份"));
         db.delete_live_backup("codex").await.unwrap();
@@ -256,7 +248,6 @@ mod tests {
         config.enabled = true;
         db.update_proxy_config_for_app(config).await.unwrap();
         assert!(ensure_codex_data_unowned(&state)
-            .await
             .unwrap_err()
             .contains("接管"));
     }

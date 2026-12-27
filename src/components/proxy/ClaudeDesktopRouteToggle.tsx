@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { Loader2, Radio } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -9,11 +10,15 @@ import { cn } from "@/lib/utils";
 interface ClaudeDesktopRouteToggleProps {
   className?: string;
   disabled?: boolean;
+  required?: boolean;
+  onRunningChange?: (running: boolean) => void;
 }
 
 export function ClaudeDesktopRouteToggle({
   className,
   disabled = false,
+  required = false,
+  onRunningChange,
 }: ClaudeDesktopRouteToggleProps) {
   const { t } = useTranslation();
   const {
@@ -25,7 +30,11 @@ export function ClaudeDesktopRouteToggle({
     stopProxyServer,
     isStarting,
     isStoppingServer,
-  } = useProxyStatus();
+  } = useProxyStatus(required);
+
+  useEffect(() => {
+    if (!isLoading && status) onRunningChange?.(isRunning);
+  }, [isLoading, status, isRunning, onRunningChange]);
 
   const isBusy = isStarting || isStoppingServer;
   const otherTakeoverActive = Boolean(
@@ -46,6 +55,13 @@ export function ClaudeDesktopRouteToggle({
     try {
       if (checked) {
         await startProxyServer();
+        return;
+      }
+
+      if (required) {
+        toast.warning(
+          "当前 Claude Desktop 线路依赖本地路由。请先切回官方模式或直连线路。",
+        );
         return;
       }
 

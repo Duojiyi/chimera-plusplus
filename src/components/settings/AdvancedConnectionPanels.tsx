@@ -92,14 +92,18 @@ export function FailoverSettingsPanel() {
     queryFn: () => invoke<ProxyTakeoverStatus>("get_proxy_takeover_status"),
     retry: false,
   });
-  const disabled =
-    status.isError ||
-    takeover.isError ||
-    !status.data?.running ||
-    !takeover.data?.[app];
+  const reading = status.isFetching || takeover.isFetching;
+  const failed = status.isError || takeover.isError;
+  const tool = { codex: "Codex", claude: "Claude Code", gemini: "Gemini" }[app];
+  const readOnlyReason = !status.data?.running
+    ? "本地代理未运行"
+    : !takeover.data?.[app]
+      ? `${tool} 未使用本地代理`
+      : null;
+  const disabled = reading || failed || Boolean(readOnlyReason);
   return (
     <section aria-label="自动故障转移管理" className="space-y-3">
-      <p>请求失败时按队列换用下一条线路，可能产生额外费用。</p>
+      <p>自动切换线路可能产生额外费用。</p>
       <label>
         故障转移工具{" "}
         <select
@@ -113,6 +117,8 @@ export function FailoverSettingsPanel() {
         </select>
       </label>
       <button
+        type="button"
+        disabled={reading}
         onClick={() => {
           void status.refetch();
           void takeover.refetch();
@@ -120,21 +126,35 @@ export function FailoverSettingsPanel() {
       >
         刷新代理状态
       </button>
-      {disabled && (
-        <p role="status">
-          代理未运行、当前工具未接管或状态读取失败。队列修改已禁用；请在已有代理入口显式启用后刷新。
+      {reading ? (
+        <p role="status">正在读取代理状态…</p>
+      ) : failed ? (
+        <p role="alert">
+          无法读取代理状态。当前只读，请点击「刷新代理状态」重试。
         </p>
-      )}
+      ) : readOnlyReason ? (
+        <p role="status">
+          {readOnlyReason}。
+          {app === "codex"
+            ? "当前只读，直连线路无需开启。需要自动切换时，请在「线路」选择使用本地路由的第三方线路，再刷新代理状态。"
+            : `${tool} 的故障转移设置目前只读，仅使用本地代理时可编辑。`}
+        </p>
+      ) : null}
       <FailoverQueueManager
         key={`queue-${app}`}
         appType={app}
         disabled={disabled}
       />
-      <AutoFailoverConfigPanel
-        key={`config-${app}`}
-        appType={app}
-        disabled={disabled}
-      />
+      <details className="chimera-disclosure is-inline">
+        <summary>重试、超时与熔断参数</summary>
+        <div className="chimera-disclosure-body">
+          <AutoFailoverConfigPanel
+            key={`config-${app}`}
+            appType={app}
+            disabled={disabled}
+          />
+        </div>
+      </details>
     </section>
   );
 }

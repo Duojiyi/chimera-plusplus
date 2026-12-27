@@ -43,14 +43,21 @@ export async function promptCodexImportReview(t: TFunction): Promise<void> {
   let review: CodexImportReview | null;
   try {
     review = await settingsApi.getCodexImportReview();
-  } catch (error) {
-    console.error(
-      "[codexImportReview] Failed to read the import review",
-      error,
+  } catch {
+    toast.error(
+      t("settings.codexImportReview.readFailed", {
+        defaultValue:
+          "无法读取 Codex 审核状态，请在「备份与恢复 → 应用数据库」重试。",
+      }),
     );
     return;
   }
-  if (!review) return;
+  if (!review) {
+    window.dispatchEvent(new Event("chimera-codex-review-changed"));
+    return;
+  }
+  const { reviewId } = review;
+  let confirming = false;
 
   toast.warning(
     t("settings.codexImportReview.title", {
@@ -64,6 +71,7 @@ export async function promptCodexImportReview(t: TFunction): Promise<void> {
         }),
         ...describeCodexImportReview(review, t),
       ].join("\n"),
+      id: "codex-import-review",
       duration: Infinity,
       closeButton: true,
       // Keeps the review's line breaks and a one-line confirm button.
@@ -72,27 +80,37 @@ export async function promptCodexImportReview(t: TFunction): Promise<void> {
         label: t("settings.codexImportReview.confirm", {
           defaultValue: "确认并同步",
         }),
-        onClick: () => {
-          settingsApi
-            .confirmCodexImportSync()
-            .then(() =>
-              toast.success(
-                t("settings.codexImportReview.synced", {
-                  defaultValue: "Codex 配置已同步",
-                }),
-              ),
-            )
-            .catch((error: unknown) =>
-              toast.error(
-                t("settings.codexImportReview.syncFailed", {
-                  defaultValue: "Codex 同步失败：{{message}}",
-                  message:
-                    error instanceof Error
-                      ? error.message
-                      : String(error ?? ""),
-                }),
-              ),
+        onClick: async () => {
+          if (confirming) return;
+          confirming = true;
+          try {
+            await settingsApi.confirmCodexImportSync(reviewId);
+            toast.success(
+              t("settings.codexImportReview.synced", {
+                defaultValue: "Codex 配置已同步",
+              }),
             );
+          } catch (error) {
+            // Native errors can carry a local path or config contents. Display
+            // only a product message and retain the retry entry in Settings.
+            const message = String(error).includes("批次已变化")
+              ? t("settings.codexImportReview.changed", {
+                  defaultValue: "导入批次已变化，请重新审核当前批次。",
+                })
+              : t("settings.codexImportReview.retry", {
+                  defaultValue:
+                    "请检查当前线路并停止本地接管，在「备份与恢复 → 应用数据库」重新审核，无需重复恢复。",
+                });
+            toast.error(
+              t("settings.codexImportReview.syncFailed", {
+                defaultValue: "Codex 同步失败：{{message}}",
+                message,
+              }),
+            );
+          } finally {
+            confirming = false;
+            window.dispatchEvent(new Event("chimera-codex-review-changed"));
+          }
         },
       },
     },

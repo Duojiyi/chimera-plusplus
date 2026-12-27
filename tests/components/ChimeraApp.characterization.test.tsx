@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => {
     validateCommonConfigSnippet: vi.fn(),
     setCommonConfigSnippet: vi.fn(),
     toast: {
+      dismiss: vi.fn(),
       error: vi.fn(),
       success: vi.fn(),
       info: vi.fn(),
@@ -288,6 +289,7 @@ describe("Codex line save path", () => {
       app: "codex",
       originalId: "Alpha",
       clearApiKey: false,
+      expectedInUse: true,
     });
     expect(update.provider).toMatchObject({
       id: "Alpha",
@@ -333,18 +335,281 @@ describe("Codex line save path", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "立即重启 Codex" }),
     );
+    expect(dialog).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(
-        screen.queryByRole("alertdialog", { name: "重新加载模型列表？" }),
-      ).not.toBeInTheDocument(),
+      expect(mocks.toast.success).toHaveBeenCalledWith("Codex 已重启"),
     );
     expect(calls("restart_codex_for_model_catalog")).toEqual([
-      { confirm: true },
+      { confirm: true, launchId: expect.any(String) },
     ]);
-    expect(mocks.toast.success).toHaveBeenCalledWith(
-      "Codex 已重新加载模型列表",
+    expect(screen.getByRole("button", { name: "打开 Codex" })).toBeEnabled();
+  });
+
+  async function confirmReload(overrides: Record<string, Handler>) {
+    routeInvoke({
+      get_codex_process_status: () => runningProcess,
+      probe_codex_renderer_unlock: () => ({
+        attachable: true,
+        injected: true,
+        modelCount: 2,
+      }),
+      ...overrides,
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "切换到Beta" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "重新加载模型列表？",
+    });
+    const confirm = within(dialog).getByRole("button", {
+      name: "立即重启 Codex",
+    });
+    fireEvent.click(confirm);
+    return { dialog, confirm };
+  }
+
+  it("unblocks the page immediately and only accepts this launch's stable-window notice", async () => {
+    let finish!: (result: typeof restarted) => void;
+    const pending = new Promise<typeof restarted>((resolve) => {
+      finish = resolve;
+    });
+    const { dialog, confirm } = await confirmReload({
+      restart_codex_for_model_catalog: () => pending,
+    });
+    expect(dialog).not.toBeInTheDocument();
+    fireEvent.click(confirm);
+    const busy = screen.getByRole("button", { name: "正在重启…" });
+    expect(busy).toBeDisabled();
+    fireEvent.click(busy);
+    expect(calls("restart_codex_for_model_catalog")).toEqual([
+      { confirm: true, launchId: expect.any(String) },
+    ]);
+    expect(calls("open_codex_runtime")).toEqual([]);
+    const [request] = calls("restart_codex_for_model_catalog");
+    const ready = mocks.listen.mock.calls.find(
+      ([event]) => event === "codex-runtime-window-ready",
+    )![1];
+    // A focus poll can still see the old instance. Neither it nor an old
+    // completion may clear the active restart.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      ready({ payload: "a-different-launch" });
+    });
+    expect(screen.getByText("正在重启 Codex")).toBeVisible();
+    act(() => ready({ payload: request.launchId }));
+    expect(screen.getByText("Codex 已打开 · 正在检查模型列表")).toBeVisible();
+    expect(screen.getByRole("button", { name: "检查中…" })).toBeDisabled();
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+    await act(async () => finish(restarted));
+    expect(mocks.toast.success).toHaveBeenCalledWith("Codex 已重启");
+    act(() => ready({ payload: request.launchId }));
+    expect(screen.getByRole("button", { name: "打开 Codex" })).toBeEnabled();
+  });
+
+  it.each(["process", "renderer"])(
+    "does not hold a confirmed restart behind a stalled %s refresh",
+    async (blocked) => {
+      let launched = false;
+      let polls = 0;
+      let probes = 0;
+      const never = new Promise<never>(() => {});
+      const { dialog } = await confirmReload({
+        get_codex_process_status: () => {
+          if (launched) polls += 1;
+          return launched && blocked === "process" ? never : runningProcess;
+        },
+        probe_codex_renderer_unlock: () => {
+          if (launched) probes += 1;
+          return launched
+            ? never
+            : { attachable: true, injected: true, modelCount: 2 };
+        },
+        restart_codex_for_model_catalog: () => {
+          launched = true;
+          return restarted;
+        },
+      });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "打开 Codex" }),
+        ).toBeEnabled(),
+      );
+      expect(dialog).not.toBeInTheDocument();
+      expect(mocks.toast.success).toHaveBeenCalledWith("Codex 已重启");
+      expect(polls).toBe(1);
+      expect(probes).toBe(blocked === "renderer" ? 1 : 0);
+    },
+  );
+
+  it("preserves the retry action and error after a failed confirmed restart", async () => {
+    const { dialog } = await confirmReload({
+      restart_codex_for_model_catalog: () => {
+        throw new Error("未保持运行");
+      },
+      open_codex_runtime: () => restarted,
+    });
+    await waitFor(() =>
+      expect(mocks.toast.error).toHaveBeenCalledWith("无法自动重启 Codex", {
+        id: "codex-launch-error",
+        description: expect.stringContaining("未保持运行"),
+        duration: Infinity,
+      }),
+    );
+    expect(dialog).not.toBeInTheDocument();
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+    expect(mocks.toast.dismiss).not.toHaveBeenCalled();
+    const retry = screen.getByRole("button", { name: "重启 Codex" });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(mocks.toast.success).toHaveBeenCalledWith("Codex 已重启"),
+    );
+    expect(calls("open_codex_runtime")).toEqual([
+      { confirmRestart: false, launchId: expect.any(String) },
+    ]);
+    expect(mocks.toast.dismiss).toHaveBeenCalledExactlyOnceWith(
+      "codex-launch-error",
+    );
+  });
+
+  it("keeps the launch error when a retry is declined or the process did not survive", async () => {
+    mocks.testEndpoints.mockResolvedValue([{ latency: 24 }]);
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    await confirmReload({
+      restart_codex_for_model_catalog: () => ({ ...restarted, running: false }),
+      open_codex_runtime: (payload) => {
+        if (!payload?.confirmRestart) throw "CONFIRM_RESTART_REQUIRED: running";
+        return { ...restarted, running: false };
+      },
+    });
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "重启 Codex" }));
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(mocks.toast.dismiss).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(
+      "无法自动重启 Codex",
+      expect.objectContaining({ id: "codex-launch-error" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "重启 Codex" }));
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledTimes(2));
+    expect(mocks.toast.error).toHaveBeenLastCalledWith("无法启动 Codex", {
+      id: "codex-launch-error",
+      description: expect.stringContaining("未保持运行"),
+    });
+    expect(mocks.toast.dismiss).not.toHaveBeenCalled();
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+  });
+
+  it("replaces a stale not-installed status after saving and launching even if the next poll hangs", async () => {
+    let launched = false;
+    const never = new Promise<never>(() => {});
+    routeInvoke({
+      get_codex_process_status: () => (launched ? never : idleProcess),
+      update_and_activate_provider: () => true,
+      verify_codex_model_catalog: () => ({
+        valid: true,
+        runtimeVerified: true,
+      }),
+      restart_codex_for_model_catalog: () => {
+        launched = true;
+        return { ...restarted, wasRunning: false, action: "launched" };
+      },
+    });
+    mount();
+    await editAlpha();
+    fillField("provider-name", "Alpha new");
+    fireEvent.click(saveButton());
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "重新加载模型列表？",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "立即重启 Codex" }),
+    );
+    await waitFor(() =>
+      expect(mocks.toast.success).toHaveBeenCalledWith("Codex 已启动"),
     );
     expect(screen.getByRole("button", { name: "打开 Codex" })).toBeEnabled();
+    expect(screen.queryByText("未检测到 Codex")).not.toBeInTheDocument();
+  });
+
+  it("does not acknowledge a tray change as part of an in-flight restart", async () => {
+    let finish!: (result: typeof restarted) => void;
+    const pending = new Promise<typeof restarted>((resolve) => {
+      finish = resolve;
+    });
+    await confirmReload({ restart_codex_for_model_catalog: () => pending });
+    const switched = mocks.listen.mock.calls.find(
+      ([name]) => name === "provider-switched",
+    )![1];
+    await act(async () =>
+      switched({ payload: { appType: "codex", providerId: "Alpha" } }),
+    );
+    await act(async () => finish(restarted));
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+    expect(mocks.toast.info).toHaveBeenCalledWith(
+      expect.stringContaining("启动期间线路已更改"),
+    );
+    expect(screen.getByRole("button", { name: "重启 Codex" })).toBeEnabled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("reports a slow start without claiming the new catalog loaded", async () => {
+    const { dialog } = await confirmReload({
+      restart_codex_for_model_catalog: () => ({
+        ...restarted,
+        startupSlow: true,
+        startupNotice: "尚未确认主窗口",
+      }),
+    });
+    await waitFor(() =>
+      expect(mocks.toast.warning).toHaveBeenCalledWith("Codex 启动较慢", {
+        description: "尚未确认主窗口",
+      }),
+    );
+    expect(dialog).not.toBeInTheDocument();
+    expect(mocks.toast.success).not.toHaveBeenCalledWith(
+      "Codex 已重新加载模型列表",
+    );
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+    expect(screen.getByRole("button", { name: "重启 Codex" })).toBeEnabled();
+  });
+
+  it("does not clear a subsequent save or discard its confirmation when an older launch finishes", async () => {
+    let finish!: (result: typeof restarted) => void;
+    const pending = new Promise<typeof restarted>((resolve) => {
+      finish = resolve;
+    });
+    const { dialog } = await confirmReload({
+      restart_codex_for_model_catalog: () => pending,
+      update_and_activate_provider: () => true,
+      verify_codex_model_catalog: () => ({
+        valid: true,
+        runtimeVerified: true,
+      }),
+    });
+    expect(dialog).not.toBeInTheDocument();
+    await editAlpha();
+    fillField("provider-name", "Alpha new");
+    fireEvent.click(saveButton());
+    await waitFor(() =>
+      expect(calls("verify_codex_model_catalog")).toHaveLength(1),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("heading", { name: "编辑线路" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    await act(async () => finish(restarted));
+    const latest = await screen.findByRole("alertdialog", {
+      name: "重新加载模型列表？",
+    });
+    fireEvent.click(within(latest).getByRole("button", { name: "稍后重启" }));
+    expect(screen.getByRole("button", { name: "重启 Codex" })).toBeEnabled();
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("Codex 已重启");
+    expect(calls("restart_codex_for_model_catalog")).toHaveLength(1);
   });
 
   it("warns when the runtime cannot confirm the catalog and lets the restart wait", async () => {
@@ -732,8 +997,11 @@ describe("opening Codex", () => {
     );
     expect(confirm).toHaveBeenCalledExactlyOnceWith(confirmText);
     expect(calls("open_codex_runtime")).toEqual([
-      { confirmRestart: false },
-      { confirmRestart: true },
+      { confirmRestart: false, launchId: expect.any(String) },
+      {
+        confirmRestart: true,
+        launchId: calls("open_codex_runtime")[0].launchId,
+      },
     ]);
     expect(mocks.toast.warning).toHaveBeenCalledWith(
       "模型目录已保存；桌面端模型选择器增强未连接",
@@ -756,7 +1024,9 @@ describe("opening Codex", () => {
       expect(screen.getByRole("button", { name: "打开 Codex" })).toBeEnabled(),
     );
     expect(confirm).toHaveBeenCalledTimes(1);
-    expect(calls("open_codex_runtime")).toEqual([{ confirmRestart: false }]);
+    expect(calls("open_codex_runtime")).toEqual([
+      { confirmRestart: false, launchId: expect.any(String) },
+    ]);
     expect(mocks.toast.success).not.toHaveBeenCalled();
     expect(mocks.toast.error).not.toHaveBeenCalledWith(
       "无法启动 Codex",

@@ -46,8 +46,10 @@ pub async fn fetch_models_for_config(
     models_url: Option<String>,
     custom_user_agent: Option<String>,
     custom_headers: Option<HashMap<String, String>>,
+    use_anthropic_key_header: Option<bool>,
 ) -> Result<Vec<FetchedModel>, String> {
-    let headers = request_headers(custom_user_agent.as_deref(), custom_headers)?;
+    let mut headers = request_headers(custom_user_agent.as_deref(), custom_headers)?;
+    headers.use_anthropic_key_header = use_anthropic_key_header.unwrap_or(false);
     model_fetch::fetch_models(
         &base_url,
         &api_key,

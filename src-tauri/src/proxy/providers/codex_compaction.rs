@@ -210,14 +210,32 @@ pub(crate) fn apply_native_compaction_to_response(response: &mut Value) {
 /// 只会回一条普通消息（Codex 照样 Fatal），这里改成和 Chat / Anthropic 转换一样的摘要回合；
 /// CC Switch 包装的压缩摘要谁都解不开，转成用户消息。
 pub(crate) fn prepare_native_third_party_request(body: &mut Value) -> bool {
-    let Some(items) = body.get("input").and_then(Value::as_array) else {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
     };
+    // IDs invented by the Chat/Anthropic/Gemini adapters do not identify
+    // stored items at a native upstream. Preserve native and opaque state.
+    // Adapted from farion1231/cc-switch d46474021 (MIT).
+    let mut stripped = false;
+    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("rs_resp_"))
+            && item
+                .get("encrypted_content")
+                .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            item.remove("id");
+            stripped = true;
+        }
+    }
     if !items
         .iter()
         .any(|item| is_compaction_trigger(item) || own_compaction_summary(item).is_some())
     {
-        return false;
+        return stripped;
     }
 
     let mut compaction = false;
@@ -674,6 +692,30 @@ mod tests {
             .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
             .collect::<String>();
         parse_events(&merged)
+    }
+
+    #[test]
+    fn native_third_party_removes_only_synthetic_reasoning_ids() {
+        let mut body = json!({"input":[
+            {"type":"reasoning","id":"rs_resp_local_0","summary":[{"text":"keep"}]},
+            {"type":"reasoning","id":"rs_resp_local_1","encrypted_content":null,"content":[{"text":"ok"}]},
+            {"type":"reasoning","id":"rs_resp_local_2","encrypted_content":"  "},
+            {"type":"reasoning","id":"rs_resp_native","encrypted_content":"upstream-state"},
+            {"type":"reasoning","id":"rs_resp_unknown","encrypted_content":[1]},
+            {"type":"reasoning","id":"rs_native"},
+            {"type":"function_call","id":"rs_resp_local_3","call_id":"1"},
+            {"type":"message","id":"rs_resp_local_4"}
+        ]});
+        let mut expected = body.clone();
+        for i in 0..3 {
+            expected["input"][i].as_object_mut().unwrap().remove("id");
+        }
+        assert!(prepare_native_third_party_request(&mut body));
+        assert_eq!(body, expected);
+        assert!(!prepare_native_third_party_request(&mut body));
+        assert!(!prepare_native_third_party_request(
+            &mut json!({"input":"plain text"})
+        ));
     }
 
     #[test]

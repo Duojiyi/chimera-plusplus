@@ -376,6 +376,19 @@ export const additionalToolNames = {
 } as const;
 export type AdditionalToolAppId = keyof typeof additionalToolNames;
 
+/** Match the Desktop writer and imported proxy records. A legacy top-level
+ * URL must never shadow a newer endpoint saved by the form. */
+export function claudeDesktopBaseUrl(config: unknown): string {
+  const settings = object(config);
+  return text(
+    object(settings.env).ANTHROPIC_BASE_URL ??
+      settings.base_url ??
+      settings.baseURL ??
+      settings.apiEndpoint ??
+      settings.baseUrl,
+  ).trim();
+}
+
 /** Summary only: additional tools are edited by their existing native forms. */
 export function toolProviderSummary(
   appId: Exclude<AppId, "codex">,
@@ -386,8 +399,7 @@ export function toolProviderSummary(
   if (appId === "grokbuild") return parseGrokBuildConfig(text(settings.config));
   if (appId === "claude-desktop")
     return {
-      baseUrl:
-        text(settings.baseUrl) || text(object(settings.env).ANTHROPIC_BASE_URL),
+      baseUrl: claudeDesktopBaseUrl(settings),
       model:
         Object.values(provider.meta?.claudeDesktopModelRoutes ?? {})[0]
           ?.model ?? "",

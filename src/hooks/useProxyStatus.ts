@@ -16,7 +16,7 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 /**
  * 代理服务状态管理
  */
-export function useProxyStatus() {
+export function useProxyStatus(watchStopped = false) {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
 
@@ -24,8 +24,9 @@ export function useProxyStatus() {
   const { data: status, isLoading } = useQuery({
     queryKey: ["proxyStatus"],
     queryFn: () => invoke<ProxyStatus>("get_proxy_status"),
-    // 仅在服务运行时轮询
-    refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
+    // A Desktop switch can start the listener outside these mutations.
+    refetchInterval: (query) =>
+      watchStopped || query.state.data?.running ? 2000 : false,
     // 保持之前的数据，避免闪烁
     placeholderData: (previousData) => previousData,
   });

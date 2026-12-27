@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { backupsApi } from "@/lib/api/settings";
+import { backupsApi, settingsApi } from "@/lib/api/settings";
 import {
   PartialBackupRestoreError,
   restoreDatabaseBackup,
@@ -27,6 +27,19 @@ export function DatabaseRecoveryPanel({
     queryFn: backupsApi.listDbBackups,
     retry: false,
   });
+  const review = useQuery({
+    queryKey: ["codex-import-review"],
+    queryFn: settingsApi.getCodexImportReview,
+    retry: false,
+    refetchOnMount: "always",
+  });
+  useEffect(() => {
+    const changed = () =>
+      void client.invalidateQueries({ queryKey: ["codex-import-review"] });
+    window.addEventListener("chimera-codex-review-changed", changed);
+    return () =>
+      window.removeEventListener("chimera-codex-review-changed", changed);
+  }, [client]);
   const [action, setAction] = useState<{
     kind: "restore" | "delete";
     filename: string;
@@ -85,6 +98,29 @@ export function DatabaseRecoveryPanel({
         配置。不是完整应用或登录凭据备份；Codex
         导入配置仍需审核确认。不会启用定时备份或云同步。
       </p>
+      {(review.isError || review.data) && (
+        <div className="db-backups-toolbar">
+          <span role="status">
+            {review.isError
+              ? "暂时无法读取 Codex 审核状态"
+              : "Codex 导入待确认，尚未同步"}
+          </span>
+          <div className="db-backups-actions">
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy || review.isFetching || action !== null}
+              onClick={() =>
+                review.isError
+                  ? void review.refetch()
+                  : void promptCodexImportReview(t)
+              }
+            >
+              {review.isError ? "重试读取审核状态" : "重新审核"}
+            </button>
+          </div>
+        </div>
+      )}
       {notice && (
         <p role="alert" className="db-backups-notice">
           {notice}
@@ -99,7 +135,10 @@ export function DatabaseRecoveryPanel({
             type="button"
             className="secondary"
             disabled={busy || query.isFetching}
-            onClick={() => void query.refetch()}
+            onClick={() => {
+              void query.refetch();
+              void review.refetch();
+            }}
           >
             刷新数据库备份
           </button>

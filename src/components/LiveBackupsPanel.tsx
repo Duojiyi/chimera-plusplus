@@ -5,6 +5,9 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { useLightweightCloseBlocker } from "@/hooks/useLightweightClose";
 import type { AppId } from "@/lib/api/types";
+import { isLinux } from "@/lib/platform";
+import registry from "@/shared/tool-registry.json";
+import { toolDisplayNames } from "@/components/settings/toolBadges";
 import { liveBackupsApi, type LiveBackup } from "@/lib/api/liveBackups";
 import { restoreRefusal } from "@/components/settings/restoreRefusal";
 import { formatBackupTime } from "@/components/settings/backupTime";
@@ -20,14 +23,7 @@ const reasons: Record<LiveBackup["reason"], string> = {
 };
 const fileName = (path: string) => path.split(/[\\/]/).pop() || "配置文件";
 
-const backupTools = [
-  ["codex", "Codex"],
-  ["claude", "Claude Code"],
-  ["claude-desktop", "Claude Desktop"],
-  ["gemini", "Gemini"],
-  ["grokbuild", "Grok Build"],
-  ["opencode", "OpenCode"],
-] as const;
+const backupTools = registry.map(({ id }) => id as AppId);
 
 /** Mount only after the live_backups capability is enabled. Native guards remain authoritative. */
 export function LiveBackupsPanel({
@@ -46,7 +42,8 @@ export function LiveBackupsPanel({
   const pending = useRef(false);
   const mounted = useRef(false);
   const generation = useRef(0);
-  const toolName = backupTools.find(([id]) => id === app)?.[1] ?? app;
+  const toolName = toolDisplayNames[app];
+  const desktopUnavailable = isLinux();
   useLightweightCloseBlocker(busy);
   const load = useCallback(async () => {
     const request = ++generation.current;
@@ -106,10 +103,8 @@ export function LiveBackupsPanel({
   const disabled = loading || busy || error;
   return (
     <section className="live-backups-panel" aria-label={`${toolName} 配置备份`}>
-      {/* The no-break space keeps "登录凭据 auth.json" on one line, so the
-          balanced lines break at the sentence end. */}
       <p className="live-backups-description">
-        每个工具保留最近 20 份，不含登录凭据；备份里可能有 API
+        每个工具保留最近 20 份配置，不用于恢复完整登录状态。备份可能含 API
         密钥，请妥善保管。
       </p>
       <div className="live-backups-toolbar">
@@ -119,12 +114,29 @@ export function LiveBackupsPanel({
             aria-label="备份的工具"
             aria-describedby={noteId}
             value={app}
-            disabled={busy}
-            onChange={(event) => setApp(event.target.value as AppId)}
+            disabled={busy || action !== null}
+            onChange={(event) => {
+              const id = event.target.value as AppId;
+              if (
+                pending.current ||
+                action ||
+                !backupTools.includes(id) ||
+                (id === "claude-desktop" && desktopUnavailable)
+              )
+                return;
+              setApp(id);
+            }}
           >
-            {backupTools.map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
+            {backupTools.map((id) => (
+              <option
+                key={id}
+                value={id}
+                disabled={id === "claude-desktop" && desktopUnavailable}
+              >
+                {toolDisplayNames[id]}
+                {id === "claude-desktop" && desktopUnavailable
+                  ? "（Linux 暂不支持）"
+                  : ""}
               </option>
             ))}
           </select>
@@ -164,7 +176,15 @@ export function LiveBackupsPanel({
         </div>
       </div>
       <p id={noteId} className="live-backups-note">
-        Pi 暂不支持备份。
+        {app === "dsh"
+          ? "将备份当前检测到的 DSH 配置档。恢复前请核对配置档和目录。"
+          : app === "codex"
+            ? "不含 auth.json。请先关闭本地接管，再创建或恢复配置备份。"
+            : app === "claude-desktop"
+              ? "请先切回官方入口或直连，再创建或恢复配置备份。"
+              : app === "grokbuild" || app === "claude" || app === "gemini"
+                ? "请先关闭本地接管，再创建或恢复配置备份。"
+                : "仅备份工具的配置文件，不包括会话和应用数据库。"}
       </p>
       {/* Same table treatment as 应用数据库 (settings-backup-table). The
           trigger reads as the second line of the time, so the file names get

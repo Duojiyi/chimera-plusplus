@@ -2,6 +2,8 @@
 //!
 //! 提供代理服务器的启动、停止和配置管理
 
+mod desktop;
+
 use crate::app_config::AppType;
 use crate::config::cas::AppliedChangeset;
 use crate::config::{get_claude_settings_path, read_json_file, write_json_file};
@@ -71,6 +73,9 @@ pub struct ProxyService {
     /// Serializes the shared proxy process lifecycle across all applications.
     /// Lock ordering is always lifecycle -> per-app switch lock.
     lifecycle_lock: Arc<Mutex<()>>,
+    // Origin of the last successful start. The lifecycle lock protects changes.
+    // Keep it through compensation restarts; an explicit start takes ownership.
+    auto_started: Arc<std::sync::atomic::AtomicBool>,
     /// Per-app monotonic route revision counter shared with running ProxyServer/ProviderRouter.
     // Adapted from farion1231/cc-switch e8eb86d3 (MIT)
     route_revisions: Arc<RouteRevisions>,
@@ -94,6 +99,7 @@ impl ProxyService {
             app_handle: Arc::new(RwLock::new(None)),
             switch_locks: SwitchLockManager::new(),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            auto_started: Arc::default(),
             route_revisions: Arc::new(RouteRevisions::new()),
         }
     }
@@ -592,26 +598,14 @@ impl ProxyService {
     /// 启动代理服务器
     pub async fn start(&self) -> Result<ProxyServerInfo, String> {
         let _lifecycle_guard = self.lock_lifecycle().await;
-        self.start_inner().await
+        let info = self.start_inner().await?;
+        self.auto_started
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(info)
     }
 
     async fn start_inner(&self) -> Result<ProxyServerInfo, String> {
-        // 1. 启动时自动设置 proxy_enabled = true
-        let mut global_config = self
-            .db
-            .get_global_proxy_config()
-            .await
-            .map_err(|e| format!("获取全局代理配置失败: {e}"))?;
-
-        if !global_config.proxy_enabled {
-            global_config.proxy_enabled = true;
-            self.db
-                .update_global_proxy_config(global_config.clone())
-                .await
-                .map_err(|e| format!("更新代理总开关失败: {e}"))?;
-        }
-
-        // 2. 获取配置
+        // Publish the enabled flag and resolved port only after a successful bind.
         let config = self
             .db
             .get_proxy_config()
@@ -621,6 +615,7 @@ impl ProxyService {
         // 3. 若已在运行：确保持久化状态（如需要）并返回当前信息
         if let Some(server) = self.server.read().await.as_ref() {
             let status = server.get_status().await;
+            self.persist_started_listener(&config, status.port).await?;
             return Ok(ProxyServerInfo {
                 address: status.address,
                 port: status.port,
@@ -641,10 +636,7 @@ impl ProxyService {
             .start()
             .await
             .map_err(|e| format!("启动代理服务器失败: {e}"))?;
-        if let Err(e) = self
-            .persist_ephemeral_listen_port_if_needed(&config, info.port)
-            .await
-        {
+        if let Err(e) = self.persist_started_listener(&config, info.port).await {
             let _ = server.stop().await;
             return Err(e);
         }
@@ -656,25 +648,27 @@ impl ProxyService {
         Ok(info)
     }
 
-    async fn persist_ephemeral_listen_port_if_needed(
+    async fn persist_started_listener(
         &self,
         config: &ProxyConfig,
         actual_port: u16,
     ) -> Result<(), String> {
-        if config.listen_port != 0 {
-            return Ok(());
-        }
-
         let mut resolved_config = self
             .db
             .get_global_proxy_config()
             .await
             .map_err(|error| format!("获取全局代理配置失败: {error}"))?;
-        resolved_config.listen_port = actual_port;
+        if resolved_config.proxy_enabled && config.listen_port != 0 {
+            return Ok(());
+        }
+        resolved_config.proxy_enabled = true;
+        if config.listen_port == 0 {
+            resolved_config.listen_port = actual_port;
+        }
         self.db
             .update_global_proxy_config(resolved_config)
             .await
-            .map_err(|e| format!("保存动态代理端口失败: {e}"))
+            .map_err(|e| format!("保存代理启动状态失败: {e}"))
     }
 
     async fn start_before_takeover_if_ephemeral_port(&self) -> Result<bool, String> {
@@ -847,19 +841,45 @@ impl ProxyService {
         app: &AppType,
         enabled: bool,
     ) -> Result<Vec<AppliedChangeset>, String> {
-        self.set_takeover_for_app_inner_receipted_with_codex_target(app, enabled, None)
+        self.set_takeover_for_app_inner_receipted_with_target(app, enabled, None)
             .await
     }
 
     /// A fresh provider is staged before selection commits. Use that explicit
-    /// target to prepare Codex Live without publishing a premature current ID.
-    pub(crate) async fn set_takeover_for_app_inner_receipted_with_codex_target(
+    /// target to prepare Codex/Grok Live without publishing a premature current ID.
+    pub(crate) async fn set_takeover_for_app_inner_receipted_with_target(
         &self,
         app: &AppType,
         enabled: bool,
-        codex_target: Option<&Provider>,
+        staged_target: Option<&Provider>,
+    ) -> Result<Vec<AppliedChangeset>, String> {
+        self.takeover_transaction(app, enabled, staged_target, None)
+            .await
+    }
+
+    pub(crate) async fn takeover_and_enable_failover_locked(
+        &self,
+        app: &AppType,
+        first_id: &str,
+    ) -> Result<(), String> {
+        self.takeover_transaction(app, true, None, Some(first_id))
+            .await
+            .map(|_| ())
+    }
+
+    async fn takeover_transaction(
+        &self,
+        app: &AppType,
+        enabled: bool,
+        staged_target: Option<&Provider>,
+        enable_p1: Option<&str>,
     ) -> Result<Vec<AppliedChangeset>, String> {
         let app_type_str = app.as_str();
+        let previous_global = self
+            .db
+            .get_global_proxy_config()
+            .await
+            .map_err(|e| e.to_string())?;
         let previous_config = self
             .db
             .get_proxy_config_for_app(app_type_str)
@@ -880,10 +900,17 @@ impl ProxyService {
             .map_err(|e| format!("读取全局接管状态失败: {e}"))?;
 
         let mut codex_receipts = Vec::new();
-        match self
-            .set_takeover_for_app_apply(app, enabled, codex_target, &mut codex_receipts)
-            .await
-        {
+        let result = async {
+            self.set_takeover_for_app_apply(app, enabled, staged_target, &mut codex_receipts)
+                .await?;
+            if let Some(first_id) = enable_p1 {
+                self.hot_switch_with_failover_locked(app_type_str, first_id, true)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
             Ok(()) => Ok(codex_receipts),
             Err(error) => {
                 let mut rollback_errors = Vec::new();
@@ -922,15 +949,11 @@ impl ProxyService {
                     rollback_errors.push(format!("恢复全局接管状态失败: {rollback_error}"));
                 }
 
-                let proxy_running_now = self.is_running().await;
-                if !previous_proxy_running && proxy_running_now {
-                    if let Err(rollback_error) = self.stop_inner().await {
-                        rollback_errors.push(format!("停止本次新启动的代理失败: {rollback_error}"));
-                    }
-                } else if previous_proxy_running && !proxy_running_now {
-                    if let Err(rollback_error) = self.start_inner().await {
-                        rollback_errors.push(format!("恢复原代理运行状态失败: {rollback_error}"));
-                    }
+                if let Err(rollback_error) = self
+                    .restore_runtime_state_inner(previous_proxy_running, &previous_global)
+                    .await
+                {
+                    rollback_errors.push(rollback_error);
                 }
 
                 Err(if rollback_errors.is_empty() {
@@ -957,7 +980,7 @@ impl ProxyService {
         &self,
         app: &AppType,
         enabled: bool,
-        codex_target: Option<&Provider>,
+        staged_target: Option<&Provider>,
         codex_receipts: &mut Vec<AppliedChangeset>,
     ) -> Result<(), String> {
         let app_type_str = app.as_str();
@@ -966,6 +989,8 @@ impl ProxyService {
             // 1) 代理服务未运行则自动启动
             if !self.is_running().await {
                 self.start_inner().await?;
+                self.auto_started
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
             // 2) 已接管则直接返回（幂等）；但如果缺少备份或占位符残留，需要重建接管
@@ -1041,7 +1066,7 @@ impl ProxyService {
 
             // 5) 写入接管配置（仅当前 app）
             let takeover_result = self
-                .takeover_live_config_strict_with_codex_target(app, codex_target)
+                .takeover_live_config_strict_with_target(app, staged_target)
                 .await;
             let takeover_error = match takeover_result {
                 Ok(Some(receipt)) => {
@@ -1209,7 +1234,10 @@ impl ProxyService {
         if !any_enabled {
             let _ = self.db.set_live_takeover_active(false).await;
 
-            if self.is_running().await {
+            if self.auto_started.load(std::sync::atomic::Ordering::Relaxed)
+                && self.is_running().await
+                && !crate::claude_desktop_config::active_local_gateway(&self.db)
+            {
                 // 此时没有任何 app 处于接管状态，停止服务即可。停止失败必须
                 // 向上返回，让事务快照恢复 enabled/backup/Live，而不是假报成功。
                 self.stop_inner().await?;
@@ -1749,6 +1777,7 @@ impl ProxyService {
     /// status check and stop are atomic with respect to automatic takeover.
     pub async fn stop_if_no_takeover(&self) -> Result<(), String> {
         let _lifecycle_guard = self.lock_lifecycle().await;
+        self.ensure_desktop_gateway_idle().await?;
         let takeover = self.get_takeover_status().await?;
         if takeover.claude
             || takeover.codex
@@ -1807,6 +1836,7 @@ impl ProxyService {
     /// 会清除 settings 表中的代理状态，下次启动不会自动恢复。
     pub async fn stop_with_restore(&self) -> Result<(), String> {
         let _lifecycle_guard = self.lock_lifecycle().await;
+        self.ensure_desktop_gateway_idle().await?;
         self.stop_with_restore_inner().await
     }
 
@@ -2167,14 +2197,14 @@ impl ProxyService {
         &self,
         app_type: &AppType,
     ) -> Result<Option<AppliedChangeset>, String> {
-        self.takeover_live_config_strict_with_codex_target(app_type, None)
+        self.takeover_live_config_strict_with_target(app_type, None)
             .await
     }
 
-    async fn takeover_live_config_strict_with_codex_target(
+    async fn takeover_live_config_strict_with_target(
         &self,
         app_type: &AppType,
-        codex_target: Option<&Provider>,
+        staged_target: Option<&Provider>,
     ) -> Result<Option<AppliedChangeset>, String> {
         let mut codex_receipt = None;
         let (proxy_url, proxy_codex_base_url) = self.build_proxy_urls().await?;
@@ -2198,7 +2228,7 @@ impl ProxyService {
                 let snapshots = crate::codex_live_write::CodexLiveSnapshots::read()
                     .map_err(|e| format!("读取 Codex Live 快照失败: {e}"))?;
                 let existing_live = Self::codex_settings_from_snapshots(&snapshots)?;
-                let codex_provider = match codex_target {
+                let codex_provider = match staged_target {
                     Some(provider) => provider.clone(),
                     None => self.require_current_provider_for_app(&AppType::Codex)?,
                 };
@@ -2243,6 +2273,15 @@ impl ProxyService {
                 log::info!("Gemini Live 配置已接管，代理地址: {proxy_url}");
             }
             AppType::GrokBuild => {
+                // An explicit custom selection can replace a first-party login.
+                // Never try to proxy the previous official profile itself.
+                if let Some(target) =
+                    staged_target.filter(|p| p.category.as_deref() != Some("official"))
+                {
+                    self.sync_grok_live_from_provider_while_proxy_active(target)
+                        .await?;
+                    return Ok(None);
+                }
                 let mut live_config = self.read_grok_live()?;
                 if !Self::grok_live_config_supports_takeover(&live_config) {
                     return Err(
@@ -3090,7 +3129,11 @@ impl ProxyService {
     /// 如果发现，备份不可信，备份路径不能写入（否则会把代理配置固化进备份槽），
     /// 恢复路径不能读取（否则会把代理占位符原样写回 Live，永久卡在代理地址）。
     /// 两种情况下都应该走 SSOT 兜底重建 Live。
-    fn live_has_proxy_placeholder_for_app(&self, app_type: &AppType, config: &Value) -> bool {
+    pub(crate) fn live_has_proxy_placeholder_for_app(
+        &self,
+        app_type: &AppType,
+        config: &Value,
+    ) -> bool {
         match app_type {
             AppType::Claude => Self::is_claude_live_taken_over(config),
             AppType::Codex => self.is_codex_live_taken_over(config),
@@ -3286,6 +3329,18 @@ impl ProxyService {
         app_type: &str,
         provider_id: &str,
     ) -> Result<HotSwitchOutcome, String> {
+        self.hot_switch_with_failover_locked(app_type, provider_id, false)
+            .await
+    }
+
+    /// Caller owns the per-app lock. Optional failover activation belongs to
+    /// the same selection commit, after all fallible Live preparation.
+    pub(crate) async fn hot_switch_with_failover_locked(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        enable_failover: bool,
+    ) -> Result<HotSwitchOutcome, String> {
         let app_type_enum =
             AppType::from_str(app_type).map_err(|_| format!("无效的应用类型: {app_type}"))?;
         let provider = self
@@ -3433,9 +3488,9 @@ impl ProxyService {
                 }
             });
         }
-        if let Err(error) = self
-            .db
-            .set_current_provider(app_type_enum.as_str(), provider_id)
+        if let Err(error) =
+            self.db
+                .commit_provider_selection(app_type_enum.as_str(), provider_id, enable_failover)
         {
             let mut rollback_errors = Vec::new();
             if let Err(rollback_error) = crate::settings::set_current_provider(
@@ -4097,6 +4152,9 @@ impl ProxyService {
         next.live_takeover_active = previous.live_takeover_active;
         let restart = next.listen_address != previous.listen_address
             || next.listen_port != previous.listen_port;
+        if restart {
+            self.ensure_desktop_gateway_idle().await?;
+        }
         // Same lock order as takeover/hot-switch: lifecycle -> app -> server.
         let mut switch_guards = Vec::new();
         for app in ["claude", "codex", "gemini", "grokbuild"] {
@@ -4376,6 +4434,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_listener_start_preserves_persisted_state() {
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = db.get_global_proxy_config().await.unwrap();
+        config.listen_port = occupied.local_addr().unwrap().port();
+        config.proxy_enabled = false;
+        db.update_global_proxy_config(config.clone()).await.unwrap();
+        assert!(service.start().await.is_err());
+        assert!(!service.is_running().await);
+        assert_eq!(
+            serde_json::to_value(db.get_global_proxy_config().await.unwrap()).unwrap(),
+            serde_json::to_value(config).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn ephemeral_port_preserves_app_proxy_configs() {
         let db = Arc::new(Database::memory().unwrap());
         let configs = seed_distinct_app_proxy_configs(&db).await;
@@ -4384,9 +4459,10 @@ mod tests {
         config.listen_port = 0;
         let mut expected_global = db.get_global_proxy_config().await.unwrap();
         expected_global.listen_port = 23456;
+        expected_global.proxy_enabled = true;
 
         service
-            .persist_ephemeral_listen_port_if_needed(&config, 23456)
+            .persist_started_listener(&config, 23456)
             .await
             .unwrap();
 
@@ -4398,7 +4474,7 @@ mod tests {
 
         config.listen_port = 23456;
         service
-            .persist_ephemeral_listen_port_if_needed(&config, 34567)
+            .persist_started_listener(&config, 34567)
             .await
             .unwrap();
         assert_eq!(

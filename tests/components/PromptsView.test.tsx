@@ -501,6 +501,29 @@ describe("prompt details and editing", () => {
       }),
     );
   });
+  it("counts MCode instructions in UTF-8 bytes and lets the user fix an overlong draft", async () => {
+    render(<PromptsView initialApp="mcode" />);
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: "新建提示词" }));
+    fireEvent.change(await screen.findByLabelText("名称"), {
+      target: { value: "MCode" },
+    });
+    const editor = screen.getByLabelText("Prompt content");
+    const limit = "中".repeat(10922) + "ab";
+    fireEvent.change(editor, { target: { value: limit + "x" } });
+    expect(screen.getByRole("alert")).toHaveTextContent("32 KiB");
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(promptsApi.upsertPrompt).not.toHaveBeenCalled();
+    fireEvent.change(editor, { target: { value: limit } });
+    expect(screen.queryByText(/超过 32 KiB/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存" })).toBeEnabled();
+    await save();
+    expect(promptsApi.upsertPrompt).toHaveBeenCalledWith(
+      "mcode",
+      expect.any(String),
+      expect.objectContaining({ content: limit }),
+    );
+  });
   it("labels changed active content as applying changes", async () => {
     rows.real.enabled = true;
     render(<PromptsView />);

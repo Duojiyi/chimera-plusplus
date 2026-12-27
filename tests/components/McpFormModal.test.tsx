@@ -80,12 +80,12 @@ vi.mock("@/components/ui/textarea", () => ({
 }));
 
 vi.mock("@/components/JsonEditor", () => ({
-  default: ({ value, onChange, placeholder, ...rest }: any) => (
+  default: ({ value, onChange, placeholder, rows }: any) => (
     <textarea
       value={value}
       placeholder={placeholder}
       onChange={(event) => onChange?.(event.target.value)}
-      {...rest}
+      rows={rows}
     />
   ),
 }));

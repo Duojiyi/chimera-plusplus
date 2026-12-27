@@ -14,6 +14,8 @@ import {
   FormMessage,
 } from "@/components/ui/form";
 import {
+  ANTHROPIC_AUTH_HELP,
+  ANTHROPIC_AUTH_OPTIONS,
   EditorChoice,
   EditorSaveSummary,
   EditorToggle,
@@ -61,6 +63,8 @@ import {
 import { resolveManagedAccountId } from "@/lib/authBinding";
 import { useCopilotAuth, useCodexOauth, useXaiOauth } from "./hooks";
 import { isOAuthProviderType } from "@/config/constants";
+import { claudeDesktopBaseUrl } from "@/utils/toolProviderConfig";
+import { CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID } from "@/utils/providerCapabilities";
 
 export type ClaudeDesktopProviderFormValues = ProviderFormData & {
   presetId?: string;
@@ -79,6 +83,7 @@ type PresetEntry = {
 };
 
 export interface ClaudeDesktopProviderFormProps {
+  providerId?: string;
   submitLabel: string;
   onSubmit: (values: ClaudeDesktopProviderFormValues) => Promise<void> | void;
   onCancel: () => void;
@@ -243,6 +248,66 @@ function isClaudeSafeRoute(route: string) {
   );
 }
 
+// Desktop sends /v1/models relative to the same gateway root as /v1/messages.
+// Keep this in sync with claude_desktop_config::direct_gateway_root; do not
+// probe fallback paths on other parts of a multi-tenant gateway.
+function directModelsUrl(value: string): string | null {
+  const input = value.trim();
+  if (!/^https?:\/\/[^/]/i.test(input) || /[\\\s?#]/.test(input)) return null;
+  try {
+    const url = new URL(input);
+    if (url.username || url.password || !url.hostname) return null;
+    const prefix = url.pathname
+      .replace(/\/+$/, "")
+      .replace(/\/v1(?:\/messages)?$/, "")
+      .replace(/\/+$/, "");
+    return url.origin + prefix + "/v1/models";
+  } catch {
+    return null;
+  }
+}
+
+// Mirror the forwarder's desktop_pasted_endpoint. Consider only the actual
+// URL path, never a hostname or a suffix embedded in a query parameter.
+const DESKTOP_ENDPOINTS = [
+  ["anthropic", "/v1/messages", "Anthropic Messages"],
+  ["openai_chat", "/v1/chat/completions", "Chat Completions"],
+  ["openai_responses", "/v1/responses", "Responses"],
+] as const;
+
+function pastedEndpoint(value: string) {
+  try {
+    const url = new URL(value.trim());
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
+    const path = url.pathname.replace(/\/+$/, "");
+    const match = DESKTOP_ENDPOINTS.find(([, suffix]) => path.endsWith(suffix));
+    if (!match) return;
+    const [format, suffix, label] = match;
+    url.pathname = path.slice(0, -suffix.length) + "/v1/models";
+    url.hash = "";
+    return { format, label, modelsUrl: url.toString() };
+  } catch {
+    return undefined;
+  }
+}
+
+function directRowsFromMapping(rows: RouteRow[]): RouteRow[] {
+  const used = new Set<string>();
+  return rows.flatMap((row) => {
+    const model = row.model.trim();
+    if (!isClaudeSafeRoute(model) || used.has(model)) return [];
+    used.add(model);
+    return [
+      createRouteRow({
+        route: model,
+        model,
+        labelOverride: "",
+        supports1m: row.supports1m,
+      }),
+    ];
+  });
+}
+
 function defaultRouteRows(
   defaults: ClaudeDesktopDefaultRoute[],
   defaultModel: string,
@@ -258,6 +323,7 @@ function defaultRouteRows(
 }
 
 export function ClaudeDesktopProviderForm({
+  providerId,
   submitLabel,
   onSubmit,
   onCancel,
@@ -270,10 +336,20 @@ export function ClaudeDesktopProviderForm({
   showButtons = true,
 }: ClaudeDesktopProviderFormProps) {
   const { t } = useTranslation();
-  const initialMode = isOAuthProviderType(initialData?.meta?.providerType)
-    ? "proxy"
-    : (initialData?.meta?.claudeDesktopMode ??
-      (initialData ? "direct" : "proxy"));
+  const bearer = envString(
+    initialData?.settingsConfig,
+    "ANTHROPIC_AUTH_TOKEN",
+  ).trim();
+  const headerKey = envString(
+    initialData?.settingsConfig,
+    "ANTHROPIC_API_KEY",
+  ).trim();
+  const initialMode =
+    isOAuthProviderType(initialData?.meta?.providerType) ||
+    (!bearer && headerKey)
+      ? "proxy"
+      : (initialData?.meta?.claudeDesktopMode ??
+        (initialData ? "direct" : "proxy"));
   const [mode, setMode] = useState<"direct" | "proxy">(initialMode);
   const [apiFormat, setApiFormat] = useState<ClaudeApiFormat>(
     initialData?.meta?.apiFormat ??
@@ -285,17 +361,12 @@ export function ClaudeDesktopProviderForm({
   );
   const [baseUrl, setBaseUrl] = useState(
     initialData
-      ? envString(initialData.settingsConfig, "ANTHROPIC_BASE_URL")
+      ? claudeDesktopBaseUrl(initialData.settingsConfig)
       : getChimeraHubTemplate().baseUrl,
   );
-  const [apiKey, setApiKey] = useState(
-    envString(initialData?.settingsConfig, "ANTHROPIC_AUTH_TOKEN") ||
-      envString(initialData?.settingsConfig, "ANTHROPIC_API_KEY"),
-  );
-  const [apiKeyField, setApiKeyField] = useState<ApiKeyField>(() =>
-    envString(initialData?.settingsConfig, "ANTHROPIC_API_KEY")
-      ? "ANTHROPIC_API_KEY"
-      : "ANTHROPIC_AUTH_TOKEN",
+  const [apiKey, setApiKey] = useState(bearer || headerKey);
+  const [apiKeyField, setApiKeyField] = useState<ApiKeyField>(
+    !bearer && headerKey ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN",
   );
   const [selectedGitHubAccountId, setSelectedGitHubAccountId] = useState<
     string | null
@@ -331,13 +402,16 @@ export function ClaudeDesktopProviderForm({
             supports1m: r.supports1m,
           }),
         );
-    // proxy 模式归一化成固定三档；但初始无任何 route 时保持空数组，交给 seed
+    // proxy 模式归一化成固定四档；但初始无任何 route 时保持空数组，交给 seed
     // effect 用默认路由回填（默认 1M 声明、ANTHROPIC_MODEL 预填），避免过早
-    // normalize 成空三档把 routes.length 撑到 3、永久挡住 seed。
+    // normalize 成空四档把 routes.length 撑到 4、永久挡住 seed。
     return initialMode === "proxy" && rows.length > 0
       ? normalizeProxyRows(rows)
       : rows;
   });
+  const routeDrafts = useRef<Partial<Record<"proxy" | "direct", RouteRow[]>>>(
+    {},
+  );
   const didSeedDefaultRoutes = useRef(
     Object.keys(initialData?.meta?.claudeDesktopModelRoutes ?? {}).length > 0,
   );
@@ -449,13 +523,43 @@ export function ClaudeDesktopProviderForm({
     accounts: xaiOauthAccounts,
   } = useXaiOauth();
   const isOfficial =
-    initialData?.category === "official" ||
+    (providerId
+      ? providerId === CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID
+      : initialData?.category === "official") ||
     activePreset?.category === "official";
   const usesManagedOAuth =
     activePreset?.requiresOAuth === true ||
     isOAuthProviderType(activeProviderType);
-  const effectiveMode: "direct" | "proxy" = usesManagedOAuth ? "proxy" : mode;
+  // Only Messages uses this selector. A hidden header preference must not
+  // lock the mapping switch or change an OpenAI request to x-api-key.
+  const authField =
+    apiFormat === "anthropic" ? apiKeyField : "ANTHROPIC_AUTH_TOKEN";
+  const needsHeaderKey = authField === "ANTHROPIC_API_KEY";
+  const effectiveMode: "direct" | "proxy" =
+    usesManagedOAuth || needsHeaderKey ? "proxy" : mode;
   const needsModelMapping = effectiveMode === "proxy";
+  const pasted = useMemo(() => pastedEndpoint(baseUrl), [baseUrl]);
+  const directUrl = useMemo(
+    () =>
+      isOfficial || needsModelMapping ? undefined : directModelsUrl(baseUrl),
+    [baseUrl, isOfficial, needsModelMapping],
+  );
+  const protocolProblem =
+    !isOfficial &&
+    !usesManagedOAuth &&
+    pasted &&
+    (!needsModelMapping || !isFullUrl) &&
+    pasted.format !== (needsModelMapping ? apiFormat : "anthropic")
+      ? needsModelMapping
+        ? `地址对应 ${pasted.label}，请切换到该协议或改填基础地址。自定义端点可开启「完整 URL」。`
+        : `直连只支持 Anthropic Messages。使用此地址请开启「需要模型映射」并选择 ${pasted.label}。`
+      : undefined;
+  // Use the same check for inline feedback, model discovery and saving.
+  const endpointProblem =
+    protocolProblem ??
+    (directUrl === null && baseUrl.trim()
+      ? "直连请填写 HTTP(S) 基础地址，不要包含账号密码、查询参数或片段。"
+      : undefined);
   useEffect(() => {
     onBaseUrlChange?.(isOfficial ? null : baseUrl);
   }, [baseUrl, isOfficial, onBaseUrlChange]);
@@ -522,6 +626,9 @@ export function ClaudeDesktopProviderForm({
     { keepName = false }: { keepName?: boolean } = {},
   ) => {
     setSelectedPresetId(value);
+    routeDrafts.current = {};
+    setDirectModelsExpanded(false);
+    setFetchedModels([]);
 
     if (value === "custom") {
       setActivePreset(null);
@@ -558,32 +665,27 @@ export function ClaudeDesktopProviderForm({
   };
 
   const handleModelMappingChange = (checked: boolean) => {
-    if (usesManagedOAuth) return;
+    if (usesManagedOAuth || needsHeaderKey) return;
+    // The four proxy roles are aliases, not real upstream model IDs. Never
+    // publish them to a direct gateway or discard a draft on a round trip.
+    routeDrafts.current[mode] = routes;
     setMode(checked ? "proxy" : "direct");
-    // 完整 URL 只在本地路由下生效；切回直连时清掉标记，避免保存时撞上后端直连校验。
+    setFetchedModels([]);
     if (!checked) {
-      setIsFullUrl(false);
+      const direct =
+        routeDrafts.current.direct ?? directRowsFromMapping(routes);
+      setDirectModelsExpanded(direct.length > 0);
+      setRoutes(direct);
+      return;
     }
-    if (checked) {
-      // 切到 proxy：归一化成固定 Sonnet / Opus / Haiku 三档；
-      // 若当前无路由则以后端默认路由作为来源（保留 Sonnet 默认模型）。
-      setRoutes((current) => {
-        // 默认路由（默认 1M 声明、ANTHROPIC_MODEL 预填）异步加载完成前，若当前
-        // 无路由则保持空数组，交给 seed effect 在加载后回填；不要过早 normalize
-        // 成空三档（会把 routes.length 撑到 3、永久挡住 seed）。
-        if (current.length === 0 && defaultProxyRouteRows.length === 0) {
-          return current;
-        }
-        const useDefaults =
-          current.length === 0 && defaultProxyRouteRows.length > 0;
-        if (useDefaults) {
-          didSeedDefaultRoutes.current = true;
-        }
-        return normalizeProxyRows(
-          useDefaults ? defaultProxyRouteRows : current,
-        );
-      });
-    }
+    const mapped = routeDrafts.current.proxy;
+    const source = mapped?.length
+      ? mapped
+      : routes.length
+        ? routes.map((row) => ({ ...row, model: row.route }))
+        : defaultProxyRouteRows;
+    didSeedDefaultRoutes.current = source.length > 0;
+    setRoutes(source.length ? normalizeProxyRows(source) : []);
   };
 
   useEffect(() => {
@@ -600,6 +702,24 @@ export function ClaudeDesktopProviderForm({
     setRoutes(normalizeProxyRows(defaultProxyRouteRows));
   }, [defaultProxyRouteRows, effectiveMode, routes.length]);
 
+  // A response from a previous draft must not populate this endpoint's menu.
+  const modelRequest = useRef(0);
+  useEffect(() => {
+    setFetchedModels([]);
+    setIsFetchingModels(false);
+    return () => {
+      modelRequest.current += 1;
+    };
+  }, [
+    baseUrl,
+    apiKey,
+    apiKeyField,
+    apiFormat,
+    isFullUrl,
+    effectiveMode,
+    selectedPresetId,
+  ]);
+
   const handleFetchModels = async () => {
     if (!baseUrl.trim() || !apiKey.trim()) {
       showFetchModelsError(null, t, {
@@ -609,13 +729,28 @@ export function ClaudeDesktopProviderForm({
       return;
     }
 
+    if (endpointProblem) {
+      toast.error(endpointProblem);
+      return;
+    }
+    const modelsUrl = needsModelMapping
+      ? pasted?.format === apiFormat
+        ? pasted.modelsUrl
+        : undefined
+      : (directUrl ?? undefined);
+    const request = ++modelRequest.current;
     setIsFetchingModels(true);
     try {
       const models = await fetchModelsForConfig(
         baseUrl.trim(),
         apiKey.trim(),
         !usesManagedOAuth && needsModelMapping && isFullUrl,
+        modelsUrl,
+        undefined,
+        undefined,
+        needsHeaderKey,
       );
+      if (request !== modelRequest.current) return;
       setFetchedModels(models);
       toast.success(
         t("providerForm.fetchModelsSuccess", {
@@ -624,12 +759,13 @@ export function ClaudeDesktopProviderForm({
         }),
       );
     } catch (error) {
+      if (request !== modelRequest.current) return;
       showFetchModelsError(error, t, {
         hasBaseUrl: Boolean(baseUrl.trim()),
         hasApiKey: Boolean(apiKey.trim()),
       });
     } finally {
-      setIsFetchingModels(false);
+      if (request === modelRequest.current) setIsFetchingModels(false);
     }
   };
 
@@ -738,6 +874,11 @@ export function ClaudeDesktopProviderForm({
       return;
     }
 
+    if (endpointProblem) {
+      toast.error(endpointProblem);
+      return;
+    }
+
     const routeEntries = routes
       .map((route) => ({
         ...route,
@@ -745,7 +886,7 @@ export function ClaudeDesktopProviderForm({
         model: route.model.trim(),
         labelOverride: route.labelOverride.trim(),
       }))
-      .filter((route) => route.route || route.model);
+      .filter((route) => route.route || (needsModelMapping && route.model));
 
     if (effectiveMode === "proxy") {
       // 固定四档（Sonnet / Opus / Fable / Haiku），route_id 由 UI 生成、恒合法，
@@ -781,7 +922,7 @@ export function ClaudeDesktopProviderForm({
         toast.error(
           t("claudeDesktop.directModelInvalid", {
             defaultValue:
-              "直连模型必须使用 Claude Desktop 可识别的 Sonnet / Opus / Haiku 模型名",
+              "直连模型必须使用 Claude Desktop 可识别的 Sonnet / Opus / Fable / Haiku 模型名",
           }),
         );
         return;
@@ -800,7 +941,7 @@ export function ClaudeDesktopProviderForm({
       : {
           ...env,
           ANTHROPIC_BASE_URL: baseUrl.trim().replace(/\/+$/, ""),
-          [apiKeyField]: apiKey.trim(),
+          [authField]: apiKey.trim(),
         };
 
     const routeMap = routeEntries.reduce<
@@ -933,7 +1074,10 @@ export function ClaudeDesktopProviderForm({
         <section className="editor-basic" aria-labelledby="desktop-basic">
           <div className="editor-section-head">
             <h3 id="desktop-basic">基础</h3>
-            <SectionStatus missing={basicMissing} />
+            <SectionStatus
+              missing={basicMissing}
+              issue={endpointProblem ? "请检查地址" : undefined}
+            />
           </div>
           <div className="editor-basic-grid">
             <BasicFormFields form={form} />
@@ -955,6 +1099,7 @@ export function ClaudeDesktopProviderForm({
                 value={baseUrl}
                 onChange={(v) => setBaseUrl(v)}
                 placeholder={t("providerForm.apiEndpointPlaceholder")}
+                error={endpointProblem}
                 hint={
                   needsModelMapping && apiFormat === "openai_responses"
                     ? t("providerForm.apiHintResponses")
@@ -962,9 +1107,11 @@ export function ClaudeDesktopProviderForm({
                       ? t("providerForm.apiHintOAI")
                       : needsModelMapping && apiFormat === "gemini_native"
                         ? t("providerForm.apiHintGeminiNative")
-                        : t("providerForm.apiHint")
+                        : needsModelMapping
+                          ? t("providerForm.apiHint")
+                          : "直连仅支持 Anthropic Messages 和 Bearer 认证。地址末尾的 /v1 或 /v1/messages 会自动处理。"
                 }
-                help="不需要模型映射时，Claude Desktop 在这个地址后拼接 /v1/messages；需要模型映射时，本地路由按所选协议转发到这个地址。"
+                help="直连时，Chimera 会保留自定义路径前缀，由 Claude Desktop 追加 /v1/messages。需要转换协议、自定义完整端点或非 Claude 模型时，请开启模型映射。"
                 fullUrlHint={
                   needsModelMapping && apiFormat === "gemini_native"
                     ? t("providerForm.fullUrlHintGeminiNative")
@@ -972,7 +1119,7 @@ export function ClaudeDesktopProviderForm({
                 }
                 showManageButton={false}
                 showFullUrlToggle={!usesManagedOAuth && needsModelMapping}
-                isFullUrl={isFullUrl}
+                isFullUrl={needsModelMapping && isFullUrl}
                 onFullUrlChange={setIsFullUrl}
               />
             )}
@@ -1009,7 +1156,11 @@ export function ClaudeDesktopProviderForm({
                   websiteUrl={apiKeyLinkWebsiteUrl}
                   isPartner={apiKeyLinkIsPartner}
                   partnerPromotionKey={apiKeyLinkPromotionKey}
-                  help="密钥只保存在本机，写入 Claude Desktop 的第三方接入配置。"
+                  help={
+                    needsModelMapping
+                      ? "第三方密钥由 Chimera 保存和使用，Claude Desktop 只接收本地路由令牌。"
+                      : "直连要求上游支持 Bearer 认证。启用后，Claude Desktop 会在本机保存并使用此密钥。"
+                  }
                 />
               ))}
             <MoreInfoFields form={form} />
@@ -1020,7 +1171,10 @@ export function ClaudeDesktopProviderForm({
           <section className="editor-protocol" aria-labelledby="desktop-models">
             <div className="editor-section-head">
               <h3 id="desktop-models">协议与模型</h3>
-              <SectionStatus missing={protocolMissing} />
+              <SectionStatus
+                missing={protocolMissing}
+                issue={protocolProblem ? "请检查协议" : undefined}
+              />
             </div>
 
             <div className="toggle-list editor-toggle-card">
@@ -1031,18 +1185,20 @@ export function ClaudeDesktopProviderForm({
                   defaultValue: "需要模型映射",
                 })}
                 note={
-                  needsModelMapping
-                    ? t("claudeDesktop.modelMappingOnHint", {
-                        defaultValue:
-                          "将 Desktop 角色映射到上游模型，使用期间需保持本地路由开启。",
-                      })
-                    : t("claudeDesktop.modelMappingOffHint", {
-                        defaultValue:
-                          "上游模型名与 Desktop 角色不一致时，请开启映射。",
-                      })
+                  needsHeaderKey && !usesManagedOAuth
+                    ? "此线路使用 x-api-key，不能直接作为 Bearer 发送，需要 Chimera 本地路由。"
+                    : needsModelMapping
+                      ? t("claudeDesktop.modelMappingOnHint", {
+                          defaultValue:
+                            "将 Desktop 角色映射到上游模型，使用期间需保持本地路由开启。",
+                        })
+                      : t("claudeDesktop.modelMappingOffHint", {
+                          defaultValue:
+                            "上游模型名与 Desktop 角色不一致时，请开启映射。",
+                        })
                 }
                 checked={needsModelMapping}
-                disabled={usesManagedOAuth}
+                disabled={usesManagedOAuth || needsHeaderKey}
                 onChange={handleModelMappingChange}
               />
             </div>
@@ -1057,6 +1213,26 @@ export function ClaudeDesktopProviderForm({
                 onChange={setApiFormat}
               />
             )}
+
+            {!usesManagedOAuth &&
+              (!needsModelMapping || apiFormat === "anthropic") && (
+                <EditorChoice<ApiKeyField>
+                  name="claude-desktop-anthropic-auth"
+                  label="认证方式"
+                  help={ANTHROPIC_AUTH_HELP}
+                  options={ANTHROPIC_AUTH_OPTIONS}
+                  value={authField}
+                  onChange={(field) => {
+                    if (field === "ANTHROPIC_API_KEY" && !needsModelMapping) {
+                      // Direct Desktop always sends Bearer. Keep the chosen key
+                      // and move to a native Messages route, not a stale format.
+                      setApiFormat("anthropic");
+                      handleModelMappingChange(true);
+                    }
+                    setApiKeyField(field);
+                  }}
+                />
+              )}
 
             {needsModelMapping && (
               <div className="advanced-group model-mapping">
@@ -1198,7 +1374,7 @@ export function ClaudeDesktopProviderForm({
                     <small>
                       {t("claudeDesktop.directModelListHint", {
                         defaultValue:
-                          "仅当供应商的 /v1/models 不可用或没有返回 Claude Desktop 可识别的 Sonnet / Opus / Haiku 模型名时填写；勾选 1M 会向 Claude Desktop 声明支持 1M 上下文。",
+                          "仅当供应商的 /v1/models 不可用或没有返回 Claude Desktop 可识别的 Sonnet / Opus / Fable / Haiku 模型名时填写；勾选 1M 会向 Claude Desktop 声明支持 1M 上下文。",
                       })}
                     </small>
                     <span className="mapping-heading-actions">
@@ -1313,7 +1489,12 @@ export function ClaudeDesktopProviderForm({
                         : summaryModels.join("、") || "由 Claude Desktop 选择",
                     ],
                     ["协议", summaryProtocol],
-                    ["写入", "Claude Desktop 的第三方接入配置"],
+                    [
+                      "启用后",
+                      needsModelMapping
+                        ? "通过 Chimera 本地路由转发"
+                        : "Claude Desktop 直连上游",
+                    ],
                   ]
             }
           >

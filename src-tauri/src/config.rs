@@ -22,6 +22,28 @@ use crate::error::AppError;
 #[allow(dead_code)]
 pub mod cas;
 
+/// 监听地址 + 端口拼成 SocketAddr。不能拼字符串再 parse：裸 IPv6（`::1`）拼出来是
+/// `::1:15721`，`SocketAddr` 只认 `[::1]:15721`（#9743）。方括号写法也收；`localhost`
+/// 是旧库可能留下的值，按 IPv4 回环处理。
+// Adapted from farion1231/cc-switch 52752710 (MIT)
+pub(crate) fn listen_socket_addr(
+    listen_address: &str,
+    port: u16,
+) -> Result<std::net::SocketAddr, std::net::AddrParseError> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let host = listen_address.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()?
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) fn is_wsl_path(path: &Path) -> bool {

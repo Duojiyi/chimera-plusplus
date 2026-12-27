@@ -46,6 +46,127 @@ impl Drop for TestHome {
     }
 }
 
+fn seed_codex_import_review(state: &AppState) -> String {
+    let line = crate::provider::Provider::with_id(
+        "review".into(),
+        "Review".into(),
+        serde_json::json!({"auth": {}, "config": "model = 'demo'\nnotify = ['do-not-include-value']\n"}),
+        None,
+    );
+    state.db.save_provider("codex", &line).unwrap();
+    super::review_imported_codex_config(state).unwrap();
+    let review = super::pending_codex_import_review(state).unwrap().unwrap();
+    let json = serde_json::to_value(review).unwrap();
+    assert!(!json.to_string().contains("do-not-include-value"));
+    json["reviewId"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+#[serial_test::serial]
+fn identical_imports_still_get_distinct_review_ids() {
+    let _home = TestHome::new();
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let first = seed_codex_import_review(&state);
+    let second = seed_codex_import_review(&state);
+    assert!(!first.is_empty() && !second.is_empty());
+    assert_ne!(first, second);
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_import_review_gets_one_stable_id_and_cannot_confirm_a_later_batch() {
+    let _home = TestHome::new();
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    state.db.set_setting(super::CODEX_IMPORT_REVIEW_KEY,
+        r#"{"providers":[{"id":"old","name":"old","stripped":["notify"],"needsConfirmation":[]}]}"#).unwrap();
+    let first = super::read_codex_import_review_locked(&state)
+        .unwrap()
+        .unwrap();
+    assert!(!first.review_id.is_empty());
+    assert_eq!(
+        super::read_codex_import_review_locked(&state)
+            .unwrap()
+            .unwrap(),
+        first
+    );
+    let second = seed_codex_import_review(&state);
+    for id in ["", first.review_id.as_str()] {
+        let err = super::confirm_codex_review(&state, id)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("批次已变化"), "{err}");
+        assert_eq!(
+            super::read_codex_import_review_locked(&state)
+                .unwrap()
+                .unwrap()
+                .review_id,
+            second
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn failed_review_sync_is_retryable_and_never_rewrites_an_unrelated_visible_tool() {
+    let home = TestHome::new();
+    let db = Arc::new(Database::memory().unwrap());
+    let state = AppState::new(db.clone());
+    let settings = crate::settings::AppSettings {
+        visible_apps: Some(crate::settings::VisibleApps {
+            claude: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::settings::update_settings(settings).unwrap();
+    let second = seed_codex_import_review(&state);
+    db.set_current_provider("codex", "review").unwrap();
+    let mut codex = db.get_provider_by_id("review", "codex").unwrap().unwrap();
+    let claude = crate::provider::Provider::with_id(
+        "other".into(),
+        "other".into(),
+        serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"https://example.invalid"}}),
+        None,
+    );
+    db.save_provider("claude", &claude).unwrap();
+    db.set_current_provider("claude", "other").unwrap();
+    let unrelated = crate::config::get_claude_settings_path();
+    assert!(unrelated.starts_with(home.dir.path()));
+    std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+    let untouched = r#"{"theme":"untouched"}"#;
+    std::fs::write(&unrelated, untouched).unwrap();
+
+    // A selected but unreadable row is not a successful projection.
+    db.conn.lock().unwrap().execute("UPDATE providers SET settings_config = 'bad-json' WHERE app_type='codex' AND id='review'",[]).unwrap();
+    assert!(super::confirm_codex_review(&state, &second).is_err());
+    assert_eq!(
+        super::read_codex_import_review_locked(&state)
+            .unwrap()
+            .unwrap()
+            .review_id,
+        second
+    );
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), untouched);
+    codex.meta = Some(crate::provider::ProviderMeta {
+        api_format: Some("openai_responses".into()),
+        ..Default::default()
+    });
+    codex.settings_config = serde_json::json!({"auth":{"OPENAI_API_KEY":"test-only"},"config":"model = 'demo'\nmodel_provider = 'review'\n[model_providers.review]\nname='Review'\nbase_url='https://review.invalid/v1'\nwire_api='responses'\n"});
+    db.save_provider("codex", &codex).unwrap();
+    db.set_current_provider("codex", "review").unwrap();
+    super::confirm_codex_review(&state, &second).unwrap();
+    assert!(super::read_codex_import_review_locked(&state)
+        .unwrap()
+        .is_none());
+    assert!(super::confirm_codex_review(&state, &second).is_err());
+    assert!(
+        std::fs::read_to_string(crate::codex_config::get_codex_config_path())
+            .unwrap()
+            .contains("review.invalid")
+    );
+    assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), untouched);
+}
+
 async fn finish<T>(future: impl std::future::Future<Output = T>) -> T {
     // A timeout bounds a broken test, but is never used to infer ordering.
     tokio::time::timeout(Duration::from_secs(10), future)

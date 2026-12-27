@@ -228,6 +228,7 @@ export function UsageView() {
   const [syncing, setSyncing] = useState(runningInTauri);
   const [syncFailure, setSyncFailure] = useState("");
   const [sessionFiles, setSessionFiles] = useState<number | null>(null);
+  const [coverageAll, setCoverageAll] = useState(false);
   const [coverage, setCoverage] = useState<SessionSyncResult | null>(null);
   const [rebuilding, setRebuilding] = useState(false);
   const rebuildingRef = useRef(false);
@@ -272,9 +273,39 @@ export function UsageView() {
   latestAppFilter.current = appFilter;
   latestConversationQuery.current = conversationQuery;
 
+  // Never paint or export an old tool's window under another tool's label.
+  // Invalidate even the optional rankings and delayed conversation search.
+  const changeAppFilter = useCallback((next: AppTypeFilter) => {
+    if (next === latestAppFilter.current || rebuildingRef.current) return;
+    latestAppFilter.current = next;
+    requestId.current += 1;
+    conversationRequest.current += 1;
+    displayedWindow.current = null;
+    fetchedConversationQuery.current = "";
+    setConversationQuery("");
+    setConversations(null);
+    setConversationsAvailable(false);
+    setConversationsLoading(false);
+    setProviders(null);
+    setAllProvidersOpen(false);
+    setAllModelsOpen(false);
+    setRebuildDialogOpen(false);
+    setRebuildError("");
+    setRebuildResult(null);
+    setSummary(null);
+    setTrends([]);
+    setModels([]);
+    setStatsError("");
+    setSyncFailure("");
+    setLoadedAt(null);
+    setLoadedHourly(false);
+    setRangeLoading(true);
+    setAppFilter(next);
+  }, []);
+
   const loadConversations = useCallback(async () => {
     const statsWindow = displayedWindow.current;
-    if (!statsWindow) return;
+    if (!statsWindow || latestAppFilter.current !== "codex") return;
     const { start, end } = statsWindow;
     const nextId = ++conversationRequest.current;
     const query = latestConversationQuery.current.trim();
@@ -323,6 +354,8 @@ export function UsageView() {
           usageApi.getModelStats(start, end, selectedApp),
         ]);
         if (nextRequestId !== requestId.current) return;
+        conversationRequest.current += 1;
+        setConversationsLoading(false);
         displayedWindow.current = { id: nextRequestId, start, end };
         setLoadedRange(selectedRange);
         setLoadedHourly(usageTrendsAreHourly(start, end));
@@ -360,6 +393,7 @@ export function UsageView() {
           }
           setSyncing(false);
           setSyncFailure("");
+          setCoverageAll(syncAll);
           setSessionFiles(result.filesScanned);
           setCoverage(result);
           if (!result.imported) return;
@@ -378,7 +412,8 @@ export function UsageView() {
           sessionSync.current = null;
           sessionSyncIsAll.current = false;
           setSyncing(false);
-          setSyncFailure(String(reason));
+          if (syncAll || latestAppFilter.current === "codex")
+            setSyncFailure(String(reason));
         },
       );
     },
@@ -485,7 +520,12 @@ export function UsageView() {
   }, [conversationQuery, loadConversations]);
 
   const rebuildUsage = useCallback(async () => {
-    if (!runningInTauri || rebuildingRef.current) return;
+    if (
+      !runningInTauri ||
+      rebuildingRef.current ||
+      latestAppFilter.current !== "codex"
+    )
+      return;
     rebuildingRef.current = true;
     setRebuildDialogOpen(false);
     setRebuilding(true);
@@ -495,6 +535,7 @@ export function UsageView() {
       const result = await usageApi.rebuildCodexUsage();
       if (!mountedRef.current) return;
       setRebuildResult(result);
+      setCoverageAll(false);
       setSessionFiles(result.filesScanned);
       setCoverage(result);
       toast.success("Codex 用量重建完成", {
@@ -569,26 +610,27 @@ export function UsageView() {
       ? `正在加载 ${usageRangeTitles[range]} · 下方暂时显示 ${usageRangeTitles[loadedRange]}`
       : "";
 
+  const hasRelevantSync = coverageAll || appFilter === "codex";
   const filesNote = !runningInTauri
     ? "浏览器预览不读取"
     : syncing
       ? "正在同步…"
       : syncFailure
         ? "同步失败"
-        : sessionFiles !== null
-          ? `已读取 ${n(sessionFiles)} 个`
+        : hasRelevantSync && sessionFiles !== null
+          ? `${coverageAll ? "全部应用" : ""}已读取 ${n(sessionFiles)} 个`
           : "等待同步";
 
   const activeAppLabel =
     appFilter === "all" ? "本机工具" : APP_FILTER_LABELS[appFilter];
   const emptyTitle = !runningInTauri
     ? "浏览器预览不读取本机会话记录"
-    : sessionFiles === 0
+    : hasRelevantSync && sessionFiles === 0
       ? `本机还没有 ${activeAppLabel} 会话记录`
       : `${usageRangeTitles[displayedRange]}没有 ${activeAppLabel} 用量记录`;
   const emptyText = !runningInTauri
     ? "在 Chimera++ 应用里打开用量页，即可查看本机记录。"
-    : sessionFiles === 0
+    : hasRelevantSync && sessionFiles === 0
       ? `用量来自 ${activeAppLabel} 在本机保存的会话记录。完成一次对话后，点“刷新”即可看到。`
       : `换个时间范围看看，或在 ${activeAppLabel} 完成对话后点“刷新”。`;
 
@@ -624,7 +666,15 @@ export function UsageView() {
             ? `统计加载完成，${usageRangeTitles[loadedRange]}共 ${compactTokens(total)} 词元`
             : "";
 
+  const canExport =
+    hasData &&
+    !preview &&
+    !rangeLoading &&
+    !rebuilding &&
+    !statsError &&
+    loadedRange === range;
   const exportUsage = () => {
+    if (!canExport) return;
     const rows = [
       ["日期", "请求数", "总词元", "输入", "输出", "缓存"],
       ...trends.map((day) => [
@@ -641,7 +691,7 @@ export function UsageView() {
     link.href = URL.createObjectURL(
       new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" }),
     );
-    link.download = `chimera-usage-${loadedRange}.csv`;
+    link.download = `chimera-usage-${appFilter}-${loadedRange}.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
   };
@@ -725,38 +775,44 @@ export function UsageView() {
               </button>
             ))}
           </div>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="usage-icon-button"
-                aria-label="更多统计操作"
-                disabled={busy || preview}
-              >
-                <MoreHorizontal size={16} aria-hidden="true" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                onSelect={() => setRebuildDialogOpen(true)}
-                disabled={!runningInTauri || busy}
-              >
-                <RotateCcw size={15} /> 重建用量
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {appFilter === "codex" && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="usage-icon-button"
+                  aria-label="更多统计操作"
+                  disabled={busy || preview}
+                >
+                  <MoreHorizontal size={16} aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  onSelect={() => setRebuildDialogOpen(true)}
+                  disabled={!runningInTauri || busy}
+                >
+                  <RotateCcw size={15} /> 重建用量
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <button
             type="button"
             className="usage-secondary-button"
             onClick={exportUsage}
-            disabled={!hasData || preview}
+            disabled={!canExport}
             aria-label="导出 CSV"
             title={
               preview
                 ? "设计示例不导出"
-                : hasData
-                  ? "导出所选范围的每日用量（CSV）"
-                  : "没有可导出的用量"
+                : rangeLoading || rebuilding
+                  ? "统计更新中，完成后可导出"
+                  : statsError || loadedRange !== range
+                    ? "请先刷新当前范围的统计"
+                    : hasData
+                      ? `导出 ${activeAppLabel} 所选范围的用量（CSV）`
+                      : "没有可导出的用量"
             }
           >
             导出
@@ -791,7 +847,7 @@ export function UsageView() {
               key={type}
               type="button"
               className={`usage-app-filter-btn${active ? " is-active" : ""}`}
-              onClick={() => setAppFilter(type)}
+              onClick={() => changeAppFilter(type)}
               disabled={rangeLocked}
               title={label}
               aria-label={label}
@@ -887,7 +943,7 @@ export function UsageView() {
           </button>
         </div>
       )}
-      <UsageCoverageNote result={coverage} />
+      <UsageCoverageNote result={hasRelevantSync ? coverage : null} />
 
       <section
         className={`usage-totals${rangeStatus ? " is-stale" : ""}`}
@@ -1174,7 +1230,7 @@ export function UsageView() {
               rangePreset={displayedRange}
               initialAppType={appFilter}
               appType={appFilter}
-              onAppTypeChange={setAppFilter}
+              onAppTypeChange={changeAppFilter}
               refreshStamp={loadedAt ?? undefined}
             />
           </Suspense>
@@ -1289,7 +1345,7 @@ export function UsageView() {
         </div>
       )}
 
-      {hasData && conversationsAvailable && (
+      {appFilter === "codex" && hasData && conversationsAvailable && (
         <ConversationUsageSection
           report={conversations}
           loading={conversationsLoading}
@@ -1339,7 +1395,7 @@ export function UsageView() {
         </DialogContent>
       </Dialog>
       <ConfirmDialog
-        isOpen={rebuildDialogOpen}
+        isOpen={appFilter === "codex" && rebuildDialogOpen}
         title="重建 Codex 用量？"
         message="Chimera++ 会先备份当前数据库，再清理仅来自 Codex 会话的用量数据并重新扫描。代理记录和其他本地数据不会被删除。"
         confirmText="备份并重建"

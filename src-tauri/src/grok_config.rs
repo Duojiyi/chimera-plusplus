@@ -290,6 +290,9 @@ pub fn apply_proxy_takeover(
     token_placeholder: &str,
 ) -> Result<String, AppError> {
     let updated = update_selected_model_string(config_toml, "base_url", proxy_base_url)?;
+    // The local adapter accepts Responses; the stored line still describes
+    // the upstream protocol used by the proxy.
+    let updated = update_selected_model_string(&updated, "api_backend", "responses")?;
     update_selected_model_string(&updated, "api_key", token_placeholder)
 }
 

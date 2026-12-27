@@ -357,9 +357,6 @@ pub struct CodexUsageRebuildResult {
     pub backup_path: Option<String>,
     #[serde(flatten)]
     pub sync: crate::services::session_usage::SessionSyncResult,
-    /// Complete JSONL lines that were oversized, not UTF-8 or not JSON and
-    /// were skipped instead of stopping the rebuild.
-    pub skipped_lines: u32,
     /// Imported records whose event had no valid timestamp, dated from the
     /// nearest earlier timestamp in the same file.
     pub undated_events: u32,
@@ -381,7 +378,6 @@ pub async fn rebuild_codex_usage(
         Ok(CodexUsageRebuildResult {
             backup_path,
             sync,
-            skipped_lines: report.skipped_lines,
             undated_events: report.undated_events,
         })
     })

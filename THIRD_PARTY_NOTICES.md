@@ -72,6 +72,22 @@ Gemini replay matching (`50ebdaba7b`), Responses reasoning content
 (`9508d02945`), OpenCode clock correction (`029a67b85f`) and MiniMax Code
 advisor usage (`8ef5da9a4a55`).
 
+Adaptations from CC Switch v4.0.62–v4.0.63:
+
+- Claude Desktop 5.6 model catalog IDs (`2540a2e91`) and in-place library
+  metadata updates (`8bd49eb5993e`, `src-tauri/src/claude_desktop_config.rs`).
+- Native Responses reasoning IDs and turn-level effort changes (`d46474021`,
+  `faaabf99e`, `866a655f7`, under `src-tauri/src/proxy/providers/`).
+- Gemini endpoint normalization (`a91ff07b9`, `proxy/gemini_url.rs`) and
+  stream diagnostics (`6da6f679f`, `7d5eaa6df`, `proxy/response_processor.rs`
+  and `proxy/response_processor/gemini.rs` under `src-tauri/src/`).
+- New OpenCode Go endpoints and the Kimi For Coding context window
+  (`5e9758126`, `db9f65cce`, under `src/config/`); standard model pricing
+  (`db7e77036`, `8a859cdef`, `src-tauri/src/database/schema.rs`).
+
+The shared listener address parser in `src-tauri/src/config.rs` was moved
+from the existing server implementation (CC Switch `52752710`).
+
 ## Codex App Manager
 
 Source: https://github.com/Wangnov/Codex-App-Manager
@@ -101,6 +117,16 @@ Licensed under the MIT License. The compare-and-swap file primitives, the Codex 
 classifier, the account display-metadata validators and the official quota lookup are
 adapted from it; adapted files carry an attribution header. The full license text is
 available from the upstream repository.
+
+### Codex-X failover model selection (v2.9.13)
+
+The automatic fallback and primary-recovery rules in
+`src-tauri/src/proxy/providers/codex.rs`, `src-tauri/src/proxy/provider_router.rs`
+and `src-tauri/src/proxy/forwarder.rs` adapt the model-selection behavior in
+Codex-X `apps/desktop/src-tauri/src/failover/proxy.rs` at v0.3.38,
+`e8003c6f7ee20913261f003550c5f5b81509496c` (MIT, copyright (c) 2026 yynxxxxx;
+license below). Queue snapshots, per-model routes and bridge selection use
+Chimera++'s own request pipeline.
 
 ### Codex-X note validation (v2.8.0)
 

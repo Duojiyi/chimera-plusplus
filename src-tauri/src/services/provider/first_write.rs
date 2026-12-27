@@ -62,14 +62,27 @@ pub(crate) fn preservation(app: &AppType) -> FirstWritePreservation {
     }
 }
 
-fn marker_key(app: &AppType) -> String {
-    format!("{MARKER_PREFIX}{}", app.as_str())
+fn marker_key(app: &AppType) -> Result<String, AppError> {
+    // The database may be restored on another device. Never use its old
+    // per-tool bit as proof that this set of files has already been saved.
+    // Store no user path in the marker.
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for path in live_backup::live_files(app)? {
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+    }
+    Ok(format!(
+        "{MARKER_PREFIX}{}:{:x}",
+        app.as_str(),
+        digest.finalize()
+    ))
 }
 
-/// Takes the first-write backup once per tool. Returns `None` when this is
+/// Takes the first-write backup once per tool and set of Live paths. Returns `None` when this is
 /// not the first write, otherwise whether a live file existed.
 fn claim_first_write(state: &AppState, app: &AppType) -> Result<Option<bool>, AppError> {
-    let key = marker_key(app);
+    let key = marker_key(app)?;
     if state.db.get_setting(&key)?.is_some() {
         return Ok(None);
     }

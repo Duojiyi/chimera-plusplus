@@ -151,6 +151,57 @@ afterAll(() => {
 });
 
 describe("UsageView", () => {
+  it("never displays or exports the previous tool's data while switching or after a failed switch", async () => {
+    const user = userEvent.setup();
+    api.syncCodexSessionUsage.mockResolvedValue({
+      ...sync,
+      imported: 0,
+      skippedLines: 2,
+    });
+    api.syncSessionUsage.mockResolvedValue({ ...sync, imported: 0 });
+    const conversations =
+      deferred<Awaited<ReturnType<typeof usageApi.getUsageByConversation>>>();
+    api.getUsageByConversation.mockReturnValueOnce(conversations.promise);
+    render(<UsageView />);
+    await loaded();
+    expect(screen.getByText("涉及 2 行记录")).toBeVisible();
+    const pending = deferred<UsageSummary>();
+    api.getUsageSummary.mockReturnValueOnce(pending.promise);
+    const filter = screen.getByRole("group", { name: "应用范围" });
+    await user.click(
+      within(filter).getByRole("button", { name: "Claude Code" }),
+    );
+    expect(screen.getByRole("button", { name: "导出 CSV" })).toBeDisabled();
+    expect(screen.queryByTitle("2,000 词元")).not.toBeInTheDocument();
+    await act(async () => pending.reject(new Error("new tool unavailable")));
+    await loaded(/^无法读取用量统计$/);
+    expect(screen.getByRole("alert")).toHaveTextContent("new tool unavailable");
+    expect(screen.getByRole("button", { name: "导出 CSV" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    await loaded();
+    expect(screen.getByRole("button", { name: "导出 CSV" })).toBeEnabled();
+    await act(async () =>
+      conversations.resolve({
+        conversations: [],
+        totalConversations: 0,
+        matchedConversations: 0,
+        unattributedRequests: 2,
+        unattributedTokens: 27,
+      }),
+    );
+    expect(screen.queryByText("按对话汇总")).not.toBeInTheDocument();
+    expect(api.getUsageByConversation).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not silently export a different time range after a failed request", async () => {
+    render(<UsageView />);
+    await loaded();
+    api.getUsageTrends.mockRejectedValueOnce(new Error("range failed"));
+    await userEvent.click(screen.getByRole("button", { name: "近 30 天" }));
+    await loaded(STALE_STATUS);
+    expect(screen.getByRole("button", { name: "导出 CSV" })).toBeDisabled();
+  });
+
   it("exports CSV with a UTF-8 BOM, real line breaks and six correctly ordered columns", async () => {
     api.getUsageTrends.mockResolvedValue([
       day,
@@ -638,6 +689,48 @@ describe("UsageView", () => {
     expect(api.syncCodexSessionUsage).toHaveBeenCalledTimes(1);
     expect(await openRebuild(user)).toBeVisible();
   });
+
+  it.each(["success", "error"])(
+    "never offers a Codex-only rebuild or its %s notice on other tools",
+    async (outcome) => {
+      const user = userEvent.setup();
+      if (outcome === "error") {
+        api.rebuildCodexUsage.mockRejectedValueOnce(new Error("backup failed"));
+      }
+      render(<UsageView />);
+      await loaded();
+      const dialog = await openRebuild(user);
+      await user.click(
+        within(dialog).getByRole("button", { name: "备份并重建" }),
+      );
+      expect(
+        await screen.findByText(
+          outcome === "error" ? /重建未完成/ : /重建完成/,
+        ),
+      ).toBeVisible();
+      await loaded();
+      const filters = within(screen.getByRole("group", { name: "应用范围" }));
+      for (const name of ["Claude Code", "全部"]) {
+        await user.click(
+          filters.getByRole("button", { name: new RegExp(name) }),
+        );
+        await loaded();
+        expect(
+          screen.queryByRole("button", { name: "更多统计操作" }),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByText(/重建未完成|重建完成|重新尝试/),
+        ).not.toBeInTheDocument();
+      }
+      await user.click(filters.getByRole("button", { name: "Codex" }));
+      await loaded();
+      expect(
+        screen.getByRole("button", { name: "更多统计操作" }),
+      ).toBeEnabled();
+      expect(screen.queryByText(/重建未完成|重建完成/)).not.toBeInTheDocument();
+      expect(api.rebuildCodexUsage).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("offers a confirmed retry after rebuild failure without losing previous data", async () => {
     const user = userEvent.setup();

@@ -90,6 +90,27 @@ describe("settings application update", () => {
     );
   });
 
+  it.each([
+    ["portable", "手动下载", "便携版"],
+    ["unknown", "重新检查", "无法识别"],
+  ] as const)(
+    "never promises an automatic install for %s",
+    (delivery, label, reason) => {
+      useUpdateMock.mockReturnValue({ ...useUpdateMock(), delivery });
+      render(
+        <ThemeProvider>
+          <NewSettingsView />
+        </ThemeProvider>,
+      );
+      fireEvent.click(screen.getByRole("link", { name: "更新" }));
+      expect(screen.getByRole("button", { name: label })).toBeEnabled();
+      expect(
+        document.querySelector(".settings-app-update-copy"),
+      ).toHaveTextContent(reason);
+      expect(screen.queryByText(/下载并安装|安装并重启/)).toBeNull();
+    },
+  );
+
   it("changes the primary action after the package has been staged", () => {
     useUpdateMock.mockReturnValue({
       hasUpdate: true,

@@ -8,6 +8,33 @@ const AboutSection = lazy(() =>
   import("./AboutSection").then((module) => ({ default: module.AboutSection })),
 );
 
+const registeredIds = new Set(registry.map(({ id }) => id));
+
+function isRegistry(rows: ToolInfo[]): boolean {
+  if (!Array.isArray(rows)) return false;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (
+      !row ||
+      typeof row !== "object" ||
+      !registeredIds.has(row.id) ||
+      seen.has(row.id) ||
+      (row.mode !== "switch" && row.mode !== "additive") ||
+      !["importConfirm", "importOnly", "reject"].includes(row.deeplink) ||
+      typeof row.tray !== "boolean" ||
+      typeof row.proxy !== "boolean" ||
+      !Array.isArray(row.liveFiles) ||
+      row.liveFiles.length === 0 ||
+      !row.liveFiles.every(
+        (path) => typeof path === "string" && path.trim().length > 0,
+      )
+    )
+      return false;
+    seen.add(row.id);
+  }
+  return true;
+}
+
 export function ToolRegistryPanel({
   settings,
   native,
@@ -35,7 +62,7 @@ export function ToolRegistryPanel({
       .list()
       .then((rows) => {
         // Never render a malformed reply as an empty or partial registry.
-        if (!Array.isArray(rows)) throw new Error("invalid tool registry");
+        if (!isRegistry(rows)) throw new Error("invalid tool registry");
         if (!cancelled) setTools(rows);
       })
       .catch(() => {
@@ -130,8 +157,10 @@ export function ToolRegistryPanel({
                     : tool.deeplink === "importOnly"
                       ? "仅导入，不激活"
                       : "导入前确认"}{" "}
-                  · 托盘：{tool.tray ? "支持" : "不支持"} · 代理：
-                  {tool.proxy ? "支持" : "不支持"}
+                  · 托盘：{tool.tray ? "支持" : "不支持"} ·{" "}
+                  {tool.id === "claude-desktop"
+                    ? "模型映射：启动时单独恢复，使用期间请保持 Chimera 运行"
+                    : `启动时恢复接管：${tool.proxy ? "支持" : "不支持"}`}
                 </p>
                 <p>
                   注册表只描述配置适配范围；显示偏好与线路配置不代表已安装，请以上方安装检测为准。

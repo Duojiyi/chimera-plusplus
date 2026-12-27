@@ -51,6 +51,7 @@ pub fn sync_gemini_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
         files_scanned: files.len() as u32,
         suspected_duplicates: 0,
         deferred_files: 0,
+        skipped_lines: 0,
         errors: vec![],
     };
 

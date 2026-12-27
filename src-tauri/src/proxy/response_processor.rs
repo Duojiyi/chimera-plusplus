@@ -13,6 +13,7 @@ use super::{
     usage::parser::TokenUsage,
     ProxyError,
 };
+mod gemini;
 use crate::database::PRICING_SOURCE_REQUEST;
 use crate::security_limits::MAX_PROXY_RESPONSE_BYTES;
 use axum::http::{header::HeaderMap, HeaderName};
@@ -398,6 +399,7 @@ type UsageCallbackWithTiming = Arc<dyn Fn(Vec<Value>, Option<u64>) + Send + Sync
 #[derive(Clone)]
 pub struct SseUsageCollector {
     inner: Arc<SseUsageCollectorInner>,
+    gemini: Option<Arc<gemini::GeminiStreamProgress>>,
 }
 
 struct SseUsageCollectorInner {
@@ -470,6 +472,7 @@ impl SseUsageCollector {
     ) -> Self {
         let on_complete: UsageCallbackWithTiming = Arc::new(callback);
         Self {
+            gemini: None,
             inner: Arc::new(SseUsageCollectorInner {
                 events: Mutex::new(Vec::new()),
                 first_output_time: OnceLock::new(),
@@ -492,6 +495,9 @@ impl SseUsageCollector {
     /// 在每个 SSE data 事件到达时调用，按协议识别首个真实输出 token 时间（semantic TTFT）。
     // Adapted from farion1231/cc-switch d4290287 (MIT)
     pub fn observe_data(&self, event_name: Option<&str>, data: &str) {
+        if let Some(progress) = &self.gemini {
+            progress.observe(data);
+        }
         if self.inner.first_output_time.get().is_some() {
             return;
         }
@@ -726,67 +732,71 @@ pub(crate) fn create_usage_collector(
     let model_extractor = parser_config.model_extractor;
     let session_id = ctx.usage_session_id();
 
-    Some(SseUsageCollector::new(
+    let gemini = (parser_config.app_type_str == "gemini" && (200..300).contains(&status_code))
+        .then(|| Arc::new(gemini::GeminiStreamProgress::default()));
+    let progress = gemini.clone();
+    let mut collector = SseUsageCollector::new(
         start_time,
         parser_config.stream_event_filter,
         move |events, first_token_ms| {
-            if let Some(usage) = stream_parser(&events) {
-                let model = model_extractor(&events, &fallback_model);
-                let latency_ms = start_time.elapsed().as_millis() as u64;
+            let usage = stream_parser(&events).unwrap_or_default();
+            let model = model_extractor(&events, &fallback_model);
+            let latency_ms = start_time.elapsed().as_millis() as u64;
+            let state = state.clone();
+            let provider_id = provider_id.clone();
+            let session_id = session_id.clone();
+            let request_model = request_model.clone();
+            let outbound_model = fallback_model.clone();
 
-                let state = state.clone();
-                let provider_id = provider_id.clone();
-                let session_id = session_id.clone();
-                let request_model = request_model.clone();
-                let outbound_model = fallback_model.clone();
-
-                tokio::spawn(async move {
-                    log_usage_internal(
-                        &state,
-                        &provider_id,
-                        app_type_str,
-                        &model,
-                        &request_model,
-                        &outbound_model,
-                        usage,
+            // Native Gemini session import matches billable rows by token
+            // totals against successes. Preserve that match to avoid charging
+            // twice. Never copy an upstream error body into the request log.
+            if let Some((code, description)) = progress
+                .as_ref()
+                .filter(|_| !usage.has_billable_tokens())
+                .and_then(|p| p.failure(status_code))
+            {
+                tokio::task::spawn_blocking(move || {
+                    let logger = super::usage::logger::UsageLogger::new(&state.db);
+                    let id = usage.dedup_request_id(Some((app_type_str, &provider_id)));
+                    if let Err(e) = logger.log_error_with_context(
+                        id,
+                        provider_id,
+                        app_type_str.to_string(),
+                        model,
+                        code,
+                        description,
                         latency_ms,
-                        first_token_ms,
-                        true, // is_streaming
-                        status_code,
+                        true,
                         session_id,
-                    )
-                    .await;
+                        None,
+                    ) {
+                        log::warn!("[{tag}] 无法记录流式错误: {e}");
+                    }
                 });
-            } else {
-                let model = model_extractor(&events, &fallback_model);
-                let latency_ms = start_time.elapsed().as_millis() as u64;
-                let state = state.clone();
-                let provider_id = provider_id.clone();
-                let session_id = session_id.clone();
-                let request_model = request_model.clone();
-                let outbound_model = fallback_model.clone();
-
-                tokio::spawn(async move {
-                    log_usage_internal(
-                        &state,
-                        &provider_id,
-                        app_type_str,
-                        &model,
-                        &request_model,
-                        &outbound_model,
-                        TokenUsage::default(),
-                        latency_ms,
-                        first_token_ms,
-                        true, // is_streaming
-                        status_code,
-                        session_id,
-                    )
-                    .await;
-                });
-                log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
+                return;
             }
+            tokio::spawn(async move {
+                log_usage_internal(
+                    &state,
+                    &provider_id,
+                    app_type_str,
+                    &model,
+                    &request_model,
+                    &outbound_model,
+                    usage,
+                    latency_ms,
+                    first_token_ms,
+                    true,
+                    status_code,
+                    session_id,
+                )
+                .await;
+            });
         },
-    ))
+    );
+    collector.gemini = gemini;
+    Some(collector)
 }
 
 /// 异步记录使用量
@@ -1247,6 +1257,9 @@ pub fn create_logged_passthrough_stream_with_model_rewrite(
                     } else if inspect_sse_events && !tail.trim().is_empty() {
                         let body = tail.trim_end_matches(['\r', '\n']);
                         inspect_sse_event_block(tag, body, &collector).await;
+                    }
+                    if let Some(progress) = collector.as_ref().and_then(|c| c.gemini.as_ref()) {
+                        progress.eof();
                     }
                     // 流正常结束
                     break;

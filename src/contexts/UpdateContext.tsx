@@ -21,7 +21,8 @@ export interface UpdateDownloadProgress {
   total: number | null;
 }
 
-export type UpdateErrorOperation = "check" | "stage" | "install";
+export type UpdateErrorOperation = "check" | "mode" | "stage" | "install";
+export type UpdateDelivery = "unknown" | "portable" | "installer";
 
 export type InstallUpdateOutcome =
   "started" | "opened_releases" | "unavailable" | "busy";
@@ -29,6 +30,7 @@ export type InstallUpdateOutcome =
 export interface UpdateContextValue {
   // 更新状态
   hasUpdate: boolean;
+  delivery: UpdateDelivery;
   updateInfo: UpdateInfo | null;
   isChecking: boolean;
   isInstalling: boolean;
@@ -53,6 +55,7 @@ export interface UpdateContextValue {
 
 const DEFAULT_UPDATE_CONTEXT: UpdateContextValue = {
   hasUpdate: false,
+  delivery: "unknown",
   updateInfo: null,
   isChecking: false,
   isInstalling: false,
@@ -135,6 +138,7 @@ export const UPDATE_CHECK_POLL_MS = 60 * 1000;
 
 export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [hasUpdate, setHasUpdate] = useState(false);
+  const [delivery, setDelivery] = useState<UpdateDelivery>("unknown");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isChecking, setIsChecking] = useState(false);
   const [isInstalling, setIsInstalling] = useState(false);
@@ -227,10 +231,30 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       const result = await checkForUpdate({ timeout: 30000 });
 
       if (result.status === "available") {
+        // Resolve the installation type before publishing an available version.
+        // Only a positive installer-mode result authorizes staging a package.
+        let mode: UpdateDelivery = "unknown";
+        try {
+          const portable = await settingsApi.isPortable();
+          if (typeof portable !== "boolean") throw new Error("missing mode");
+          mode = portable ? "portable" : "installer";
+        } catch {
+          setError("无法识别安装方式，已暂停自动下载。请重新检查。");
+          setErrorOperation("mode");
+        }
+        if (mode !== "installer") {
+          stageSeqRef.current += 1;
+          stageAttemptedRef.current = null;
+          setIsStaging(false);
+          setStagingProgress(null);
+        }
+        setDelivery(mode);
         setHasUpdate(true);
         setUpdateInfo(result.info);
         setStagedVersion((current) =>
-          current === result.info.availableVersion ? current : null,
+          mode === "installer" && current === result.info.availableVersion
+            ? current
+            : null,
         );
 
         setIsDismissed(getDismissedVersion() === result.info.availableVersion);
@@ -286,7 +310,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     LEGACY_DISMISSED_KEYS.forEach(removeStorage);
   }, []);
 
-  // Pre-download in the background as soon as a version is known, so pressing
+  // Pre-download only for confirmed installer builds so pressing
   // 立即更新 installs immediately instead of waiting on a ~13 MB download.
   //
   // Deliberately not gated on isDismissed: dismissing means "stop nagging me",
@@ -295,7 +319,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!isTauri() || isInstallingRef.current || handoffRef.current) return;
     const version = updateInfo?.availableVersion;
-    if (!hasUpdate || !version) {
+    if (!hasUpdate || !version || delivery !== "installer") {
       setIsStaging(false);
       return;
     }
@@ -333,11 +357,19 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
           setStagingProgress(null);
         }
       });
-  }, [hasUpdate, updateInfo?.availableVersion, stagedVersion, isInstalling]);
+  }, [
+    hasUpdate,
+    updateInfo?.availableVersion,
+    stagedVersion,
+    isInstalling,
+    delivery,
+  ]);
 
   const installUpdate = useCallback(async (): Promise<InstallUpdateOutcome> => {
     if (!isTauri()) return "unavailable";
-    if (isInstallingRef.current) return "busy";
+    if (isInstallingRef.current || isCheckingRef.current) return "busy";
+    if (!updateInfo?.availableVersion || delivery === "unknown")
+      return "unavailable";
 
     isInstallingRef.current = true;
     setInstallInfo(updateInfo);
@@ -345,7 +377,9 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     try {
       // 便携版没有可用的 updater 安装器，跳到发布页手动下载，避免直接安装
       // 把运行中的绿色版文件替换掉。
-      if (await settingsApi.isPortable()) {
+      if (delivery === "portable" || (await settingsApi.isPortable())) {
+        setDelivery("portable");
+        setStagedVersion(null);
         await settingsApi.openExternal(
           "https://github.com/Duojiyi/chimera-plusplus/releases",
         );
@@ -399,7 +433,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setIsInstalling(false);
       setInstallInfo(null);
     }
-  }, [checkUpdate, updateInfo]);
+  }, [checkUpdate, updateInfo, delivery]);
 
   // Check shortly after launch and periodically while the app remains open.
   useEffect(() => {
@@ -432,6 +466,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
   const value: UpdateContextValue = {
     hasUpdate: hasUpdate || installInfo !== null,
+    delivery,
     updateInfo: installInfo ?? updateInfo,
     isChecking,
     isInstalling,

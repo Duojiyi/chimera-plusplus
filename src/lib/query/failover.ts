@@ -190,8 +190,8 @@ export function useAutoFailoverEnabled(appType: string) {
   return useQuery({
     queryKey: ["autoFailoverEnabled", appType],
     queryFn: () => failoverApi.getAutoFailoverEnabled(appType),
-    // 默认值为 false（与后端保持一致）
-    placeholderData: false,
+    // An unknown switch state must not look like a confirmed "off".
+    retry: false,
   });
 }
 
@@ -271,6 +271,9 @@ export function useSetAutoFailoverEnabled() {
     onSettled: (_, __, variables) => {
       queryClient.invalidateQueries({
         queryKey: ["autoFailoverEnabled", variables.appType],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["appProxyConfig", variables.appType],
       });
       // 启用/关闭故障转移可能触发：
       // - 立即切到队列 P1（当前供应商变化）

@@ -103,7 +103,11 @@ export default function ToolViewEditor({
         if (appId === "claude-desktop")
           await providersApi.ensureClaudeDesktopOfficialProvider();
         else await providersApi.ensureGrokBuildOfficialProvider();
-        toast.success("官方配置入口已添加，尚未切换或登录");
+        toast.success(
+          appId === "claude-desktop"
+            ? "官方入口已保存，未更改 Claude Desktop 当前登录或线路"
+            : "官方配置入口已添加，尚未切换或登录",
+        );
         onSaved();
         onClose();
         return;
@@ -119,24 +123,47 @@ export default function ToolViewEditor({
         iconColor: values.iconColor,
         category: values.presetCategory ?? provider?.category,
         meta: {
-          ...provider?.meta,
+          // Desktop sends a complete copy, removing obsolete mapping-only
+          // options. Re-merging the old object would silently restore isFullUrl.
+          ...(appId === "claude-desktop" && values.meta ? {} : provider?.meta),
           ...values.meta,
           ...(!provider ? { liveConfigManaged: false } : {}),
         },
       };
       // Creating a saved line is not consent to write the tool's live config.
       const saved = provider
-        ? await providersApi.update(next, appId, provider.id)
+        ? await providersApi.update(
+            next,
+            appId,
+            provider.id,
+            isAdditive ? undefined : { expectedInUse: inUse },
+          )
         : await providersApi.add(next, appId, false);
       if (!saved) throw new Error("保存未成功，请重试");
       toast.success(
         provider
-          ? "线路已保存；已启用线路可能同步更新本机配置"
+          ? appId === "claude-desktop" && inUse
+            ? "当前线路已更新，请完全退出并重开 Claude Desktop。" +
+              (next.meta?.claudeDesktopMode === "proxy"
+                ? "模型映射需要保持 Chimera 运行。"
+                : "")
+            : "线路已保存；已启用线路可能同步更新本机配置"
           : "线路已保存；请在列表中显式切换或启用",
       );
       onSaved();
       onClose();
     } catch (error) {
+      if (
+        provider &&
+        !isAdditive &&
+        String(error).includes("线路使用状态已变化")
+      ) {
+        try {
+          setInUse((await providersApi.getCurrent(appId)) === provider.id);
+        } catch {
+          // The original expectation remains guarded for the next attempt.
+        }
+      }
       toast.error("保存失败", { description: String(error) });
       throw error;
     }

@@ -13,7 +13,7 @@ import { vscodeApi } from "@/lib/api/vscode";
 import { toast } from "sonner";
 import type { Provider } from "@/types";
 vi.mock("@/lib/api/vscode", () => ({
-  vscodeApi: { getLiveProviderSettings: vi.fn() },
+  vscodeApi: { getLiveProviderSettings: vi.fn(), testApiEndpoints: vi.fn() },
 }));
 vi.mock("@/lib/api/providers", () => ({
   providersApi: {
@@ -479,6 +479,298 @@ describe("explicit native configuration import", () => {
 });
 
 describe("Claude Desktop page layout", () => {
+  const official: Provider = {
+    id: "claude-desktop-official",
+    name: "Claude Desktop Official",
+    category: "official",
+    settingsConfig: { baseUrl: "https://official.invalid/ignore" },
+  };
+  const relay: Provider = {
+    id: "relay",
+    name: "Studio",
+    settingsConfig: {
+      env: {
+        ANTHROPIC_BASE_URL:
+          "https://relay.example:8443/tenant-sensitive/v1?key=query-sensitive",
+        ANTHROPIC_AUTH_TOKEN: "sensitive-token",
+      },
+    },
+    meta: {
+      claudeDesktopMode: "proxy",
+      apiFormat: "openai_responses",
+      claudeDesktopModelRoutes: {
+        sonnet: { model: "alpha-1" },
+        opus: { model: "omega-2" },
+        haiku: { model: "alpha-1" },
+      },
+    },
+  };
+  const installed = {
+    supported: true,
+    configured: false,
+    deploymentMode: "official" as const,
+    installationPath: "C:/Local/Claude.exe",
+    proxyRunning: false,
+    staleRawModels: false,
+    missingRouteMappings: false,
+    gatewayTokenConfigured: false,
+  };
+  it("shows one ledger with a truthful default and the Codex toolbar, not redundant setup or current cards", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({ relay });
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    render(<ToolView toolId="claude-desktop" native />);
+    expect(await screen.findByText("默认官方模式")).toBeVisible();
+    const header = within(
+      screen
+        .getByRole("heading", { name: "线路", level: 1 })
+        .closest("header")!,
+    );
+    expect(header.getByText(/同一时间只走一条线路 · 共 2 条/)).toBeVisible();
+    expect(header.getByRole("textbox", { name: "筛选线路" })).toBeVisible();
+    expect(header.getByRole("button", { name: "全部测速" })).toBeEnabled();
+    expect(header.getByRole("button", { name: "添加线路" })).toBeEnabled();
+    expect(screen.getAllByRole("table")).toHaveLength(1);
+    const row = screen
+      .getByText(official.name)
+      .closest<HTMLElement>('[role="row"]')!;
+    expect(within(row).getByText("默认")).toBeVisible();
+    expect(within(row).queryByRole("button", { name: "切换" })).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: /编辑Claude Desktop Official|删除Claude Desktop Official|获取官方安装包|重新检测/,
+      }),
+    ).toBeNull();
+    expect(screen.queryByRole("region", { name: "当前选择的线路" })).toBeNull();
+    expect(screen.queryByText(installed.installationPath)).toBeNull();
+    expect(screen.getByText("alpha-1 等 2 个")).toBeVisible();
+    expect(screen.getByText("Responses")).toBeVisible();
+    expect(providersApi.switchClaudeDesktop).not.toHaveBeenCalled();
+    expect(vscodeApi.testApiEndpoints).not.toHaveBeenCalled();
+  });
+
+  it("filters all mapped models and protocols, clears with Esc and does not steal shortcuts from other surfaces", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({ official, relay });
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    const props = {
+      toolId: "claude-desktop",
+      native: true,
+      onSectionChange: vi.fn(),
+    };
+    const view = render(<ToolView {...props} section="lines" />);
+    await screen.findByText("默认官方模式");
+    const search = screen.getByRole("textbox", { name: "筛选线路" });
+    const shortcut = () =>
+      fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(shortcut()).toBe(false);
+    expect(search).toHaveFocus();
+    for (const key of ["OMEGA-2", "responses", "relay.example", "映射"]) {
+      fireEvent.change(search, { target: { value: key } });
+      expect(screen.getByText(relay.name)).toBeVisible();
+      expect(screen.queryByText(official.name)).toBeNull();
+    }
+    expect(screen.getByText("筛选结果")).toHaveTextContent("1 / 2");
+    fireEvent.click(screen.getByRole("button", { name: "清空筛选框" }));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(screen.getByText(official.name)).toBeVisible();
+    fireEvent.change(search, { target: { value: "sensitive" } });
+    expect(screen.getByText("筛选结果")).toHaveTextContent("0 / 2");
+    expect(screen.getByText("没有匹配的线路。")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "从 Claude Code 导入" }),
+    ).toBeEnabled();
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(search).toHaveValue("sensitive");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(search).toHaveValue("");
+    expect(screen.getByText(official.name)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "客户端与诊断" }));
+    expect(shortcut()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "关闭诊断" }));
+    view.rerender(<ToolView {...props} section="accounts" />);
+    expect(screen.queryByRole("textbox", { name: "筛选线路" })).toBeNull();
+    expect(shortcut()).toBe(true);
+    view.rerender(<ToolView {...props} section="lines" />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑Studio" }));
+    await screen.findByRole("region", { name: "编辑器 Studio" });
+    expect(shortcut()).toBe(true);
+    expect(vscodeApi.testApiEndpoints).not.toHaveBeenCalled();
+  });
+
+  it("tests only distinct HTTP origins on demand, excludes official, credential URLs and non-HTTP data", async () => {
+    const direct = (id: string, baseUrl: string): Provider => ({
+      id,
+      name: id,
+      settingsConfig: { baseUrl },
+    });
+    vi.mocked(providersApi.getAll).mockResolvedValue({
+      official,
+      relay,
+      second: direct("second", "https://relay.example:8443/private"),
+      invalid: direct(
+        "invalid",
+        "https://user:pass-sensitive@invalid.example/v1",
+      ),
+      nonhttp: direct("nonhttp", "file:///path-sensitive"),
+      local: direct("local", "http://localhost:8111/v1"),
+    });
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    vi.mocked(vscodeApi.testApiEndpoints).mockResolvedValue([
+      { url: "https://relay.example:8443", latency: 25 },
+      { url: "http://localhost:8111", latency: 2 },
+    ]);
+    const view = render(<ToolView toolId="claude-desktop" native />);
+    await screen.findByText("默认官方模式");
+    expect(view.container.innerHTML).not.toMatch(
+      /sensitive|official\.invalid|invalid\.example|\/private/,
+    );
+    expect(vscodeApi.testApiEndpoints).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "全部测速" }));
+    expect(await screen.findAllByText("25 ms")).toHaveLength(2);
+    expect(screen.getByText("2 ms")).toBeVisible();
+    expect(vscodeApi.testApiEndpoints).toHaveBeenCalledTimes(1);
+    expect(vscodeApi.testApiEndpoints).toHaveBeenCalledWith(
+      ["https://relay.example:8443", "http://localhost:8111"],
+      { timeoutSecs: 12 },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "客户端与诊断" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭诊断" }));
+    expect(screen.getAllByText("25 ms")).toHaveLength(2);
+  });
+
+  const bulkLines = () =>
+    Object.fromEntries(
+      Array.from({ length: 33 }, (_, index) => {
+        const id = "line-" + index;
+        return [
+          id,
+          {
+            id,
+            name: id,
+            settingsConfig: { baseUrl: "https://" + id + ".example/v1" },
+          },
+        ];
+      }),
+    );
+
+  it("shows completed batches and isolates failures when the list exceeds the native limit", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue(bulkLines());
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    let failLast!: (error: Error) => void;
+    const test = vi
+      .mocked(vscodeApi.testApiEndpoints)
+      .mockImplementationOnce(async (urls) =>
+        urls.map((url) => ({ url, latency: 5 })),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            failLast = reject;
+          }),
+      );
+    render(<ToolView toolId="claude-desktop" native />);
+    await screen.findByText("默认官方模式");
+    fireEvent.click(screen.getByRole("button", { name: "全部测速" }));
+    expect(await screen.findAllByText("5 ms")).toHaveLength(32);
+    expect(screen.getByText("测速中")).toBeVisible();
+    expect(test.mock.calls.map(([urls]) => urls.length)).toEqual([32, 1]);
+    expect(new Set(test.mock.calls.flatMap(([urls]) => urls)).size).toBe(33);
+    await act(async () => failLast(new Error("test timeout")));
+    expect(screen.getByText("失败")).toBeVisible();
+    expect(screen.getAllByText("5 ms")).toHaveLength(32);
+    expect(screen.getByRole("button", { name: "全部测速" })).toBeEnabled();
+  });
+
+  it("does not start another latency batch after leaving the table", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue(bulkLines());
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    let finish!: () => void;
+    const test = vi.mocked(vscodeApi.testApiEndpoints).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve([]);
+        }),
+    );
+    const view = render(<ToolView toolId="claude-desktop" native />);
+    await screen.findByText("默认官方模式");
+    fireEvent.click(screen.getByRole("button", { name: "全部测速" }));
+    expect(test).toHaveBeenCalledTimes(1);
+    view.unmount();
+    await act(async () => finish());
+    expect(test).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the official login read-only on normal refresh and allows only explicit re-application", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({ official });
+    vi.mocked(providersApi.getCurrent).mockResolvedValue(official.id);
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue(installed);
+    render(<ToolView toolId="claude-desktop" native />);
+    expect(await screen.findByText("官方模式")).toBeVisible();
+    expect(screen.getByText("已选")).toBeVisible();
+    expect(screen.getByRole("button", { name: "全部测速" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "切换" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加官方入口" })).toBeNull();
+    const reads = vi.mocked(providersApi.getClaudeDesktopStatus).mock.calls
+      .length;
+    fireEvent.click(screen.getByRole("button", { name: "刷新线路" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(providersApi.getClaudeDesktopStatus).mock.calls.length,
+      ).toBeGreaterThan(reads),
+    );
+    expect(providersApi.switchClaudeDesktop).not.toHaveBeenCalled();
+    vi.mocked(providersApi.switchClaudeDesktop).mockResolvedValueOnce({
+      status: "desktop_running",
+      wasRunning: true,
+      restarted: false,
+      warnings: [],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重新应用" }));
+    const confirm = await screen.findByRole("dialog", {
+      name: "重新应用线路并保留本地会话",
+    });
+    expect(providersApi.switchClaudeDesktop).toHaveBeenCalledTimes(1);
+    fireEvent.click(
+      within(confirm).getByRole("button", { name: "关闭并重新应用" }),
+    );
+    await waitFor(() =>
+      expect(providersApi.switchClaudeDesktop).toHaveBeenLastCalledWith(
+        official.id,
+        true,
+        undefined,
+      ),
+    );
+    expect(toast.success).toHaveBeenCalledWith(
+      "已重新应用「Claude Desktop Official」",
+      expect.anything(),
+    );
+  });
+
+  it("leaves a selected gateway editable and re-applicable when the live profile differs", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({ relay });
+    vi.mocked(providersApi.getCurrent).mockResolvedValue(relay.id);
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
+      ...installed,
+      profileIssue: "deployment",
+      mode: "proxy",
+    });
+    render(<ToolView toolId="claude-desktop" native />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /不一致.*重新应用/,
+    );
+    expect(screen.getByText("Chimera 已选：Studio")).toBeVisible();
+    expect(screen.getByText("已选").closest('[role="row"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    expect(screen.queryByText("默认官方模式")).toBeNull();
+    expect(screen.queryByText("默认")).toBeNull();
+    expect(screen.getByRole("button", { name: "编辑Studio" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "删除Studio" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重新应用" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "切换" })).toBeEnabled();
+    expect(providersApi.switchClaudeDesktop).not.toHaveBeenCalled();
+  });
   it("places the page heading before setup and removes the obsolete installation warning", async () => {
     render(<ToolView toolId="claude-desktop" />);
     const panel = await screen.findByRole(
@@ -522,8 +814,7 @@ describe("provider switch subscriptions", () => {
   };
   const switchButton = (name: string) =>
     within(
-      within(screen.getByRole("region", { name: /线路列表$/ }))
-        .getByText(name)
+      within(screen.getByRole("region", { name: /线路列表$/ })).getByText(name)
         .parentElement!.parentElement!,
     ).getByRole("button", { name: /^(当前线路|切换)$/ });
   const emit = (event: ProviderSwitchEvent) => {
@@ -916,15 +1207,62 @@ describe("Claude Desktop local history switches", () => {
   });
   const button = async () => {
     await screen.findByText(line.name);
-    const row =
-      screen.getByText(line.name).closest(".tool-line-row") ??
-      screen.getByText(line.name).parentElement!.parentElement!;
+    const row = screen.getByText(line.name).closest('[role="row"]');
     const result = within(row as HTMLElement).getByRole("button", {
       name: "切换",
     });
     await waitFor(() => expect(result).toBeEnabled());
     return result;
   };
+  it("distinguishes the built-in login option from an activated line", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({});
+    render(<ToolView toolId="claude-desktop" native />);
+    expect(await screen.findByText("客户端登录，无需 API Key")).toBeVisible();
+    expect(
+      screen.queryByText("内置官方入口（未启用）"),
+    ).not.toBeInTheDocument();
+    expect(providersApi.switchClaudeDesktop).not.toHaveBeenCalled();
+    expect(providersApi.addAndActivate).not.toHaveBeenCalled();
+  });
+  it("identifies Desktop login by the same reserved ID as the backend, not an imported category", async () => {
+    vi.mocked(providersApi.getAll).mockResolvedValue({
+      api: {
+        ...line,
+        category: "official",
+        meta: { claudeDesktopMode: "proxy" },
+      },
+    });
+    render(<ToolView toolId="claude-desktop" native />);
+    const label = await screen.findByText("客户端登录，无需 API Key");
+    const row = label.closest('[role="row"]') as HTMLElement;
+    expect(within(row).getByText("Claude Desktop Official")).toBeVisible();
+    const apply = within(row).getByRole("button", { name: "切换" });
+    await waitFor(() => expect(apply).toBeEnabled());
+    fireEvent.click(apply);
+    await waitFor(() =>
+      expect(providersApi.switchClaudeDesktop).toHaveBeenCalledWith(
+        "claude-desktop-official",
+        false,
+        expect.objectContaining({ id: "claude-desktop-official" }),
+      ),
+    );
+  });
+
+  it("can reapply a selected Desktop line through the normal restart flow", async () => {
+    vi.mocked(providersApi.getCurrent).mockResolvedValue("api");
+    render(<ToolView toolId="claude-desktop" native />);
+    const reapply = await screen.findByRole("button", { name: "重新应用" });
+    await waitFor(() => expect(reapply).toBeEnabled());
+    fireEvent.click(reapply);
+    await waitFor(() =>
+      expect(providersApi.switchClaudeDesktop).toHaveBeenCalledWith(
+        "api",
+        false,
+        undefined,
+      ),
+    );
+    expect(screen.queryByText("已就绪")).not.toBeInTheDocument();
+  });
   it("waits for confirmation before closing Desktop and reports preserved local history", async () => {
     vi.mocked(providersApi.switchClaudeDesktop)
       .mockResolvedValueOnce({

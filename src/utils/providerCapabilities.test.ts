@@ -19,12 +19,28 @@ describe("providerNeedsRouting", () => {
         providerNeedsRouting(
           app,
           mkProvider({
+            id: app + "-official",
             category: "official",
             meta: { providerType: "xai_oauth" },
           }),
         ),
       ).toBe(false);
     }
+  });
+
+  it("Claude Desktop uses the fixed login ID even for old or imported categories", () => {
+    const imported = mkProvider({
+      category: "official",
+      meta: { claudeDesktopMode: "proxy" },
+    });
+    expect(providerNeedsRouting("claude-desktop", imported)).toBe(true);
+    expect(
+      providerNeedsRouting("claude-desktop", {
+        ...imported,
+        category: "third_party",
+        id: "claude-desktop-official",
+      }),
+    ).toBe(false);
   });
 
   describe("托管 OAuth：providerType 权威，与 apiFormat 无关（P2）", () => {

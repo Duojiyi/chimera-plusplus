@@ -157,6 +157,7 @@ fn merge_settings_for_save(
     }
     // 当前供应商由后端切换、故障转移和托盘操作共同维护。前端设置页
     // 可能持有旧快照，不能让整份保存载荷把这些权威字段回写成旧值。
+    incoming.directory_scoped_providers = existing.directory_scoped_providers.clone();
     incoming.current_provider_claude = existing.current_provider_claude.clone();
     incoming.current_provider_claude_desktop = existing.current_provider_claude_desktop.clone();
     incoming.current_provider_codex = existing.current_provider_codex.clone();
@@ -369,14 +370,55 @@ pub async fn patch_config_directory(
             } else {
                 None
             };
-            crate::settings::mutate_settings(|current| patch.apply(current))
-                .map_err(|e| e.to_string())?;
+            crate::settings::mutate_settings(|current| {
+                crate::settings::detach_directory_selection(
+                    current,
+                    &crate::app_config::AppType::Codex,
+                );
+                patch.apply(current);
+            })
+            .map_err(|e| e.to_string())?;
             Ok(true)
         })
         .await
         .map_err(|_| "保存 Codex 数据目录时任务中断".to_string())?;
     }
-    crate::settings::mutate_settings(|current| patch.apply(current)).map_err(|e| e.to_string())?;
+    apply_tool_directory_patch(&state, &app, patch).await
+}
+
+async fn apply_tool_directory_patch(
+    state: &crate::store::AppState,
+    app: &str,
+    patch: ConfigDirectoryPatch,
+) -> Result<bool, String> {
+    let tool = app
+        .parse::<crate::app_config::AppType>()
+        .map_err(|e| e.to_string())?;
+    let _profile = state.profile_apply_lock.lock().await;
+    let _lifecycle = state.proxy_service.lock_lifecycle().await;
+    let _switch = state.proxy_service.lock_switch_for_app(app).await;
+    if *(patch.field)(&mut crate::settings::get_settings()) == patch.path {
+        return Ok(true);
+    }
+    if tool.spec().local_proxy
+        && (state
+            .db
+            .has_takeover_state(app)
+            .map_err(|e| e.to_string())?
+            || state
+                .proxy_service
+                .detect_takeover_in_live_config_for_app(&tool))
+    {
+        return Err(
+            "该工具仍由本地路由接管或存在待恢复的备份。请先关闭接管并完成恢复，再更换配置目录。"
+                .into(),
+        );
+    }
+    crate::settings::mutate_settings(|current| {
+        crate::settings::detach_directory_selection(current, &tool);
+        patch.apply(current);
+    })
+    .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -723,7 +765,10 @@ pub async fn stage_update_download(
     attempt: Option<String>,
     expected_version: Option<String>,
 ) -> Result<Option<String>, String> {
-    if !crate::product_policy::app_update_channel_configured() {
+    // An older renderer must not pre-download an unusable installer either.
+    if super::misc::is_portable_mode().await?
+        || !crate::product_policy::app_update_channel_configured()
+    {
         return Ok(None);
     }
 
@@ -1253,6 +1298,99 @@ mod tests {
         CodexThirdPartyHistoryProviderBucketMigration, LocalMigrations, S3SyncSettings,
         VisibleAppsCodexOnlyMigration, WebDavSyncSettings,
     };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_patch_refuses_active_or_pending_takeover_without_changing_location() {
+        use super::{apply_tool_directory_patch, ConfigDirectoryPatch};
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let before = crate::settings::get_settings();
+        for app in ["claude", "gemini", "grokbuild"] {
+            let next = || ConfigDirectoryPatch::new(app, Some("/test/new".to_string())).unwrap();
+            db.set_proxy_flags_sync(app, true, false).unwrap();
+            assert!(apply_tool_directory_patch(&state, app, next())
+                .await
+                .is_err());
+            db.set_proxy_flags_sync(app, false, false).unwrap();
+            db.save_live_backup(app, "{}").await.unwrap();
+            assert!(apply_tool_directory_patch(&state, app, next())
+                .await
+                .is_err());
+            db.delete_live_backup(app).await.unwrap();
+        }
+        let after = crate::settings::get_settings();
+        assert_eq!(before.claude_config_dir, after.claude_config_dir);
+        assert_eq!(before.gemini_config_dir, after.gemini_config_dir);
+        assert_eq!(before.grok_config_dir, after.grok_config_dir);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn directory_patch_does_not_backfill_a_new_homes_settings_into_the_old_line() {
+        use super::{apply_tool_directory_patch, ConfigDirectoryPatch};
+        use crate::{
+            app_config::AppType,
+            provider::Provider,
+            services::{live_backup, ProviderService},
+        };
+        let _home = crate::test_support::TempUserHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = crate::store::AppState::new(db.clone());
+        let app = AppType::Claude;
+        for id in ["old", "new"] {
+            let p = Provider::with_id(
+                id.into(),
+                id.into(),
+                serde_json::json!({"env":{"ANTHROPIC_BASE_URL":format!("https://{id}.invalid"),"ANTHROPIC_API_KEY":"sample"}}),
+                None,
+            );
+            db.save_provider("claude", &p).unwrap();
+        }
+        ProviderService::switch(&state, app.clone(), "old").unwrap();
+        let original = db
+            .get_provider_by_id("old", "claude")
+            .unwrap()
+            .unwrap()
+            .settings_config;
+        let original_path = crate::config::get_claude_settings_path();
+        let old_bytes = std::fs::read(&original_path).unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let foreign = r#"{"env":{"ANTHROPIC_BASE_URL":"https://separate.invalid","ANTHROPIC_API_KEY":"separate"}}"#;
+        let file = new_dir.path().join("settings.json");
+        std::fs::write(&file, foreign).unwrap();
+        let next =
+            ConfigDirectoryPatch::new("claude", Some(new_dir.path().to_string_lossy().to_string()))
+                .unwrap();
+        apply_tool_directory_patch(&state, "claude", next)
+            .await
+            .unwrap();
+        crate::settings::reload_settings().unwrap();
+        assert_eq!(crate::config::get_claude_settings_path(), file);
+        let detached = ProviderService::current(&state, app.clone()).unwrap();
+        let prior = live_backup::list_backups(&app).unwrap().len();
+        ProviderService::switch(&state, app.clone(), "new").unwrap();
+        assert_eq!(
+            db.get_provider_by_id("old", "claude")
+                .unwrap()
+                .unwrap()
+                .settings_config,
+            original
+        );
+        assert!(detached.is_empty());
+        assert_eq!(std::fs::read(original_path).unwrap(), old_bytes);
+        assert_eq!(
+            ProviderService::current(&state, app.clone()).unwrap(),
+            "new"
+        );
+        assert!(live_backup::list_backups(&app).unwrap().len() > prior);
+        assert!(std::fs::read_to_string(file)
+            .unwrap()
+            .contains("new.invalid"));
+    }
 
     #[test]
     fn stale_full_save_cannot_reset_managed_portable_directory() {

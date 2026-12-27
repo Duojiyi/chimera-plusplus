@@ -76,6 +76,11 @@ beforeEach(() => {
   proxy.takeoverStatus.codex = false;
 });
 
+function openDiagnostics() {
+  fireEvent.click(screen.getByRole("button", { name: "客户端与诊断" }));
+  return within(screen.getByRole("dialog", { name: "客户端与诊断" }));
+}
+
 describe("Claude Desktop setup panel", () => {
   it("keeps config separate from installation and hides technical paths by default", async () => {
     vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
@@ -88,14 +93,23 @@ describe("Claude Desktop setup panel", () => {
     expect(await screen.findByText("已配置第三方")).toBeVisible();
     expect(screen.getByText("未检测到")).toBeVisible();
     expect(screen.getByRole("button", { name: "快速安装" })).toBeEnabled();
+    expect(screen.getByText(/无需保持 Chimera 运行/)).toBeVisible();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    expect(screen.queryByText(/profile.json/)).not.toBeInTheDocument();
+    const details = openDiagnostics();
     expect(
-      screen.getByRole("switch", { name: "Claude Desktop 本地路由" }),
+      details.getByRole("switch", { name: "Claude Desktop 本地路由" }),
     ).not.toBeChecked();
-    expect(screen.getByText("直连模式 · 当前线路无需开启")).toBeVisible();
-    const details = screen.getByText("诊断与兼容性").closest("details")!;
-    expect(details).not.toHaveAttribute("open");
-    expect(details).toHaveTextContent("C:/Users/test/Claude/profile.json");
-    expect(screen.getByText(/切换线路会自动保留本地会话/)).toBeVisible();
+    expect(details.getByText("直连模式无需开启")).toBeVisible();
+    expect(
+      details.getByText("C:/Users/test/Claude/profile.json"),
+    ).not.toBeVisible();
+    fireEvent.click(details.getByText("程序与配置路径"));
+    expect(
+      details.getByText("C:/Users/test/Claude/profile.json"),
+    ).toBeVisible();
+    fireEvent.click(details.getByText("切换与兼容性"));
+    expect(details.getByText(/切换线路会自动保留本地会话/)).toBeVisible();
     expect(providersApi.importClaudeDesktopFromClaude).not.toHaveBeenCalled();
     expect(
       providersApi.ensureClaudeDesktopOfficialProvider,
@@ -148,10 +162,16 @@ describe("Claude Desktop setup panel", () => {
       fireEvent.click(
         within(dialog).getByRole("button", { name: "返回并重新检测" }),
       );
-      expect(await screen.findByText("已检测到")).toBeVisible();
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+      );
       expect(
-        screen.getByRole("button", { name: "获取官方安装包" }),
+        screen.queryByRole("button", { name: "获取官方安装包" }),
+      ).not.toBeInTheDocument();
+      const details = openDiagnostics();
+      expect(await details.findByText("已检测到")).toBeVisible();
+      expect(
+        details.getByRole("button", { name: "获取官方安装包" }),
       ).toBeEnabled();
     },
   );
@@ -161,7 +181,7 @@ describe("Claude Desktop setup panel", () => {
       new Error("browser unavailable"),
     );
     render(<ToolViewDesktop {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "快速安装" }));
+    fireEvent.click(await screen.findByRole("button", { name: "快速安装" }));
     const dialog = screen.getByRole("dialog");
     const link = within(dialog).getByRole("link", { name: "官方下载页" });
     fireEvent.click(link);
@@ -186,7 +206,7 @@ describe("Claude Desktop setup panel", () => {
       }),
     );
     render(<ToolViewDesktop {...props} />);
-    fireEvent.click(screen.getByRole("button", { name: "快速安装" }));
+    fireEvent.click(await screen.findByRole("button", { name: "快速安装" }));
     const link = screen.getByRole("link", {
       name: "下载 Windows x64 官方安装包",
     });
@@ -201,7 +221,11 @@ describe("Claude Desktop setup panel", () => {
   it("offers normal official links in preview without touching native services", () => {
     render(<ToolViewDesktop {...props} native={false} />);
     expect(screen.getByText("预览模式")).toBeVisible();
-    expect(screen.getByRole("button", { name: "重新检测" })).toBeDisabled();
+    const diagnostics = openDiagnostics();
+    expect(
+      diagnostics.getByRole("button", { name: "重新检测" }),
+    ).toBeDisabled();
+    fireEvent.click(diagnostics.getByRole("button", { name: "关闭诊断" }));
     expect(
       screen.getByRole("button", { name: "从 Claude Code 导入" }),
     ).toBeDisabled();
@@ -224,7 +248,10 @@ describe("Claude Desktop setup panel", () => {
       }),
     );
     render(<ToolViewDesktop {...props} />);
-    expect(screen.getByRole("button", { name: "正在检测…" })).toBeDisabled();
+    expect(screen.getByText(/正在读取本机客户端/)).toBeVisible();
+    const pending = openDiagnostics();
+    expect(pending.getByRole("button", { name: "正在检测…" })).toBeDisabled();
+    fireEvent.click(pending.getByRole("button", { name: "关闭诊断" }));
     expect(
       screen.getByRole("button", { name: "从 Claude Code 导入" }),
     ).toBeDisabled();
@@ -243,12 +270,16 @@ describe("Claude Desktop setup panel", () => {
       })
       .mockRejectedValueOnce(new Error("offline"));
     render(<ToolViewDesktop {...props} />);
-    await screen.findByText("已检测到");
-    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
+    await screen.findByText("尚未配置第三方");
+    const dialog = openDiagnostics();
+    expect(dialog.getByText("已检测到")).toBeVisible();
+    fireEvent.click(dialog.getByRole("button", { name: "重新检测" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent(
       "无法读取 Desktop 状态：offline",
     );
-    expect(screen.queryByText("已检测到")).not.toBeInTheDocument();
+    expect(dialog.queryByText("已检测到")).not.toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "关闭诊断" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("offline");
     expect(screen.getByRole("button", { name: "添加官方入口" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
     expect(await screen.findByText("未检测到")).toBeVisible();
@@ -367,6 +398,81 @@ describe("Claude Desktop setup panel", () => {
     expect(
       screen.getByText("缺少模型路由映射，请检查线路配置。"),
     ).toBeVisible();
+  });
+
+  it("shows the default login mode without claiming the user has signed in", async () => {
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
+      ...emptyStatus,
+      deploymentMode: "official",
+    });
+    render(<ToolViewDesktop {...props} hasOfficialProvider />);
+    expect(await screen.findByText("默认官方模式")).toBeVisible();
+    expect(screen.getByText(/不代表已登录/)).toBeVisible();
+    expect(
+      providersApi.ensureClaudeDesktopOfficialProvider,
+    ).not.toHaveBeenCalled();
+    expect(proxy.startProxyServer).not.toHaveBeenCalled();
+  });
+
+  it("does not claim a saved official line is live when Desktop is still on a gateway", async () => {
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
+      ...emptyStatus,
+      deploymentMode: "thirdParty",
+      profileIssue: "deployment",
+    });
+    render(
+      <ToolViewDesktop
+        {...props}
+        hasOfficialProvider
+        activeProviderIsOfficial
+      />,
+    );
+    expect(await screen.findByText("配置需要检查")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("重新应用");
+    expect(screen.queryByText("官方模式")).not.toBeInTheDocument();
+  });
+
+  it("displays only actionable, non-secret gateway diagnostics", async () => {
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
+      ...emptyStatus,
+      mode: "proxy",
+      deploymentMode: "thirdParty",
+      profileIssue: "endpoint",
+      // Simulate a legacy backend; extra fields must not enter the UI.
+      ...{ actualBaseUrl: "https://example.invalid/path?key=secret-value" },
+    });
+    render(
+      <ToolViewDesktop
+        {...props}
+        hasOfficialProvider
+        activeProviderIsOfficial={false}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("网关地址");
+    expect(screen.queryByText(/secret-value/)).not.toBeInTheDocument();
+  });
+
+  it("shows a stopped gateway and guards an active mapping against accidental shutdown", async () => {
+    vi.mocked(providersApi.getClaudeDesktopStatus).mockResolvedValue({
+      ...emptyStatus,
+      deploymentMode: "thirdParty",
+      mode: "proxy",
+      configured: true,
+    });
+    const view = render(<ToolViewDesktop {...props} hasOfficialProvider />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法转发消息");
+    proxy.isRunning = true;
+    view.rerender(<ToolViewDesktop {...props} hasOfficialProvider />);
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Claude Desktop 本地路由" }),
+    );
+    expect(toast.warning).toHaveBeenCalledWith(
+      expect.stringContaining("依赖本地路由"),
+    );
+    expect(proxy.stopProxyServer).not.toHaveBeenCalled();
   });
 
   it("hides the add-official button when an official entry exists and reflects official mode", async () => {

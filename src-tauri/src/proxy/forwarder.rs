@@ -190,6 +190,7 @@ pub struct RequestForwarder {
     route_revision: Option<u64>,
     /// 本请求是否开启了自动故障转移链
     failover_chain: bool,
+    codex_failover_models: Option<super::providers::CodexFailoverModels>,
     /// 代理会话 ID（用于 Gemini Native shadow replay）
     session_id: String,
     /// Session ID 是否由客户端提供；生成值不能作为上游缓存身份。
@@ -291,6 +292,7 @@ impl RequestForwarder {
             current_provider_id_at_start,
             route_revision: None,
             failover_chain: false,
+            codex_failover_models: None,
             session_id,
             session_client_provided,
             rectifier_config,
@@ -304,9 +306,31 @@ impl RequestForwarder {
         }
     }
 
-    pub(crate) fn failover_chain(mut self, enabled: bool) -> Self {
+    pub(crate) fn failover_chain(
+        mut self,
+        enabled: bool,
+        models: Option<super::providers::CodexFailoverModels>,
+    ) -> Self {
         self.failover_chain = enabled;
+        self.codex_failover_models = if enabled { models } else { None };
         self
+    }
+
+    /// On failure the handler only knows the original client model. Never
+    /// learn or probe that name on a line that received a different model.
+    pub(super) fn failed_probe_model<'a>(
+        &self,
+        provider: &Provider,
+        model: &'a str,
+    ) -> Option<&'a str> {
+        if let Some(models) = &self.codex_failover_models {
+            if model.trim().eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL)
+                || models.replacement(provider, model).is_some()
+            {
+                return None;
+            }
+        }
+        Some(model)
     }
 
     pub(crate) fn route_revision(mut self, route_revision: u64) -> Self {
@@ -645,8 +669,9 @@ impl RequestForwarder {
         let mut last_provider = None;
         let mut attempted_providers = 0usize;
 
-        // 单 Provider 场景下跳过熔断器检查（故障转移关闭时）
-        let bypass_circuit_breaker = providers.len() == 1;
+        // Only a manual selection may ignore the breaker. An automatic
+        // queue filtered to one eligible line must still reserve its permit.
+        let bypass_circuit_breaker = !self.failover_chain && providers.len() == 1;
 
         // 依次尝试每个供应商
         for provider in providers.iter() {
@@ -669,7 +694,7 @@ impl RequestForwarder {
             }
 
             // 发起请求前先获取熔断器放行许可（HalfOpen 会占用探测名额）
-            // 单 Provider 场景下跳过此检查，避免熔断器阻塞所有请求
+            // 手动指定单条线路时跳过此检查。
             let (allowed, used_half_open_permit) = if bypass_circuit_breaker {
                 (true, false)
             } else {
@@ -1511,8 +1536,24 @@ impl RequestForwarder {
 
         // 与 CCH 对齐：请求前不做 thinking 主动改写（仅保留兼容入口）
         let mut mapped_body = normalize_thinking_type(mapped_body);
+        let codex_responses_endpoint = matches!(
+            endpoint
+                .split_once('?')
+                .map_or(endpoint, |(path, _query)| path),
+            "/responses" | "/v1/responses" | "/responses/compact" | "/v1/responses/compact"
+        );
+        // Decide the model on this attempt's copy before choosing its bridge
+        // and per-model URL. Do not let the converter change it a second time.
+        let mut codex_model_resolved = false;
         if matches!(app_type, AppType::Codex) {
-            rewrite_codex_auto_review_model(provider, &mut mapped_body);
+            let review_mapped = rewrite_codex_auto_review_model(provider, &mut mapped_body);
+            if let Some(models) = self
+                .codex_failover_models
+                .as_ref()
+                .filter(|_| codex_responses_endpoint)
+            {
+                codex_model_resolved = review_mapped || models.apply(provider, &mut mapped_body);
+            }
         }
 
         // Codex 的上游协议可随模型不同而变化。必须先执行模型映射，再根据实际
@@ -1521,12 +1562,6 @@ impl RequestForwarder {
             .get("model")
             .and_then(|model| model.as_str())
             .map(str::to_string);
-        let codex_responses_endpoint = matches!(
-            endpoint
-                .split_once('?')
-                .map_or(endpoint, |(path, _query)| path),
-            "/responses" | "/v1/responses" | "/responses/compact" | "/v1/responses/compact"
-        );
         if matches!(app_type, AppType::Codex | AppType::GrokBuild)
             && codex_responses_endpoint
             && super::providers::codex_model_protocol_mapping_is_missing(
@@ -1824,6 +1859,13 @@ impl RequestForwarder {
             .to_string()
         } else if is_full_url {
             append_query_to_full_url(&base_url, passthrough_query.as_deref())
+        } else if matches!(app_type, AppType::ClaudeDesktop)
+            && !is_copilot
+            && !provider.is_codex_oauth()
+            && !provider.is_xai_oauth()
+        {
+            desktop_pasted_endpoint(&base_url, &effective_endpoint)
+                .unwrap_or_else(|| adapter.build_url(&base_url, &effective_endpoint))
         } else {
             adapter.build_url(&base_url, &effective_endpoint)
         };
@@ -1868,11 +1910,13 @@ impl RequestForwarder {
                     "[Codex] Restored or enriched {restored} cached function call item(s) for Chat upstream"
                 );
             }
-            super::providers::apply_codex_chat_upstream_model_for_model(
-                provider,
-                &mut mapped_body,
-                codex_upstream_model.as_deref(),
-            );
+            if !codex_model_resolved {
+                super::providers::apply_codex_chat_upstream_model_for_model(
+                    provider,
+                    &mut mapped_body,
+                    codex_upstream_model.as_deref(),
+                );
+            }
             let reasoning_config =
                 super::providers::resolve_codex_chat_reasoning_config(provider, &mapped_body);
             let mut chat_body = super::providers::transform_codex_chat::responses_to_chat_completions_with_reasoning_for_upstream(
@@ -1890,7 +1934,9 @@ impl RequestForwarder {
             chat_body
         } else if codex_responses_to_anthropic {
             let mut mapped_body = mapped_body;
-            super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
+            if !codex_model_resolved {
+                super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
+            }
             // Per-provider output ceiling override. Codex does not forward its
             // `model_max_output_tokens` in the request body, so honor the value
             // configured on the provider here — it takes precedence over any
@@ -2007,7 +2053,7 @@ impl RequestForwarder {
                 &mut request_body,
             ) {
                 log::debug!(
-                    "[Codex] Prepared compaction summary turn for native third-party upstream (provider={})",
+                    "[Codex] Normalized history for native third-party upstream (provider={})",
                     provider.id
                 );
             }
@@ -4017,6 +4063,28 @@ fn merge_query_params(base_query: Option<&str>, extra_param: Option<&str>) -> Op
     }
 }
 
+/// A Desktop draft can become a mapped line simply by choosing x-api-key.
+/// Only infer a complete URL if its *path* already ends in the selected
+/// protocol's exact endpoint. Custom URLs still use the explicit switch.
+fn desktop_pasted_endpoint(base_url: &str, endpoint: &str) -> Option<String> {
+    let (path, query) = split_endpoint_and_query(endpoint);
+    if !matches!(
+        path,
+        "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+    ) {
+        return None;
+    }
+    let url = url::Url::parse(base_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.path().trim_end_matches('/').ends_with(path)
+    {
+        return None;
+    }
+    let base = url[..url::Position::AfterPath].trim_end_matches('/');
+    let full = append_query_to_full_url(base, url.query());
+    Some(append_query_to_full_url(&full, query))
+}
+
 fn append_query_to_full_url(base_url: &str, query: Option<&str>) -> String {
     match query {
         Some(query) if !query.is_empty() => {
@@ -4457,6 +4525,8 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    mod codex_failover;
+
     fn test_provider_with_type(provider_type: Option<&str>) -> Provider {
         Provider {
             id: "provider-1".to_string(),
@@ -4494,6 +4564,7 @@ mod tests {
             current_provider_id_at_start: String::new(),
             route_revision: None,
             failover_chain: false,
+            codex_failover_models: None,
             session_id: String::new(),
             session_client_provided: false,
             rectifier_config: RectifierConfig::default(),
@@ -5679,6 +5750,38 @@ value"
             "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
         assert_eq!(passthrough_query.as_deref(), Some("alt=sse"));
+    }
+
+    #[test]
+    fn desktop_pasted_endpoint_matches_only_the_selected_protocol_path() {
+        for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+            let url = format!("http://[::1]:8080/team%20a{path}");
+            assert_eq!(
+                desktop_pasted_endpoint(&format!("{url}/?tenant=a%2Fb"), &format!("{path}?flag=1")),
+                Some(format!("{url}?tenant=a%2Fb&flag=1")),
+            );
+            assert_eq!(
+                desktop_pasted_endpoint(&format!("{url}///?#client"), &format!("{path}?flag=1")),
+                Some(format!("{url}?flag=1"))
+            );
+            assert_eq!(desktop_pasted_endpoint(&url, path), Some(url));
+        }
+        for suffix in [
+            "/v1",
+            "/v1beta/messages",
+            "/v1/messages-extra",
+            "/v1/messages/more",
+            "/gateway?path=/v1/messages",
+            "/v1/chat/completions",
+            "/v1/responses",
+        ] {
+            assert!(desktop_pasted_endpoint(
+                &format!("https://example.org{suffix}"),
+                "/v1/messages?beta=true"
+            )
+            .is_none());
+        }
+        assert!(desktop_pasted_endpoint("https://example.org/custom", "/custom").is_none());
     }
 
     #[test]

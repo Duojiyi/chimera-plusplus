@@ -43,7 +43,7 @@ function makeProps(
     connection: { kind: "unknown" as const, message: "" },
     loading: false,
     codexProcess: null,
-    launchingCodex: false,
+    codexLaunchPhase: null,
     restartRequired: false,
     onOpenCodex: vi.fn().mockResolvedValue(undefined),
     onSwitch: vi.fn().mockResolvedValue(undefined),

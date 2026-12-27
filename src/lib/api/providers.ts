@@ -41,6 +41,8 @@ export interface CurrentProviderResolution {
 }
 
 export interface ProviderUpdateOptions {
+  /** Selection shown by the editor; checked by the backend in the write lock. */
+  expectedInUse?: boolean;
   /** Remove the stored API key. An empty or masked key field alone means
    * "unchanged", because rows reach the renderer with secrets withheld. */
   clearApiKey?: boolean;
@@ -57,12 +59,22 @@ export interface ClaudeDesktopStatus {
   profilePath?: string | null;
   configLibraryPath?: string | null;
   mode?: "direct" | "proxy" | null;
-  expectedBaseUrl?: string | null;
-  actualBaseUrl?: string | null;
   proxyRunning: boolean;
   staleRawModels: boolean;
   missingRouteMappings: boolean;
   gatewayTokenConfigured: boolean;
+  /** Local deployment files, not the signed-in account or the saved selection. */
+  deploymentMode?: "official" | "thirdParty" | "unknown";
+  profileIssue?:
+    | "unreadable"
+    | "deployment"
+    | "inactive"
+    | "missing"
+    | "endpoint"
+    | "auth"
+    | "models"
+    | "invalid"
+    | null;
 }
 
 export interface ClaudeDesktopDefaultRoute {
@@ -129,6 +141,7 @@ export const providersApi = {
       app: appId,
       originalId,
       clearApiKey: options?.clearApiKey,
+      expectedInUse: options?.expectedInUse,
     });
   },
 
@@ -143,6 +156,7 @@ export const providersApi = {
       app: appId,
       originalId,
       clearApiKey: options?.clearApiKey,
+      expectedInUse: options?.expectedInUse,
       commonConfigSnippet: options?.commonConfigSnippet,
     });
   },

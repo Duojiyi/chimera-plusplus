@@ -201,6 +201,7 @@ export function NewSettingsView({
 }) {
   const {
     hasUpdate,
+    delivery,
     updateInfo,
     isChecking,
     isInstalling: installingAppUpdate,
@@ -495,8 +496,10 @@ export function NewSettingsView({
   };
 
   const availableVersion = updateInfo?.availableVersion;
+  const manual = hasUpdate && delivery === "portable";
+  const needsModeCheck = hasUpdate && delivery === "unknown";
   const installFailed = hasUpdate && updateErrorOperation === "install";
-  const checkFailed = !hasUpdate && Boolean(updateError);
+  const checkFailed = needsModeCheck || (!hasUpdate && Boolean(updateError));
   const packageStaged =
     hasUpdate && !installFailed && stagedVersion === availableVersion;
   const appUpdatePercent = progressPercent(appUpdateProgress);
@@ -514,11 +517,15 @@ export function NewSettingsView({
             ? "ok"
             : "idle";
   const appUpdateTitle = installingAppUpdate
-    ? "正在更新 Chimera++"
+    ? manual
+      ? "正在打开发布页"
+      : "正在更新 Chimera++"
     : isChecking
       ? "正在检查更新"
       : installFailed
-        ? "更新未完成，可以重试"
+        ? manual
+          ? "未能打开发布页，请重试"
+          : "更新未完成，可以重试"
         : hasUpdate && availableVersion
           ? `发现 Chimera++ ${availableVersion}`
           : checkFailed
@@ -526,48 +533,58 @@ export function NewSettingsView({
             : lastCheckedAt
               ? "已是最新版本"
               : `Chimera++ ${appVersion}`;
-  const appUpdateDescription = installingAppUpdate
-    ? appUpdateProgress?.phase === "preparing"
-      ? "正在准备安装，完成后应用将自动重启"
-      : (appUpdateProgress?.generation ?? 0) > 0
-        ? "正在重新下载更新包，下载后会再次验证签名"
-        : isStaging
-          ? "正在完成后台下载，完成后自动安装并重启"
-          : appUpdateProgress
-            ? "正在下载更新包，完成后自动安装并重启"
-            : "正在准备更新，完成后应用将自动重启"
-    : isChecking
-      ? "正在连接稳定版更新源"
-      : installFailed
-        ? `${(updateError ?? "安装没有完成").replace(/[。.]+$/, "")}。旧版本未被替换。`
-        : hasUpdate
-          ? updateErrorOperation === "stage"
-            ? "后台下载未完成；点击可重试下载，验证通过后安装"
-            : packageStaged
-              ? "更新包已下载并通过验证，安装后应用将自动重启"
-              : isStaging
-                ? (appUpdateProgress?.generation ?? 0) > 0
-                  ? "正在后台重新下载更新包，下载后会再次验证签名"
-                  : "正在后台下载更新包；现在点击会等下载完成后安装"
-                : "下载并验证后安装，完成后应用将自动重启"
-          : checkFailed
-            ? (updateError ?? "")
-            : lastCheckedAt
-              ? `Chimera++ ${appVersion} · 上次检查 ${formatCheckedAt(lastCheckedAt)}`
-              : "Chimera++ 会自动检查新版本，也可以随时手动检查";
+  const appUpdateDescription = needsModeCheck
+    ? "无法识别安装方式，已暂停下载。请检查应用目录后重试。"
+    : manual
+      ? "便携版不自动下载安装包。请到发布页手动下载新版，退出应用后再更新。"
+      : installingAppUpdate
+        ? appUpdateProgress?.phase === "preparing"
+          ? "正在准备安装，完成后应用将自动重启"
+          : (appUpdateProgress?.generation ?? 0) > 0
+            ? "正在重新下载更新包，下载后会再次验证签名"
+            : isStaging
+              ? "正在完成后台下载，完成后自动安装并重启"
+              : appUpdateProgress
+                ? "正在下载更新包，完成后自动安装并重启"
+                : "正在准备更新，完成后应用将自动重启"
+        : isChecking
+          ? "正在连接稳定版更新源"
+          : installFailed
+            ? `${(updateError ?? "安装没有完成").replace(/[。.]+$/, "")}。旧版本未被替换。`
+            : hasUpdate
+              ? updateErrorOperation === "stage"
+                ? "后台下载未完成；点击可重试下载，验证通过后安装"
+                : packageStaged
+                  ? "更新包已下载并通过验证，安装后应用将自动重启"
+                  : isStaging
+                    ? (appUpdateProgress?.generation ?? 0) > 0
+                      ? "正在后台重新下载更新包，下载后会再次验证签名"
+                      : "正在后台下载更新包；现在点击会等下载完成后安装"
+                    : "下载并验证后安装，完成后应用将自动重启"
+              : checkFailed
+                ? (updateError ?? "")
+                : lastCheckedAt
+                  ? `Chimera++ ${appVersion} · 上次检查 ${formatCheckedAt(lastCheckedAt)}`
+                  : "Chimera++ 会自动检查新版本，也可以随时手动检查";
   const appUpdateButton = installingAppUpdate
-    ? "正在更新…"
+    ? manual
+      ? "正在打开…"
+      : "正在更新…"
     : isChecking
       ? "正在检查…"
-      : installFailed
-        ? "重试更新"
-        : hasUpdate
-          ? packageStaged
-            ? "安装并重启"
-            : "下载并安装"
-          : lastCheckedAt || checkFailed
-            ? "重新检查"
-            : "检查更新";
+      : needsModeCheck
+        ? "重新检查"
+        : manual
+          ? "手动下载"
+          : installFailed
+            ? "重试更新"
+            : hasUpdate
+              ? packageStaged
+                ? "安装并重启"
+                : "下载并安装"
+              : lastCheckedAt || checkFailed
+                ? "重新检查"
+                : "检查更新";
   const appUpdateProgressLabel =
     isStaging && !installingAppUpdate && appUpdatePercent === null
       ? "后台下载中"
@@ -958,7 +975,7 @@ export function NewSettingsView({
                 <DisclosureRow
                   id="settings-database"
                   title="应用数据库"
-                  description="手动备份或恢复 Chimera++ 保存的线路等数据"
+                  description="手动备份或恢复线路等数据，查看待确认的 Codex 导入"
                   expanded={dbOpen}
                   disabled={!runningInTauri || recoveryBusy}
                   onToggle={() => setDbOpen((open) => !open)}
@@ -1186,7 +1203,7 @@ export function NewSettingsView({
                     className={hasUpdate ? "primary" : "secondary"}
                     disabled={isChecking || installingAppUpdate}
                     onClick={() => {
-                      if (hasUpdate) {
+                      if (hasUpdate && !needsModeCheck) {
                         void installAppUpdate();
                       } else {
                         void checkAppUpdate();
@@ -1203,41 +1220,43 @@ export function NewSettingsView({
                     {appUpdateButton}
                   </button>
                 </div>
-                {(installingAppUpdate || isStaging) && (
-                  <div className="settings-app-update-progress">
-                    <span>{appUpdateProgressLabel}</span>
-                    {appUpdateProgress && (
-                      <small style={{ gridColumn: "1 / -1", gridRow: 2 }}>
-                        {progressBytes(appUpdateProgress)}
-                      </small>
-                    )}
-                    <i
-                      role="progressbar"
-                      aria-label="应用更新下载进度"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={appUpdatePercent ?? undefined}
-                      aria-valuetext={
-                        appUpdatePercent === null
-                          ? appUpdateProgressLabel
-                          : undefined
-                      }
-                    >
-                      <u
-                        className={
+                {!manual &&
+                  !needsModeCheck &&
+                  (installingAppUpdate || isStaging) && (
+                    <div className="settings-app-update-progress">
+                      <span>{appUpdateProgressLabel}</span>
+                      {appUpdateProgress && (
+                        <small style={{ gridColumn: "1 / -1", gridRow: 2 }}>
+                          {progressBytes(appUpdateProgress)}
+                        </small>
+                      )}
+                      <i
+                        role="progressbar"
+                        aria-label="应用更新下载进度"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={appUpdatePercent ?? undefined}
+                        aria-valuetext={
                           appUpdatePercent === null
-                            ? "is-indeterminate"
+                            ? appUpdateProgressLabel
                             : undefined
                         }
-                        style={
-                          appUpdatePercent === null
-                            ? undefined
-                            : { width: `${appUpdatePercent}%` }
-                        }
-                      />
-                    </i>
-                  </div>
-                )}
+                      >
+                        <u
+                          className={
+                            appUpdatePercent === null
+                              ? "is-indeterminate"
+                              : undefined
+                          }
+                          style={
+                            appUpdatePercent === null
+                              ? undefined
+                              : { width: `${appUpdatePercent}%` }
+                          }
+                        />
+                      </i>
+                    </div>
+                  )}
                 {hasUpdate && updateInfo && (
                   <div className="settings-app-update-details">
                     <b>

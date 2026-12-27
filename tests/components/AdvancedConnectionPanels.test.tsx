@@ -134,10 +134,79 @@ it("keeps failover disabled without running takeover, only reads status and isol
   expect(
     screen.queryByRole("button", { name: "queue codex" }),
   ).not.toBeInTheDocument();
+  const summary = screen.getByText("重试、超时与熔断参数");
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(summary);
   expect(
     screen.getByRole("button", { name: "threshold gemini" }),
   ).toBeDisabled();
 });
+it("shows the actionable reason for read-only mode without sending direct users to a nonexistent switch", async () => {
+  mount(<FailoverSettingsPanel />);
+  const status = await screen.findByText(/本地代理未运行/);
+  expect(status).toHaveTextContent("直连线路无需开启");
+  expect(status).toHaveTextContent("只读");
+  expect(screen.queryByText(/状态读取失败/)).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("故障转移工具"), {
+    target: { value: "claude" },
+  });
+  expect(screen.getByRole("status")).toHaveTextContent("Claude Code");
+  expect(screen.getByRole("status")).not.toHaveTextContent("「线路」");
+  fireEvent.click(screen.getByText("重试、超时与熔断参数"));
+  expect(
+    screen.getByRole("button", { name: "threshold claude" }),
+  ).toBeDisabled();
+});
+
+it("reports status read failures separately and allows a refresh without enabling anything", async () => {
+  let failed = true;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "get_proxy_status") return { running: true };
+    if (failed) throw new Error("temporary");
+    return { codex: true };
+  });
+  mount(<FailoverSettingsPanel />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "无法读取代理状态",
+  );
+  expect(screen.getByRole("button", { name: "queue codex" })).toBeDisabled();
+  failed = false;
+  fireEvent.click(screen.getByRole("button", { name: "刷新代理状态" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "queue codex" })).toBeEnabled(),
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    new Set(vi.mocked(invoke).mock.calls.map(([command]) => command)),
+  ).toEqual(new Set(["get_proxy_status", "get_proxy_takeover_status"]));
+});
+
+it("holds editing while a fresh takeover check supersedes cached status", async () => {
+  let complete!: (value: { codex: boolean }) => void;
+  const next = new Promise<{ codex: boolean }>((resolve) => {
+    complete = resolve;
+  });
+  let refresh = false;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "get_proxy_status") return { running: true };
+    return refresh ? next : { codex: true };
+  });
+  mount(<FailoverSettingsPanel />);
+  const queue = screen.getByRole("button", { name: "queue codex" });
+  await waitFor(() => expect(queue).toBeEnabled());
+  const refreshButton = screen.getByRole("button", { name: "刷新代理状态" });
+  refresh = true;
+  fireEvent.click(refreshButton);
+  await waitFor(() => expect(queue).toBeDisabled());
+  expect(refreshButton).toBeDisabled();
+  expect(screen.getByRole("status")).toHaveTextContent("正在读取代理状态");
+  complete({ codex: false });
+  await waitFor(() => expect(refreshButton).toBeEnabled());
+  expect(screen.getByRole("status")).toHaveTextContent("Codex 未使用本地代理");
+  expect(screen.getByRole("status")).not.toHaveTextContent("未运行");
+  expect(queue).toBeDisabled();
+});
+
 it("enables existing queue and threshold management only for a running taken-over tool", async () => {
   vi.mocked(invoke).mockImplementation(async (command) =>
     command === "get_proxy_status"

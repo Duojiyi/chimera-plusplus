@@ -196,6 +196,7 @@ pub async fn update_provider(
     provider: Provider,
     #[allow(non_snake_case)] originalId: Option<String>,
     #[allow(non_snake_case)] clearApiKey: Option<bool>,
+    #[allow(non_snake_case)] expectedInUse: Option<bool>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     if matches!(app_type, AppType::Codex) {
@@ -205,26 +206,23 @@ pub async fn update_provider(
                 provider,
                 original_id: originalId,
                 clear_api_key: clearApiKey.unwrap_or(false),
+                expected_in_use: expectedInUse,
             },
             None,
             false,
         )
         .await;
     }
-    let mut provider = provider;
-    let stored_id = originalId.clone().unwrap_or_else(|| provider.id.clone());
-    merge_renderer_provider_write(
-        state.inner(),
-        &app_type,
-        &stored_id,
-        &mut provider,
-        clearApiKey.unwrap_or(false),
-    )?;
-    update_provider_with_automatic_routing_state(
+    update_provider_checked(
         state.inner().clone(),
         app_type,
         originalId,
         provider,
+        false,
+        Some(RendererEdit {
+            clear_api_key: clearApiKey.unwrap_or(false),
+            expected_in_use: expectedInUse,
+        }),
     )
     .await
 }
@@ -240,6 +238,7 @@ pub async fn update_and_activate_provider(
     provider: Provider,
     #[allow(non_snake_case)] originalId: Option<String>,
     #[allow(non_snake_case)] clearApiKey: Option<bool>,
+    #[allow(non_snake_case)] expectedInUse: Option<bool>,
     #[allow(non_snake_case)] commonConfigSnippet: Option<String>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
@@ -250,6 +249,7 @@ pub async fn update_and_activate_provider(
                 provider,
                 original_id: originalId,
                 clear_api_key: clearApiKey.unwrap_or(false),
+                expected_in_use: expectedInUse,
             },
             commonConfigSnippet,
             true,
@@ -259,21 +259,16 @@ pub async fn update_and_activate_provider(
     if commonConfigSnippet.is_some() {
         return Err("通用配置草稿只支持 Codex 保存并应用".into());
     }
-    let mut provider = provider;
-    let stored_id = originalId.clone().unwrap_or_else(|| provider.id.clone());
-    merge_renderer_provider_write(
-        state.inner(),
-        &app_type,
-        &stored_id,
-        &mut provider,
-        clearApiKey.unwrap_or(false),
-    )?;
-    update_provider_with_automatic_routing_mode(
+    update_provider_checked(
         state.inner().clone(),
         app_type,
         originalId,
         provider,
         true,
+        Some(RendererEdit {
+            clear_api_key: clearApiKey.unwrap_or(false),
+            expected_in_use: expectedInUse,
+        }),
     )
     .await
 }
@@ -288,6 +283,7 @@ enum CodexConfigurationChange {
         provider: Provider,
         original_id: Option<String>,
         clear_api_key: bool,
+        expected_in_use: Option<bool>,
     },
     Snippet,
 }
@@ -568,11 +564,37 @@ async fn apply_codex_configuration(
             provider,
             original_id,
             clear_api_key,
+            expected_in_use,
         } => {
             let id = original_id.clone().unwrap_or_else(|| provider.id.clone());
+            check_editor_selection(
+                &state,
+                &app_type,
+                &id,
+                *expected_in_use,
+                activate_when_inactive,
+            )?;
             merge_renderer_provider_write(&state, &app_type, &id, provider, *clear_api_key)?;
         }
         CodexConfigurationChange::Snippet => {}
+    }
+    // A draft must not even seed a legacy Live projection or inspect a
+    // possibly missing client file. No shared snippet belongs to this action.
+    if !activate_when_inactive && snippet.is_none() {
+        if let CodexConfigurationChange::Add {
+            provider,
+            add_to_live: false,
+        } = change
+        {
+            return add_provider_with_automatic_routing_locked(
+                state.clone(),
+                app_type,
+                provider,
+                false,
+                false,
+            )
+            .await;
+        }
     }
     let undo = CodexCommonConfigUndo::capture(&state)?;
     let mut seed_receipt = None;
@@ -638,6 +660,7 @@ async fn apply_codex_configuration(
 /// edited row is current. The old provider row, current pointers, Live files,
 /// takeover backup and route/process state are captured under the same locks so
 /// a failed Live write or protocol transition cannot leave DB and Live split.
+#[cfg(test)]
 pub(crate) async fn update_provider_with_automatic_routing_state(
     state: AppState,
     app_type: AppType,
@@ -647,6 +670,56 @@ pub(crate) async fn update_provider_with_automatic_routing_state(
     update_provider_with_automatic_routing_mode(state, app_type, original_id, provider, false).await
 }
 
+struct RendererEdit {
+    clear_api_key: bool,
+    expected_in_use: Option<bool>,
+}
+
+/// The wording of the Save button depends on whether the line is active.
+/// Recheck under the same lock as the write, before any shared-text migration.
+fn check_editor_selection(
+    state: &AppState,
+    app: &AppType,
+    id: &str,
+    expected: Option<bool>,
+    activate: bool,
+) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if app.is_additive_mode() {
+        return Ok(());
+    }
+    let stored = ProviderService::current(state, app.clone()).map_err(|e| e.to_string())?;
+    let current = if *app == AppType::Codex {
+        let providers = ProviderService::list(state, app.clone()).map_err(|e| e.to_string())?;
+        let live = ProviderService::read_live_settings(app.clone()).ok();
+        provider_dto::resolve_current_provider(&providers, &stored, live.as_ref())
+            .id
+            .as_deref()
+            == Some(id)
+    } else {
+        stored == id
+    };
+    if !activate && !current && stored == id && !expected {
+        return Err("本机配置和已保存的当前线路不一致，未写入配置。请先核对本机线路，或明确选择「保存并切换」。".into());
+    }
+    if current != expected {
+        return Err(
+            "线路使用状态已变化，未写入配置。编辑内容已保留，请核对当前线路后再保存。".into(),
+        );
+    }
+    if !state
+        .db
+        .provider_exists(app.as_str(), id)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("这条线路已被删除，未写入配置。".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 async fn update_provider_with_automatic_routing_mode(
     state: AppState,
     app_type: AppType,
@@ -654,36 +727,82 @@ async fn update_provider_with_automatic_routing_mode(
     provider: Provider,
     activate_when_inactive: bool,
 ) -> Result<bool, String> {
+    update_provider_checked(
+        state,
+        app_type,
+        original_id,
+        provider,
+        activate_when_inactive,
+        None,
+    )
+    .await
+}
+
+async fn update_provider_checked(
+    state: AppState,
+    app_type: AppType,
+    original_id: Option<String>,
+    mut provider: Provider,
+    activate_when_inactive: bool,
+    edit: Option<RendererEdit>,
+) -> Result<bool, String> {
     // Profile application owns this lock for its complete multi-resource
     // transaction. Provider edits must wait until that transaction commits so
     // they cannot leave the current Profile marker pointing at mixed state.
     let _profile_guard = state.profile_apply_lock.lock().await;
-    let auto_manage_routing = matches!(app_type, AppType::Codex | AppType::GrokBuild);
-    if !auto_manage_routing {
-        let proxy_service = state.proxy_service.clone();
-        let _lifecycle_guard = proxy_service.lock_lifecycle().await;
-        let _switch_guard = proxy_service.lock_switch_for_app(app_type.as_str()).await;
-        // The service owns compensation for both ordinary saves and save/apply.
-        // Keep async bridges off the runtime workers and do not reacquire app.
-        let update_state = state.clone();
-        return tauri::async_runtime::spawn_blocking(move || {
-            ProviderService::update_direct_with_app_lock_held(
-                &update_state,
-                app_type,
-                original_id.as_deref(),
-                provider,
-                activate_when_inactive,
-            )
-            .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| format!("供应商更新任务执行失败: {e}"))
-        .and_then(|result| result);
-    }
-
     let proxy_service = state.proxy_service.clone();
     let _lifecycle_guard = proxy_service.lock_lifecycle().await;
     let _switch_guard = proxy_service.lock_switch_for_app(app_type.as_str()).await;
+    if let Some(edit) = edit {
+        let id = original_id.clone().unwrap_or_else(|| provider.id.clone());
+        check_editor_selection(
+            &state,
+            &app_type,
+            &id,
+            edit.expected_in_use,
+            activate_when_inactive,
+        )?;
+        merge_renderer_provider_write(&state, &app_type, &id, &mut provider, edit.clear_api_key)?;
+    }
+    let auto_manage_routing = matches!(app_type, AppType::Codex | AppType::GrokBuild);
+    if !auto_manage_routing {
+        // The service owns compensation for both ordinary saves and save/apply.
+        // Keep async bridges off the runtime workers and do not reacquire app.
+        let update_state = state.clone();
+        let mode = if app_type == AppType::ClaudeDesktop
+            && (activate_when_inactive
+                || crate::settings::get_effective_current_provider(&state.db, &app_type)
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                    == Some(original_id.as_deref().unwrap_or(&provider.id)))
+        {
+            Some(crate::claude_desktop_config::provider_mode(&provider))
+        } else {
+            None
+        };
+        return with_manual_selection(
+            &state,
+            &app_type.clone(),
+            activate_when_inactive,
+            proxy_service.with_desktop_gateway(mode, async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    ProviderService::update_direct_with_app_lock_held(
+                        &update_state,
+                        app_type,
+                        original_id.as_deref(),
+                        provider,
+                        activate_when_inactive,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("供应商更新任务执行失败: {e}"))
+                .and_then(|result| result)
+            }),
+        )
+        .await;
+    }
+
     update_provider_with_automatic_routing_locked(
         state.clone(),
         app_type,
@@ -819,11 +938,16 @@ async fn update_provider_with_automatic_routing_locked(
         });
     }
 
-    match switch_provider_with_automatic_routing_locked(
+    match with_manual_selection(
         &state,
-        app_type.clone(),
-        updated_id.clone(),
-        true,
+        &app_type,
+        activate_when_inactive,
+        switch_provider_with_automatic_routing_locked(
+            &state,
+            app_type.clone(),
+            updated_id.clone(),
+            true,
+        ),
     )
     .await
     {
@@ -996,39 +1120,7 @@ fn switch_provider_with_app_lock_held_internal(
     ProviderService::switch_with_app_lock_held(state, app_type, id)
 }
 
-/// Codex-family clients speak Responses natively. Chat Completions, Anthropic
-/// Messages, full endpoint URLs, and managed OAuth credentials require the
-/// local router to translate or inject authentication.
-fn provider_requires_automatic_routing(app_type: &AppType, provider: &Provider) -> bool {
-    if !matches!(app_type, AppType::Codex | AppType::GrokBuild)
-        || provider.category.as_deref() == Some("official")
-    {
-        return false;
-    }
-
-    let meta = provider.meta.as_ref();
-    let is_full_url = meta.and_then(|meta| meta.is_full_url).unwrap_or(false);
-    let uses_local_proxy_features = meta.is_some_and(|meta| {
-        meta.custom_user_agent
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-            || meta
-                .local_proxy_request_overrides
-                .as_ref()
-                .is_some_and(|overrides| !overrides.is_empty())
-            // Only the local router can rewrite the auto-review model.
-            || meta.codex_auto_review_model().is_some()
-    });
-
-    provider.uses_managed_account_auth()
-        || is_full_url
-        || uses_local_proxy_features
-        || crate::proxy::providers::codex_provider_uses_chat_completions(provider)
-        || crate::proxy::providers::codex_provider_uses_anthropic(provider)
-        || crate::proxy::providers::codex_provider_has_model_level_routing(provider)
-        // api_format=None ("自动") 的供应商需走代理，代理层才能触发 Responses→Chat 自动检测
-        || crate::proxy::providers::codex_provider_is_auto_detect_candidate(provider)
-}
+use crate::services::provider::provider_requires_automatic_routing;
 
 async fn rollback_automatic_routing(
     proxy_service: &crate::services::ProxyService,
@@ -1106,11 +1198,34 @@ async fn add_provider_with_automatic_routing_mode(
     let _profile_guard = state.profile_apply_lock.lock().await;
     let auto_manage_routing = matches!(app_type, AppType::Codex | AppType::GrokBuild);
     if !auto_manage_routing {
-        if !activate_when_current_exists {
+        let desktop = app_type == AppType::ClaudeDesktop;
+        let proxy_service = state.proxy_service.clone();
+        let locked = desktop || app_type.spec().local_proxy;
+        let _resource_locks = if locked {
+            Some((
+                proxy_service.lock_lifecycle().await,
+                proxy_service.lock_switch_for_app(app_type.as_str()).await,
+            ))
+        } else {
+            None
+        };
+        // A draft isn't permission to change the default login or close Desktop.
+        // Legacy add-to-live callers still activate only the very first line.
+        let activate_first = locked
+            && add_to_live
+            && !activate_when_current_exists
+            && crate::settings::get_effective_current_provider(&state.db, &app_type)
+                .map_err(|e| e.to_string())?
+                .is_none();
+        if !activate_when_current_exists && !activate_first {
             let add_state = state.clone();
             return tauri::async_runtime::spawn_blocking(move || {
-                ProviderService::add(&add_state, app_type, provider, add_to_live)
-                    .map_err(|e| e.to_string())
+                if desktop || !add_to_live {
+                    ProviderService::add_inactive(&add_state, app_type, provider, add_to_live)
+                } else {
+                    ProviderService::add(&add_state, app_type, provider, add_to_live)
+                }
+                .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| format!("后台任务失败: {e}"))?;
@@ -1132,6 +1247,7 @@ async fn add_provider_with_automatic_routing_mode(
             .get_provider_by_id(&provider.id, app_type.as_str())
             .map_err(|e| e.to_string())?;
         let provider_id = provider.id.clone();
+        let mode = desktop.then(|| crate::claude_desktop_config::provider_mode(&provider));
 
         let add_state = state.clone();
         let add_app = app_type.clone();
@@ -1145,16 +1261,31 @@ async fn add_provider_with_automatic_routing_mode(
         let switch_state = state.clone();
         let switch_app = app_type.clone();
         let switch_id = provider_id.clone();
-        let switched = tauri::async_runtime::spawn_blocking(move || {
-            switch_provider_internal(&switch_state, switch_app, &switch_id)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| format!("供应商启用任务执行失败: {e}"))
-        .and_then(|result| result.map(|_| ()));
+        let switched = with_manual_selection(
+            &state,
+            &app_type,
+            activate_when_current_exists,
+            proxy_service.with_desktop_gateway(mode, async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    if locked {
+                        switch_provider_with_app_lock_held_internal(
+                            &switch_state,
+                            switch_app,
+                            &switch_id,
+                        )
+                    } else {
+                        switch_provider_internal(&switch_state, switch_app, &switch_id)
+                    }
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("供应商启用任务执行失败: {e}"))?
+            }),
+        )
+        .await;
 
         return match switched {
-            Ok(()) => Ok(true),
+            Ok(_) => Ok(true),
             Err(error) => {
                 let rollback = compensate_failed_direct_provider_add(
                     &state,
@@ -1195,6 +1326,14 @@ async fn add_provider_with_automatic_routing_locked(
     add_to_live: bool,
     activate_when_current_exists: bool,
 ) -> Result<bool, String> {
+    if !add_to_live && !activate_when_current_exists {
+        return tauri::async_runtime::spawn_blocking(move || {
+            ProviderService::add_inactive(&state, app_type, provider, false)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("保存线路草稿失败: {e}"))?;
+    }
     let proxy_service = state.proxy_service.clone();
     let previous_current = crate::settings::get_effective_current_provider(&state.db, &app_type)
         .map_err(|e| format!("读取 {} 当前供应商失败: {e}", app_type.as_str()))?;
@@ -1289,11 +1428,16 @@ async fn add_provider_with_automatic_routing_locked(
                 activation.map_err(|error| format!("首次供应商直连初始化失败: {error}"))?;
         }
 
-        switch_provider_with_automatic_routing_locked(
+        with_manual_selection(
             &state,
-            app_type.clone(),
-            provider_id.clone(),
-            true,
+            &app_type,
+            activate_when_current_exists,
+            switch_provider_with_automatic_routing_locked(
+                &state,
+                app_type.clone(),
+                provider_id.clone(),
+                true,
+            ),
         )
         .await
         .map(|_| true)
@@ -1495,6 +1639,9 @@ pub(crate) async fn switch_provider_with_automatic_routing_state(
     app_type: AppType,
     id: String,
 ) -> Result<SwitchResult, String> {
+    if app_type.spec().local_proxy {
+        return switch_manual_provider_state(&state, app_type, id).await;
+    }
     let profile_lock = state.profile_apply_lock.clone();
     let _profile_guard = profile_lock.lock().await;
     switch_provider_with_automatic_routing_profile_lock_held_state(state, app_type, id).await
@@ -1510,6 +1657,28 @@ pub(crate) async fn switch_provider_with_automatic_routing_profile_lock_held_sta
 ) -> Result<SwitchResult, String> {
     let auto_manage_routing = matches!(app_type, AppType::Codex | AppType::GrokBuild);
     let proxy_service = state.proxy_service.clone();
+
+    if app_type == AppType::ClaudeDesktop {
+        let _lifecycle = proxy_service.lock_lifecycle().await;
+        let _app = proxy_service.lock_switch_for_app(app_type.as_str()).await;
+        let target = state
+            .db
+            .get_provider_by_id(&id, app_type.as_str())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "未找到要切换的 Claude Desktop 线路".to_string())?;
+        crate::claude_desktop_config::validate_provider(&target).map_err(|e| e.to_string())?;
+        let mode = crate::claude_desktop_config::provider_mode(&target);
+        return proxy_service
+            .with_desktop_gateway(Some(mode), async move {
+                tauri::async_runtime::spawn_blocking(move || {
+                    switch_provider_with_app_lock_held_internal(&state, app_type, &id)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|error| format!("Claude Desktop 切换任务执行失败: {error}"))?
+            })
+            .await;
+    }
 
     // Hold the same per-app lock from the first state read through routing
     // reconciliation, provider commit, and rollback. ProviderService uses its
@@ -1529,10 +1698,10 @@ pub(crate) async fn switch_provider_with_automatic_routing_profile_lock_held_sta
     switch_provider_with_automatic_routing_locked(&state, app_type, id, auto_manage_routing).await
 }
 
-/// Explicit tray selection suspends failover without changing queue membership.
+/// Explicit home or tray selection suspends failover without changing queue membership.
 /// Keep the profile, lifecycle and app locks through the switch and any rollback.
 /// The automatic routing path still sees the original takeover flag.
-pub(crate) async fn switch_tray_provider_state(
+pub(crate) async fn switch_manual_provider_state(
     state: &AppState,
     app_type: AppType,
     id: String,
@@ -1541,6 +1710,27 @@ pub(crate) async fn switch_tray_provider_state(
     let _lifecycle_guard = state.proxy_service.lock_lifecycle().await;
     let app = app_type.as_str();
     let _switch_guard = state.proxy_service.lock_switch_for_app(app).await;
+    with_manual_selection(
+        state,
+        &app_type,
+        true,
+        switch_provider_with_automatic_routing_locked(state, app_type.clone(), id, true),
+    )
+    .await
+}
+
+/// Call only under lifecycle -> app. An explicit selection pins its target;
+/// editing a row, applying a profile or saving a draft is not a manual switch.
+async fn with_manual_selection<T>(
+    state: &AppState,
+    app_type: &AppType,
+    explicit: bool,
+    switch: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if !explicit || !app_type.spec().local_proxy {
+        return switch.await;
+    }
+    let app = app_type.as_str();
     let was_auto = state
         .db
         .get_proxy_config_for_app(app)
@@ -1553,7 +1743,11 @@ pub(crate) async fn switch_tray_provider_state(
             .set_auto_failover_flag(app, false)
             .map_err(|error| error.to_string())?;
     }
-    match switch_provider_with_automatic_routing_locked(state, app_type.clone(), id, true).await {
+    match switch.await {
+        Ok(result) if was_auto => {
+            state.proxy_service.advance_route_revision(app);
+            Ok(result)
+        }
         Err(error) if was_auto => match state.db.set_auto_failover_flag(app, true) {
             Ok(()) => Err(error),
             Err(rollback) => Err(format!("{error}；恢复故障转移失败: {rollback}")),
@@ -1769,20 +1963,16 @@ async fn switch_provider_with_automatic_routing_locked(
     // Keep successful route receipts until provider commit. Failed route writes
     // compensate themselves; restoring metadata must never regenerate Live.
     if auto_manage_routing {
-        let route_result = if matches!(app_type, AppType::Codex) {
-            proxy_service
-                .set_takeover_for_app_inner_receipted_with_codex_target(
-                    &app_type,
-                    routing_required,
-                    previous_provider_id.is_none().then_some(&target),
-                )
-                .await
-        } else {
-            proxy_service
-                .set_takeover_for_app_inner(&app_type, routing_required)
-                .await
-                .map(|_| Vec::new())
-        };
+        let staged_target = (matches!(app_type, AppType::GrokBuild)
+            || previous_provider_id.is_none())
+        .then_some(&target);
+        let route_result = proxy_service
+            .set_takeover_for_app_inner_receipted_with_target(
+                &app_type,
+                routing_required,
+                staged_target,
+            )
+            .await;
         let error = match route_result {
             Ok(receipts) => {
                 codex_routing_receipts = receipts;
@@ -2187,17 +2377,16 @@ fn claude_provider_models_are_claude_safe(provider: &Provider) -> bool {
         return true;
     };
 
-    [
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    ]
-    .into_iter()
-    .filter_map(|key| env.get(key).and_then(|value| value.as_str()))
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
-    .all(crate::claude_desktop_config::is_claude_safe_model_id)
+    std::iter::once("ANTHROPIC_MODEL")
+        .chain(
+            crate::claude_desktop_config::DEFAULT_PROXY_ROUTES
+                .iter()
+                .map(|spec| spec.env_key),
+        )
+        .filter_map(|key| env.get(key).and_then(|value| value.as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .all(crate::claude_desktop_config::is_claude_safe_model_id)
 }
 
 pub(crate) fn suggested_claude_desktop_routes(
@@ -2302,7 +2491,7 @@ pub(crate) fn suggested_claude_desktop_routes(
         );
     }
 
-    // 三个 default env_key 全空时用 ANTHROPIC_MODEL 派生兜底路由。
+    // 所有角色的 env_key 全空时用 ANTHROPIC_MODEL 派生兜底路由。
     if routes.is_empty() {
         let primary_route = crate::claude_desktop_config::DEFAULT_PROXY_ROUTES[0].route_id;
         add_route(
@@ -2896,112 +3085,124 @@ mod automatic_routing_tests {
     #[tokio::test]
     #[serial]
     async fn tray_manual_selection_pins_the_actual_proxy_route_and_preserves_the_queue() {
-        use super::switch_tray_provider_state;
+        use super::switch_manual_provider_state;
         use crate::proxy::ProviderRouter;
-
-        let test_home = tempfile::tempdir().expect("create test home");
-        struct RestoreSettings(Option<std::ffi::OsString>);
-        impl Drop for RestoreSettings {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
-                    None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+        for via_tray in [true, false] {
+            let test_home = tempfile::tempdir().expect("create test home");
+            struct RestoreSettings(Option<std::ffi::OsString>);
+            impl Drop for RestoreSettings {
+                fn drop(&mut self) {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
+                        None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+                    }
+                    let _ = crate::settings::reload_settings();
                 }
-                let _ = crate::settings::reload_settings();
             }
-        }
-        let _restore = RestoreSettings(std::env::var_os("CC_SWITCH_TEST_HOME"));
-        std::env::set_var("CC_SWITCH_TEST_HOME", test_home.path());
-        crate::settings::reload_settings().expect("load isolated settings");
+            let _restore = RestoreSettings(std::env::var_os("CC_SWITCH_TEST_HOME"));
+            std::env::set_var("CC_SWITCH_TEST_HOME", test_home.path());
+            crate::settings::reload_settings().expect("load isolated settings");
 
-        let db = Arc::new(Database::memory().expect("initialize database"));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a test port");
-        let listen_port = listener.local_addr().unwrap().port();
-        drop(listener);
-        db.update_proxy_config(ProxyConfig {
-            listen_port,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let state = AppState::new(db.clone());
-        let routed = |id: &str| {
-            let mut line = provider(
-                json!({
-                    "auth": {"OPENAI_API_KEY": "tray-test-key"},
-                    "config": format!(
-                        "model_provider = \"custom\"\nmodel = \"claude-test\"\n[model_providers.custom]\nname = \"{id}\"\nbase_url = \"https://{id}.example.invalid/v1\"\nwire_api = \"chat\"\n"
-                    ),
-                }),
-                Some("openai_chat"),
+            let db = Arc::new(Database::memory().expect("initialize database"));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a test port");
+            let listen_port = listener.local_addr().unwrap().port();
+            drop(listener);
+            db.update_proxy_config(ProxyConfig {
+                listen_port,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let state = AppState::new(db.clone());
+            let routed = |id: &str| {
+                let mut line = provider(
+                    json!({
+                        "auth": {"OPENAI_API_KEY": "tray-test-key"},
+                        "config": format!(
+                            "model_provider = \"custom\"\nmodel = \"claude-test\"\n[model_providers.custom]\nname = \"{id}\"\nbase_url = \"https://{id}.example.invalid/v1\"\nwire_api = \"chat\"\n"
+                        ),
+                    }),
+                    Some("openai_chat"),
+                );
+                line.id = id.to_owned();
+                line
+            };
+            add_provider_with_automatic_routing_state(
+                state.clone(),
+                AppType::Codex,
+                routed("tray-route-a"),
+                true,
+            )
+            .await
+            .expect("activate the routed provider");
+            ProviderService::add_inactive(&state, AppType::Codex, routed("tray-route-b"), true)
+                .expect("add a provider outside the failover queue");
+            db.add_to_failover_queue("codex", "tray-route-a").unwrap();
+            db.set_auto_failover_flag("codex", true).unwrap();
+            let router = ProviderRouter::new(db.clone());
+            assert_eq!(
+                router.select_providers("codex").await.unwrap()[0].id,
+                "tray-route-a"
             );
-            line.id = id.to_owned();
-            line
-        };
-        add_provider_with_automatic_routing_state(
-            state.clone(),
-            AppType::Codex,
-            routed("tray-route-a"),
-            true,
-        )
-        .await
-        .expect("activate the routed provider");
-        ProviderService::add_inactive(&state, AppType::Codex, routed("tray-route-b"), true)
-            .expect("add a provider outside the failover queue");
-        db.add_to_failover_queue("codex", "tray-route-a").unwrap();
-        db.set_auto_failover_flag("codex", true).unwrap();
-        let router = ProviderRouter::new(db.clone());
-        assert_eq!(
-            router.select_providers("codex").await.unwrap()[0].id,
-            "tray-route-a"
-        );
 
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER reject_tray_selection BEFORE UPDATE OF is_current ON providers
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject_tray_selection BEFORE UPDATE OF is_current ON providers
              WHEN NEW.id = 'tray-route-b' AND NEW.is_current = 1
              BEGIN SELECT RAISE(ABORT, 'forced tray selection failure'); END;",
-            )
-            .unwrap();
-        let error = switch_tray_provider_state(&state, AppType::Codex, "tray-route-b".to_owned())
-            .await
-            .expect_err("the failed write should roll back the tray selection");
-        assert!(error.contains("forced tray selection failure"), "{error}");
-        assert_eq!(db.get_proxy_flags_sync("codex"), (true, true));
-        assert_eq!(
-            router.select_providers("codex").await.unwrap()[0].id,
-            "tray-route-a"
-        );
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TRIGGER reject_tray_selection")
-            .unwrap();
+                )
+                .unwrap();
+            let choose = || async {
+                if via_tray {
+                    switch_manual_provider_state(&state, AppType::Codex, "tray-route-b".to_owned())
+                        .await
+                } else {
+                    switch_provider_with_automatic_routing_state(
+                        state.clone(),
+                        AppType::Codex,
+                        "tray-route-b".to_owned(),
+                    )
+                    .await
+                }
+            };
+            let error = choose()
+                .await
+                .expect_err("the failed write should roll back the tray selection");
+            assert!(error.contains("forced tray selection failure"), "{error}");
+            assert_eq!(db.get_proxy_flags_sync("codex"), (true, true));
+            assert_eq!(
+                router.select_providers("codex").await.unwrap()[0].id,
+                "tray-route-a"
+            );
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_tray_selection")
+                .unwrap();
 
-        switch_tray_provider_state(&state, AppType::Codex, "tray-route-b".to_owned())
-            .await
-            .expect("pin the selected provider");
-        assert_eq!(db.get_proxy_flags_sync("codex"), (true, false));
-        let queue = db.get_failover_queue("codex").unwrap();
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].provider_id, "tray-route-a");
+            choose().await.expect("pin the selected provider");
+            assert_eq!(db.get_proxy_flags_sync("codex"), (true, false));
+            let queue = db.get_failover_queue("codex").unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].provider_id, "tray-route-a");
 
-        // Simulate an earlier request completing after the manual selection.
-        assert!(!state
-            .proxy_service
-            .finish_failover_switch("codex", "tray-route-a")
-            .await
-            .unwrap());
-        let selected = router.select_providers("codex").await.unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, "tray-route-b");
-        state
-            .proxy_service
-            .stop()
-            .await
-            .expect("stop the test proxy");
+            // Simulate an earlier request completing after the manual selection.
+            assert!(!state
+                .proxy_service
+                .finish_failover_switch("codex", "tray-route-a")
+                .await
+                .unwrap());
+            let selected = router.select_providers("codex").await.unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, "tray-route-b");
+            state
+                .proxy_service
+                .stop()
+                .await
+                .expect("stop the test proxy");
+        }
     }
 
     #[test]
@@ -4340,6 +4541,23 @@ mod import_claude_desktop_tests {
     }
 
     #[test]
+    fn desktop_import_checks_the_fable_role_before_using_direct_mode() {
+        let provider = make_provider(
+            json!({
+                "ANTHROPIC_BASE_URL": "https://example.invalid/v1",
+                "ANTHROPIC_AUTH_TOKEN": "test-only",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-6",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "other-model[1m]",
+            }),
+            None,
+        );
+        assert!(!super::claude_provider_models_are_claude_safe(&provider));
+        let routes = suggested_claude_desktop_routes(&provider).unwrap();
+        assert_eq!(routes["claude-fable-5"].model, "other-model");
+        assert_eq!(routes["claude-fable-5"].supports_1m, Some(true));
+    }
+
+    #[test]
     fn route_strips_1m_suffix_and_sets_supports_1m() {
         let p = make_provider(
             json!({
@@ -4620,6 +4838,9 @@ mod native_query_credentials_tests {
     }
 }
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod desktop_tests;
+
 #[cfg(test)]
 mod direct_update_tests {
     use super::update_provider_with_automatic_routing_mode;
@@ -4628,13 +4849,13 @@ mod direct_update_tests {
     use serial_test::serial;
     use std::{ffi::OsString, sync::Arc};
 
-    struct Home {
+    pub(super) struct Home {
         _dir: tempfile::TempDir,
         old: Option<OsString>,
         _pi: crate::pi_config::test_support::TestAgentDir,
     }
     impl Home {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let old = std::env::var_os("CC_SWITCH_TEST_HOME");
             std::env::set_var("CC_SWITCH_TEST_HOME", dir.path());
@@ -4681,6 +4902,7 @@ mod direct_update_tests {
             provider: edited.clone(),
             original_id: None,
             clear_api_key: false,
+            expected_in_use: None,
         };
         super::preserve_legacy_codex_edit_intent(&mut change, &undo).unwrap();
         let super::CodexConfigurationChange::Update { provider, .. } = change else {
@@ -4703,6 +4925,7 @@ mod direct_update_tests {
             provider: disabled,
             original_id: None,
             clear_api_key: false,
+            expected_in_use: None,
         };
         super::preserve_legacy_codex_edit_intent(&mut change, &undo).unwrap();
         let super::CodexConfigurationChange::Update { provider, .. } = change else {
@@ -4734,6 +4957,7 @@ mod direct_update_tests {
             provider: edited,
             original_id: None,
             clear_api_key: false,
+            expected_in_use: None,
         };
         super::preserve_legacy_codex_edit_intent(&mut change, &undo).unwrap();
         let super::CodexConfigurationChange::Update { provider, .. } = change else {
@@ -4833,6 +5057,217 @@ mod direct_update_tests {
     }
     fn saved(state: &AppState, app: &AppType, id: &str) -> serde_json::Value {
         serde_json::to_value(state.db.get_provider_by_id(id, app.as_str()).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn grok_official_to_chat_uses_local_responses_and_keeps_upstream_protocol() {
+        let _home = Home::new();
+        let app = AppType::GrokBuild;
+        let db = Arc::new(Database::memory().unwrap());
+        let state = AppState::new(db.clone());
+        let mut config = db.get_global_proxy_config().await.unwrap();
+        config.listen_port = 0;
+        db.update_global_proxy_config(config).await.unwrap();
+        let official = crate::database::GROKBUILD_OFFICIAL_PROVIDER_ID;
+        db.ensure_official_seed_by_id(official, app.clone())
+            .unwrap();
+        db.set_current_provider(app.as_str(), official).unwrap();
+        crate::settings::set_current_provider(&app, Some(official)).unwrap();
+        crate::grok_config::write_grok_live_settings(
+            &json!({"config":"[mcp_servers.keep]\ncommand='example'\n"}),
+        )
+        .unwrap();
+        let line = Provider::with_id(
+            "grok-chat".into(),
+            "Chat".into(),
+            json!({
+                "config":"[models]\ndefault = 'model'\n[model.model]\nmodel = 'sample'\nname = 'Sample'\napi_key = 'test-only'\napi_backend = 'chat_completions'\ncontext_window = 32000\nbase_url = 'https://example.invalid/v1'\n"
+            }),
+            None,
+        );
+        let mut line = line;
+        line.meta = Some(crate::provider::ProviderMeta {
+            api_format: Some("openai_chat".into()),
+            ..Default::default()
+        });
+        db.save_provider(app.as_str(), &line).unwrap();
+        super::switch_provider_with_automatic_routing_state(
+            state.clone(),
+            app.clone(),
+            line.id.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(state.proxy_service.is_running().await);
+        let live = crate::grok_config::read_grok_live_settings().unwrap();
+        let text = live["config"].as_str().unwrap();
+        let selected = crate::grok_config::extract_model_config(text).unwrap();
+        assert_eq!(selected.api_backend, "responses");
+        assert!(selected.base_url.ends_with("/grokbuild/v1"));
+        assert!(text.contains("mcp_servers.keep"));
+        assert!(crate::grok_config::has_proxy_placeholder(text));
+        let stored = db
+            .get_provider_by_id(&line.id, app.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::grok_config::extract_model_config(
+                stored.settings_config["config"].as_str().unwrap()
+            )
+            .unwrap()
+            .api_backend,
+            "chat_completions"
+        );
+        state
+            .proxy_service
+            .set_takeover_for_app(app.as_str(), false)
+            .await
+            .unwrap();
+        assert!(!state.proxy_service.is_running().await);
+        let direct = crate::grok_config::read_grok_live_settings().unwrap();
+        assert_eq!(
+            crate::grok_config::extract_model_config(direct["config"].as_str().unwrap())
+                .unwrap()
+                .api_backend,
+            "chat_completions"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stale_editor_cannot_reactivate_a_previous_line_or_apply_a_draft() {
+        let _home = Home::new();
+        let db = Arc::new(Database::memory().unwrap());
+        let state = AppState::new(db.clone());
+        let app = AppType::Codex;
+        for id in ["a", "b"] {
+            let mut line = Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({
+                    "auth":{"OPENAI_API_KEY":"test-only"},
+                    "config":format!("model='sample'\nmodel_provider='custom'\n[model_providers.custom]\nname='Draft'\nbase_url='https://{id}.invalid/v1'\nwire_api='responses'\n")
+                }),
+                None,
+            );
+            line.meta = Some(crate::provider::ProviderMeta {
+                api_format: Some("openai_responses".into()),
+                ..Default::default()
+            });
+            db.save_provider("codex", &line).unwrap();
+        }
+        super::switch_provider_with_automatic_routing_state(state.clone(), app.clone(), "b".into())
+            .await
+            .unwrap();
+        let live = crate::codex_config::get_codex_config_path();
+        let before = std::fs::read(&live).unwrap();
+        for (id, was_in_use) in [("a", true), ("b", false)] {
+            let mut provider = db.get_provider_by_id(id, "codex").unwrap().unwrap();
+            provider.name = "Stale edit".into();
+            let change = super::CodexConfigurationChange::Update {
+                provider,
+                original_id: Some(id.into()),
+                clear_api_key: false,
+                expected_in_use: Some(was_in_use),
+            };
+            let result =
+                super::apply_codex_configuration(state.clone(), change, None, was_in_use).await;
+            assert!(result.unwrap_err().contains("线路使用状态已变化"));
+            assert_eq!(
+                db.get_provider_by_id(id, "codex").unwrap().unwrap().name,
+                id
+            );
+            assert_eq!(
+                db.get_current_provider("codex").unwrap().as_deref(),
+                Some("b")
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn only_save_first_provider_does_not_touch_current_files_or_listener() {
+        let _home = Home::new();
+        let mut changed = Vec::new();
+        for app in [
+            AppType::Claude,
+            AppType::Gemini,
+            AppType::GrokBuild,
+            AppType::Codex,
+        ] {
+            let state = AppState::new(Arc::new(Database::memory().unwrap()));
+            let draft = match app {
+                AppType::Codex => Provider::with_id(
+                    "draft".into(),
+                    "Draft".into(),
+                    json!({
+                        "auth":{"OPENAI_API_KEY":"test-only"},
+                        "config":"model = 'sample'\nmodel_provider = 'custom'\n[model_providers.custom]\nname = 'Draft'\nbase_url = 'https://example.invalid/v1'\nwire_api = 'responses'\n"
+                    }),
+                    None,
+                ),
+                AppType::GrokBuild => Provider::with_id(
+                    "draft".into(),
+                    "Draft".into(),
+                    json!({
+                        "config":"[models]\ndefault = 'sample'\n[model.sample]\nmodel = 'sample'\nname = 'Sample'\napi_key = 'test-only'\napi_backend = 'responses'\ncontext_window = 32000\nbase_url = 'https://example.invalid/v1'\n"
+                    }),
+                    None,
+                ),
+                _ => input(&app, "draft", "sample"),
+            };
+            let before = files(&app);
+            let mut config = state.db.get_global_proxy_config().await.unwrap();
+            config.listen_port = 0;
+            state.db.update_global_proxy_config(config).await.unwrap();
+            let saved = if app == AppType::Codex {
+                super::apply_codex_configuration(
+                    state.clone(),
+                    super::CodexConfigurationChange::Add {
+                        provider: draft,
+                        add_to_live: false,
+                    },
+                    None,
+                    false,
+                )
+                .await
+            } else {
+                super::add_provider_with_automatic_routing_state(
+                    state.clone(),
+                    app.clone(),
+                    draft,
+                    false,
+                )
+                .await
+            };
+            let running = state.proxy_service.is_running().await;
+            if running {
+                state.proxy_service.stop().await.unwrap();
+            }
+            if saved != Ok(true)
+                || state
+                    .db
+                    .get_provider_by_id("draft", app.as_str())
+                    .unwrap()
+                    .is_none()
+                || state
+                    .db
+                    .get_current_provider(app.as_str())
+                    .unwrap()
+                    .is_some()
+                || crate::settings::get_current_provider(&app).is_some()
+                || before != files(&app)
+                || running
+            {
+                changed.push((app, saved));
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "not stored as an inactive draft: {changed:?}"
+        );
     }
 
     #[tokio::test]

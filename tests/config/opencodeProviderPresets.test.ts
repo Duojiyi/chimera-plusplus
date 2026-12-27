@@ -5,6 +5,16 @@ import {
   OPENCODE_PRESET_MODEL_VARIANTS,
 } from "@/config/opencodeProviderPresets";
 
+it("configures OpenCode Go with the OpenAI-compatible inference endpoint", () => {
+  const go = opencodeProviderPresets.find(
+    (item) => item.name === "OpenCode Go",
+  );
+  expect(go?.settingsConfig.npm).toBe("@ai-sdk/openai-compatible");
+  expect(go?.settingsConfig.options?.baseURL).toBe(
+    "https://opencode.ai/inference/go/openai/v1",
+  );
+});
+
 describe("AWS Bedrock OpenCode Provider Presets", () => {
   it("should include @ai-sdk/amazon-bedrock in npm packages", () => {
     const bedrockPkg = opencodeNpmPackages.find(

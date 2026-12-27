@@ -203,8 +203,35 @@ describe("native tool provider configuration", () => {
 it.each([
   [
     "claude-desktop",
-    { env: { ANTHROPIC_BASE_URL: "https://desktop.test" } },
+    {
+      baseUrl: "https://stale.test",
+      env: { ANTHROPIC_BASE_URL: "https://desktop.test" },
+    },
     "https://desktop.test",
+    "",
+  ],
+  [
+    "claude-desktop",
+    { base_url: "https://legacy.test" },
+    "https://legacy.test",
+    "",
+  ],
+  [
+    "claude-desktop",
+    { baseURL: "https://other.test" },
+    "https://other.test",
+    "",
+  ],
+  [
+    "claude-desktop",
+    { apiEndpoint: "https://import.test/v1" },
+    "https://import.test/v1",
+    "",
+  ],
+  [
+    "claude-desktop",
+    { env: { ANTHROPIC_BASE_URL: "" }, baseUrl: "https://stale.test" },
+    "",
     "",
   ],
 ] as const)(

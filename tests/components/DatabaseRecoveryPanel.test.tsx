@@ -8,10 +8,11 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseRecoveryPanel } from "@/components/settings/DatabaseRecoveryPanel";
-import { backupsApi } from "@/lib/api/settings";
+import { backupsApi, settingsApi } from "@/lib/api/settings";
 import { promptCodexImportReview } from "@/utils/codexImportReview";
 import { toast } from "sonner";
 vi.mock("@/lib/api/settings", () => ({
+  settingsApi: { getCodexImportReview: vi.fn() },
   backupsApi: {
     listDbBackups: vi.fn(),
     createDbBackup: vi.fn(),
@@ -36,12 +37,48 @@ function mount(onRestored = vi.fn()) {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(settingsApi.getCodexImportReview).mockResolvedValue(null);
   vi.mocked(backupsApi.listDbBackups).mockResolvedValue([
     { filename: "saved.db", createdAt: "2026-10-03", sizeBytes: 2048 },
   ]);
   vi.mocked(backupsApi.restoreDbBackup).mockResolvedValue("safety.db");
 });
 describe("database recovery", () => {
+  it("recovers a dismissed review on remount and clears the prompt only after confirmation", async () => {
+    vi.mocked(settingsApi.getCodexImportReview).mockResolvedValue({
+      reviewId: "persisted",
+      providers: [],
+    });
+    mount();
+    const button = await screen.findByRole("button", { name: "重新审核" });
+    expect(promptCodexImportReview).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await waitFor(() => expect(promptCodexImportReview).toHaveBeenCalledOnce());
+    expect(button).toBeInTheDocument();
+    vi.mocked(settingsApi.getCodexImportReview).mockResolvedValue(null);
+    act(() => {
+      window.dispatchEvent(new Event("chimera-codex-review-changed"));
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "重新审核" })).toBeNull(),
+    );
+    expect(backupsApi.restoreDbBackup).not.toHaveBeenCalled();
+  });
+
+  it("keeps a retry action when the pending review cannot be read", async () => {
+    vi.mocked(settingsApi.getCodexImportReview).mockRejectedValueOnce(
+      new Error("private-config-path"),
+    );
+    mount();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "重试读取审核状态" }),
+    );
+    await waitFor(() =>
+      expect(settingsApi.getCodexImportReview).toHaveBeenCalledTimes(2),
+    );
+    expect(screen.queryByText(/private-config-path/)).not.toBeInTheDocument();
+  });
+
   it("only reads on mount and requires confirmation before restoring and refreshing", async () => {
     const restored = mount();
     fireEvent.click(

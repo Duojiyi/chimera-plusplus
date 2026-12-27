@@ -2443,6 +2443,16 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) {
     let visible_apps = crate::settings::get_settings()
         .visible_apps
         .unwrap_or_default();
+    // Desktop has its own gateway and no takeover row. Do not reapply or
+    // import any Desktop files here, even when restarting the listener.
+    let desktop_visible = product_policy::is_tool_enabled(&AppType::ClaudeDesktop, &visible_apps);
+    if let Err(error) = state
+        .proxy_service
+        .resume_desktop_gateway(desktop_visible)
+        .await
+    {
+        log::warn!("无法恢复 Claude Desktop 本地路由：{error}");
+    }
     let apps_to_restore = enabled_proxy_apps_on_startup(&state.db, &visible_apps).await;
 
     if apps_to_restore.is_empty() {

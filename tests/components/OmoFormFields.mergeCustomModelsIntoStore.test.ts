@@ -66,6 +66,21 @@ describe("mergeCustomModelsIntoStore", () => {
     });
   });
 
+  it("只改另一行时，不因模型目录暂缺而抹去已有的 variant", () => {
+    const store = { offline: { model: "pro/other", variant: "fast" } };
+    const merged = mergeCustomModelsIntoStore(
+      store,
+      new Set(),
+      [
+        { key: "offline", model: "pro/other", sourceKey: "offline" },
+        { key: "new", model: "pro/model-a" },
+      ],
+      {},
+    );
+    expect(merged.offline).toEqual(store.offline);
+    expect(merged.new).toEqual({ model: "pro/model-a" });
+  });
+
   it("custom 列表为空时移除旧自定义项但保留内置项", () => {
     const store = {
       sisyphus: { model: "builtin-model" },

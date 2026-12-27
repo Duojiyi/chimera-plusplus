@@ -1112,6 +1112,23 @@ pub async fn capture_claude_desktop_login(
     .map_err(unfinished)?
 }
 
+/// Account swaps and provider switches share a listener, but account swaps
+/// can ask for confirmation or roll back. Keep the listener in those cases.
+/// The caller holds DESKTOP_SWAP and the profile lock through this operation.
+async fn run_official_desktop_swap(
+    state: &AppState,
+    operation: impl FnOnce() -> Result<DesktopSwapOutcome, AppError> + Send + 'static,
+) -> Result<DesktopSwapOutcome, AppError> {
+    let outcome = tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(unfinished)??;
+    if outcome.status == DesktopSwapState::Done {
+        let _lifecycle = state.proxy_service.lock_lifecycle().await;
+        state.proxy_service.release_desktop_gateway_inner().await;
+    }
+    Ok(outcome)
+}
+
 /// Makes the default Desktop sign in as this saved login, from its snapshot.
 #[tauri::command]
 pub async fn switch_claude_desktop_account(
@@ -1126,7 +1143,7 @@ pub async fn switch_claude_desktop_account(
     let _guard = lock.lock().await;
     let switch_state = state.inner().clone();
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    run_official_desktop_swap(state.inner(), move || {
         let vault = CodeVault::open_default()?;
         let main = desktop_main_dir()?;
         desktop_swap::check_switch(&vault, &main, &id)?;
@@ -1155,7 +1172,6 @@ pub async fn switch_claude_desktop_account(
         })
     })
     .await
-    .map_err(unfinished)?
 }
 
 /// Takes the default Desktop back to its sign-in page, so this saved login
@@ -1174,7 +1190,7 @@ pub async fn prepare_claude_desktop_login(
     let _guard = lock.lock().await;
     let switch_state = state.inner().clone();
     let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    run_official_desktop_swap(state.inner(), move || {
         let vault = CodeVault::open_default()?;
         let main = desktop_main_dir()?;
         desktop_swap::check_prepare(&vault, &main, &id)?;
@@ -1202,7 +1218,6 @@ pub async fn prepare_claude_desktop_login(
         })
     })
     .await
-    .map_err(unfinished)?
 }
 
 #[cfg(target_os = "macos")]
@@ -1336,6 +1351,48 @@ mod session_tests {
                 "{input} {output} {read} {write} {one_hour}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_official_swap_releases_only_a_committed_exclusive_listener() {
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let mut config = db.get_global_proxy_config().await.unwrap();
+        config.listen_port = 0;
+        db.update_global_proxy_config(config).await.unwrap();
+        let state = AppState::new(db);
+        let proxy = &state.proxy_service;
+        {
+            let _lifecycle = proxy.lock_lifecycle().await;
+            let _app = proxy.lock_switch_for_app("claude-desktop").await;
+            proxy
+                .with_desktop_gateway(Some(crate::provider::ClaudeDesktopMode::Proxy), async {
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        run_official_desktop_swap(&state, || Ok(DesktopSwapOutcome::running()))
+            .await
+            .unwrap();
+        assert!(proxy.is_running().await);
+        assert!(
+            run_official_desktop_swap(&state, || Err(AppError::Message("rollback".into())))
+                .await
+                .is_err()
+        );
+        assert!(proxy.is_running().await);
+        let done = || {
+            Ok(DesktopSwapOutcome {
+                status: DesktopSwapState::Done,
+                ..DesktopSwapOutcome::running()
+            })
+        };
+        run_official_desktop_swap(&state, done).await.unwrap();
+        assert!(!proxy.is_running().await);
+        proxy.start().await.unwrap();
+        run_official_desktop_swap(&state, done).await.unwrap();
+        assert!(proxy.is_running().await);
+        proxy.stop().await.unwrap();
     }
 
     #[test]

@@ -436,9 +436,7 @@ fn backup_not_found(id: &str) -> AppError {
 /// Takeover owns the live file while it is active; restoring over it would
 /// strand the proxy placeholders.
 fn ensure_not_taken_over(state: &AppState, app: &AppType) -> Result<(), AppError> {
-    let has_takeover_backup = futures::executor::block_on(state.db.get_live_backup(app.as_str()))
-        .map_err(|e| AppError::Message(e.to_string()))?
-        .is_some();
+    let taken_over = state.db.has_takeover_state(app.as_str())?;
     // Codex placeholder detection reads auth.json, which this module never
     // touches; a Codex takeover always records the backup row checked above
     // before it writes any placeholder.
@@ -446,14 +444,69 @@ fn ensure_not_taken_over(state: &AppState, app: &AppType) -> Result<(), AppError
         && state
             .proxy_service
             .detect_takeover_in_live_config_for_app(app);
-    if has_takeover_backup || placeholders {
-        return Err(AppError::localized(
-            "live_backup.taken_over",
-            "该工具的 Live 配置当前由代理接管，请先关闭接管再恢复备份。",
-            "This tool's live config is owned by proxy takeover. Turn takeover off before restoring a backup.",
+    let mapped = *app == AppType::ClaudeDesktop
+        && crate::claude_desktop_config::active_local_gateway(&state.db);
+    if taken_over || placeholders || mapped {
+        return Err(AppError::Config(
+            "该工具正在使用本地路由。请先关闭接管或切回直连，再创建或恢复配置备份。".into(),
         ));
     }
     Ok(())
+}
+
+/// Validate the exact bytes being saved/restored, never a second read. A
+/// legacy snapshot can contain a temporary route even when there is no
+/// longer an active takeover. Do not inspect Codex auth.json.
+fn ensure_reusable(
+    state: &AppState,
+    app: &AppType,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<(), AppError> {
+    let Some(text) = bytes.and_then(|content| std::str::from_utf8(content).ok()) else {
+        return Ok(());
+    };
+    let config = match app {
+        AppType::Codex if path == crate::codex_config::get_codex_config_path() => {
+            serde_json::json!({"config":text})
+        }
+        AppType::GrokBuild => serde_json::json!({"config":text}),
+        AppType::Gemini if path == crate::gemini_config::get_gemini_env_path() => {
+            serde_json::json!({"env":crate::gemini_config::parse_env_file(text)})
+        }
+        AppType::Claude | AppType::ClaudeDesktop => match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    if state
+        .proxy_service
+        .live_has_proxy_placeholder_for_app(app, &config)
+        || (*app == AppType::ClaudeDesktop
+            && crate::claude_desktop_config::is_managed_gateway_profile(&config))
+    {
+        return Err(AppError::Config("该配置含临时本地路由，不能作为独立备份使用。请改选直连备份，或在工具页重新应用原线路。".into()));
+    }
+    Ok(())
+}
+
+/// Caller holds the application switch lock. Automatic prompt/repair
+/// snapshots are scoped to their own files and do not use the manual path.
+pub(crate) fn create_manual_locked(
+    state: &AppState,
+    app: &AppType,
+) -> Result<Option<LiveBackupSummary>, AppError> {
+    ensure_not_taken_over(state, app)?;
+    let snapshots = live_files(app)?
+        .into_iter()
+        .map(FileSnapshot::read)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)?;
+    for snapshot in &snapshots {
+        ensure_reusable(state, app, snapshot.path(), snapshot.contents())?;
+    }
+    store_backup(&state.db, app, LiveBackupReason::Manual, &snapshots)
 }
 
 /// Restores a backup through one CAS changeset (see the module docs).
@@ -506,6 +559,7 @@ pub fn restore_backup(
             .map(|contents| base64::engine::general_purpose::STANDARD.decode(contents))
             .transpose()
             .map_err(|e| AppError::Config(format!("备份内容无法解码 ({}): {e}", file.path)))?;
+        ensure_reusable(state, app, &target, bytes.as_deref())?;
         planned.push((target, bytes));
     }
 
@@ -670,13 +724,21 @@ pub(crate) mod tests {
     impl TempHome {
         pub(crate) fn new() -> Self {
             let dir = TempDir::new().expect("create temp home");
-            let saved = ["HOME", "USERPROFILE", "CC_SWITCH_TEST_HOME", "LOCALAPPDATA"]
-                .into_iter()
-                .map(|key| (key, env::var_os(key)))
-                .collect();
+            let saved = [
+                "HOME",
+                "USERPROFILE",
+                "CC_SWITCH_TEST_HOME",
+                "LOCALAPPDATA",
+                "MINIMAX_DATA_DIR",
+            ]
+            .into_iter()
+            .map(|key| (key, env::var_os(key)))
+            .collect();
             env::set_var("HOME", dir.path());
             env::set_var("USERPROFILE", dir.path());
             env::set_var("CC_SWITCH_TEST_HOME", dir.path());
+            // MCode prefers its own data override (also ahead of MAVIS_DATA_DIR).
+            env::set_var("MINIMAX_DATA_DIR", dir.path().join(".minimax"));
             #[cfg(windows)]
             env::set_var("LOCALAPPDATA", dir.path().join("AppData").join("Local"));
             Self { dir, saved }
@@ -708,6 +770,76 @@ pub(crate) mod tests {
     }
 
     const AUTH_SECRET: &str = "sk-live-backup-auth-json-secret";
+
+    #[test]
+    #[serial]
+    fn manual_backup_cannot_capture_a_managed_live_file() {
+        let _home = TempHome::new();
+        let state = state();
+        let app = AppType::Codex;
+        write(
+            &crate::codex_config::get_codex_config_path(),
+            "model='example'\n",
+        );
+        futures::executor::block_on(state.db.save_live_backup("codex", "{}")).unwrap();
+        assert!(create_manual_locked(&state, &app).is_err());
+        assert!(list_backups(&app).unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn legacy_backup_never_restores_proxy_routes_but_allows_direct_local_services() {
+        let _home = TempHome::new();
+        let state = state();
+        let app = AppType::Codex;
+        let path = crate::codex_config::get_codex_config_path();
+        let managed = crate::codex_config::apply_codex_official_proxy_route(
+            "",
+            "http://127.0.0.1:13993/v1",
+            true,
+        )
+        .unwrap();
+        for config in [
+            managed,
+            "experimental_bearer_token='PROXY_MANAGED'\n".to_string(),
+        ] {
+            write(&path, &config);
+            let backup = create_backup(&state.db, &app, LiveBackupReason::FirstWrite)
+                .unwrap()
+                .unwrap();
+            write(&path, "model='direct'\n");
+            let count = list_backups(&app).unwrap().len();
+            assert!(restore_backup(&state, &app, &backup.id).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "model='direct'\n");
+            assert_eq!(list_backups(&app).unwrap().len(), count);
+        }
+        write(&path,"model_provider='local'\n[model_providers.local]\nname='Local'\nbase_url='http://127.0.0.1:11434/v1'\nwire_api='responses'\n");
+        let local = create_manual_locked(&state, &app).unwrap().unwrap();
+        write(&path, "model='direct'\n");
+        restore_backup(&state, &app, &local.id).unwrap();
+        assert!(fs::read_to_string(path).unwrap().contains("11434"));
+    }
+
+    #[test]
+    #[serial]
+    fn pi_and_omp_have_separate_round_trip_backups() {
+        let _home = TempHome::new();
+        let _pi = crate::pi_config::test_support::TestAgentDir::new();
+        let _omp = crate::omp_config::test_support::TestAgentDir::new();
+        let state = state();
+        let pi = crate::pi_config::get_pi_models_path().unwrap();
+        let omp = crate::omp_config::get_omp_models_path().unwrap();
+        assert_ne!(pi, omp);
+        for (app, path) in [(AppType::Pi, pi), (AppType::Omp, omp)] {
+            let before = r#"{"providers":{}}"#;
+            write(&path, before);
+            let snapshot = create_manual_locked(&state, &app).unwrap().unwrap();
+            write(&path, "{}");
+            let receipt = restore_backup(&state, &app, &snapshot.id).unwrap();
+            assert_eq!(receipt.restored.len(), 1);
+            assert_eq!(fs::read_to_string(path).unwrap(), before);
+        }
+    }
 
     #[test]
     #[serial]
@@ -1221,8 +1353,8 @@ model_instructions_file = "chimera/instructions/also-missing.md"
         for app in AppType::all() {
             let files = live_files(&app).unwrap();
             assert!(files.iter().all(|p| !is_codex_auth_file(p)), "{app:?}");
-            let unsupported = matches!(app, AppType::Pi)
-                || (app == AppType::ClaudeDesktop && !cfg!(any(target_os = "macos", windows)));
+            let unsupported =
+                app == AppType::ClaudeDesktop && !cfg!(any(target_os = "macos", windows));
             if !unsupported {
                 assert!(!files.is_empty(), "{app:?} declares no live files");
             }

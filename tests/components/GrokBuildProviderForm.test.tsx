@@ -178,6 +178,44 @@ describe("GrokBuildProviderForm", () => {
     expect(screen.queryByText(/填写 API Key 后/)).toBeNull();
   });
 
+  it("updates the saved upstream protocol when raw TOML switches backends", async () => {
+    const onSubmit = vi.fn();
+    const config = `[models]
+default="relay"
+[model.relay]
+model="sample"
+name="Relay"
+api_key="test-only"
+base_url="https://relay.invalid/v1"
+api_backend="responses"
+context_window=30000
+`;
+    render(
+      <GrokBuildProviderForm
+        providerId="relay"
+        initialData={{
+          name: "Relay",
+          settingsConfig: { config },
+          meta: { apiFormat: "openai_responses" },
+        }}
+        submitLabel="Save"
+        onSubmit={onSubmit}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "编辑原始配置" }));
+    fireEvent.change(screen.getByLabelText("raw-config"), {
+      target: { value: config.replace("responses", "chat_completions") },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    const saved = onSubmit.mock.calls[0][0];
+    expect(saved.meta.apiFormat).toBe("openai_chat");
+    expect(JSON.parse(saved.settingsConfig).config).toContain(
+      "chat_completions",
+    );
+  });
+
   it("keeps api_key masked in the raw file until the user edits it", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();

@@ -9,9 +9,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::app_config::AppType;
 use crate::error::AppError;
 use crate::product_policy::{self, Capability};
-use crate::services::live_backup::{
-    self, LiveBackupReason, LiveBackupRestoreResult, LiveBackupSummary,
-};
+use crate::services::live_backup::{self, LiveBackupRestoreResult, LiveBackupSummary};
 use crate::store::AppState;
 
 /// Parses the app and applies the capability plus the per-app `multi_tool`
@@ -61,7 +59,7 @@ pub async fn create_live_backup(
         // Service callers that already hold this lock keep using create_backup directly.
         let _guard =
             futures::executor::block_on(state.proxy_service.lock_switch_for_app(app.as_str()));
-        live_backup::create_backup(&state.db, &app, LiveBackupReason::Manual)
+        live_backup::create_manual_locked(&state, &app)
     })
     .await
 }

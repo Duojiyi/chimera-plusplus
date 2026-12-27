@@ -580,6 +580,7 @@ impl Database {
                 "无法删除当前正在使用的供应商".to_string(),
             ));
         }
+        super::failover::ensure_queue_survives(&conn, app_type, Some(id))?;
         let deleted = conn
             .execute(
                 "DELETE FROM providers WHERE id = ?1 AND app_type = ?2 AND is_current = 0",
@@ -593,6 +594,17 @@ impl Database {
     }
 
     pub fn set_current_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
+        self.commit_provider_selection(app_type, id, false)
+    }
+
+    /// The P1 selection, initial queue membership and flag must commit or
+    /// roll back together. No provisional queue member is visible to readers.
+    pub(crate) fn commit_provider_selection(
+        &self,
+        app_type: &str,
+        id: &str,
+        enable_failover: bool,
+    ) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn
             .transaction()
@@ -616,6 +628,34 @@ impl Database {
             return Err(AppError::Message(format!("供应商 {id} 不存在")));
         }
 
+        if enable_failover {
+            let first = tx.query_row(
+                "SELECT id FROM providers WHERE app_type = ?1 AND in_failover_queue = 1 ORDER BY COALESCE(sort_index,999999), id LIMIT 1",
+                [app_type], |row| row.get::<_,String>(0)
+            ).optional().map_err(|e| AppError::Database(e.to_string()))?;
+            if let Some(first) = first {
+                if first != id {
+                    return Err(AppError::Message(
+                        "故障转移队列已更改，请刷新后重试。".into(),
+                    ));
+                }
+            } else {
+                tx.execute(
+                    "UPDATE providers SET in_failover_queue = 1 WHERE app_type = ?1 AND id = ?2",
+                    params![app_type, id],
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+            let changed = tx.execute(
+                "UPDATE proxy_config SET auto_failover_enabled = 1, updated_at = datetime('now') WHERE app_type = ?1 AND enabled = 1",
+                [app_type],
+            ).map_err(|e| AppError::Database(e.to_string()))?;
+            if changed != 1 {
+                return Err(AppError::Message(
+                    "代理接管状态已改变，请刷新后重试。".into(),
+                ));
+            }
+        }
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
     }

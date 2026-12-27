@@ -1457,7 +1457,7 @@ async fn handle_responses_for_app(
                 &app_type,
                 app_type_str,
                 &ctx.provider,
-                Some(ctx.request_model.as_str()),
+                forwarder.failed_probe_model(&ctx.provider, &ctx.request_model),
                 CodexModelRequestOutcome::Failed,
             );
             log_forward_error(&state, &ctx, is_stream, &err.error).await;
@@ -1965,7 +1965,7 @@ async fn handle_responses_compact_for_app(
                 &app_type,
                 app_type_str,
                 &ctx.provider,
-                Some(ctx.request_model.as_str()),
+                forwarder.failed_probe_model(&ctx.provider, &ctx.request_model),
                 CodexModelRequestOutcome::Failed,
             );
             log_forward_error(&state, &ctx, is_stream, &err.error).await;

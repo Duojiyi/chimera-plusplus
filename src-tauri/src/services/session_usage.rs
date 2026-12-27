@@ -40,6 +40,9 @@ pub struct SessionSyncResult {
     pub files_scanned: u32,
     pub suspected_duplicates: u32,
     pub deferred_files: u32,
+    /// Unreadable complete records. Excludes unfinished tails and ordinary duplicates.
+    #[serde(default)]
+    pub skipped_lines: u32,
     pub errors: Vec<String>,
 }
 
@@ -52,6 +55,7 @@ impl SessionSyncResult {
             .suspected_duplicates
             .saturating_add(other.suspected_duplicates);
         self.deferred_files = self.deferred_files.saturating_add(other.deferred_files);
+        self.skipped_lines = self.skipped_lines.saturating_add(other.skipped_lines);
         self.errors.extend(other.errors);
     }
 }
@@ -590,6 +594,7 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
             files_scanned: 0,
             suspected_duplicates: 0,
             deferred_files: 0,
+            skipped_lines: 0,
             errors: vec![],
         });
     }
@@ -600,6 +605,7 @@ pub fn sync_claude_session_logs(db: &Database) -> Result<SessionSyncResult, AppE
         files_scanned: 0,
         suspected_duplicates: 0,
         deferred_files: 0,
+        skipped_lines: 0,
         errors: vec![],
     };
 

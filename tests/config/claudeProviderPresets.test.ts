@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { providerPresets } from "@/config/claudeProviderPresets";
+import { claudeDesktopProviderPresets } from "@/config/claudeDesktopProviderPresets";
 
 describe("Kimi For Coding Provider Preset", () => {
   const kimiForCoding = providerPresets.find(
@@ -15,18 +16,32 @@ describe("Kimi For Coding Provider Preset", () => {
   it("should route the kimi-for-coding model id on every tier", () => {
     const env = (kimiForCoding!.settingsConfig as any).env;
     expect(env).toMatchObject({
-      ANTHROPIC_MODEL: "kimi-for-coding",
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-for-coding",
-      ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-for-coding",
-      ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-for-coding",
+      ANTHROPIC_MODEL: "kimi-for-coding[1m]",
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-for-coding[1m]",
+      ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-for-coding[1m]",
+      ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-for-coding[1m]",
     });
   });
 
+  it("uses a native Desktop alias and keeps the upstream model free of [1m]", () => {
+    const desktop = claudeDesktopProviderPresets.find(
+      (entry) => entry.name === "Kimi For Coding",
+    );
+    expect(desktop?.mode).toBe("proxy");
+    expect(desktop?.modelRoutes).toMatchObject([
+      {
+        routeId: "claude-sonnet-5",
+        upstreamModel: "kimi-for-coding",
+        supports1m: true,
+      },
+    ]);
+  });
+
   // 预设直接钉值，不再暴露表单输入框；要调整的用户直接改 JSON 编辑框
-  it("should pin the 256K context envs without exposing form fields", () => {
+  it("should pin the standard endpoint's 1M context envs without exposing form fields", () => {
     const env = (kimiForCoding!.settingsConfig as any).env;
-    expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("262144");
-    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("262144");
+    expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("1048576");
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1048576");
     expect(kimiForCoding!.templateValues).toBeUndefined();
   });
 });

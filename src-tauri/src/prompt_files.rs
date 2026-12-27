@@ -30,6 +30,25 @@ impl PromptApp {
         matches!(self, PromptApp::Tool(AppType::Codex))
     }
 
+    /// MCode's global AGENTS.md budget is in UTF-8 bytes, not characters.
+    /// Check imports and drafts too, not just the final file projection.
+    pub(crate) fn validate_content(&self, content: &str, enabled: bool) -> Result<(), AppError> {
+        if matches!(self, Self::Tool(AppType::Mcode)) && content.len() > 32 * 1024 {
+            return Err(AppError::localized(
+                "prompt.body.mcode_too_large",
+                "MiniMax Code 提示词不能超过 32 KiB（按 UTF-8 字节计算）。",
+                "MiniMax Code instructions cannot exceed 32 KiB in UTF-8.",
+            ));
+        }
+        if content.len() as u64 > crate::security_limits::MAX_CONFIG_FILE_BYTES {
+            return Err(AppError::InvalidInput("提示词内容超过大小上限。".into()));
+        }
+        if enabled && content.trim().is_empty() {
+            return Err(AppError::InvalidInput("启用的提示词不能为空。".into()));
+        }
+        Ok(())
+    }
+
     pub fn file_path(&self) -> Result<PathBuf, AppError> {
         match self {
             PromptApp::Tool(app) => prompt_file_path(app),

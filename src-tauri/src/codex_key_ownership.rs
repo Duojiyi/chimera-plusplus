@@ -158,6 +158,9 @@ pub struct CodexImportReviewLine {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexImportReview {
+    /// Fresh for each import, even when two reviews have identical summaries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_id: String,
     pub providers: Vec<CodexImportReviewLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common_config: Option<UntrustedConfigReport>,

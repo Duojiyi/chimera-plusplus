@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-plus-plus"
-version = "2.9.12"
+version = "2.9.13"
 dependencies = [
  "anyhow",
  "arboard",

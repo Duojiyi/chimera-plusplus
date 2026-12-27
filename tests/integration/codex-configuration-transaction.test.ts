@@ -42,6 +42,23 @@ describe("Codex configuration apply IPC", () => {
     });
   });
 
+  it("sends the editor selection expectation for both save actions, including false", async () => {
+    await providersApi.update(provider, "codex", provider.id, {
+      expectedInUse: false,
+    });
+    await providersApi.updateAndActivate(provider, "codex", provider.id, {
+      expectedInUse: true,
+    });
+    expect(invoke).toHaveBeenCalledWith(
+      "update_provider",
+      expect.objectContaining({ expectedInUse: false }),
+    );
+    expect(invoke).toHaveBeenCalledWith(
+      "update_and_activate_provider",
+      expect.objectContaining({ expectedInUse: true }),
+    );
+  });
+
   it("leaves common text unchanged when no draft was submitted", async () => {
     await providersApi.updateAndActivate(provider, "codex", provider.id);
     expect(invoke).toHaveBeenCalledWith("update_and_activate_provider", {
@@ -81,7 +98,19 @@ describe("Codex transaction source guards", () => {
       commands.indexOf("async fn add_provider_with_automatic_routing_locked("),
       commands.indexOf("fn compensate_failed_direct_provider_add("),
     );
-    const staged = add.indexOf("ProviderService::add_inactive(");
+    const draft = add.indexOf(
+      "if !add_to_live && !activate_when_current_exists",
+    );
+    const capture = add.indexOf("let previous_selection");
+    expect(draft).toBeGreaterThanOrEqual(0);
+    expect(add.slice(draft, capture)).toContain(
+      "ProviderService::add_inactive(&state, app_type, provider, false)",
+    );
+    expect(add.slice(draft, capture)).not.toContain("LiveSnapshot::capture");
+    const staged = add.indexOf("ProviderService::add_inactive(", capture);
+    expect(capture).toBeGreaterThan(draft);
+    expect(staged).toBeGreaterThan(capture);
+    expect(add.indexOf("let result = async {")).toBeGreaterThan(capture);
     expect(add.indexOf("let result = async {")).toBeLessThan(staged);
     expect(add.indexOf("let previous_selection")).toBeLessThan(staged);
     expect(add).toContain("initialize_codex_live_for_takeover");
@@ -107,8 +136,11 @@ describe("Codex transaction source guards", () => {
   });
 
   it("uses the staged target when first takeover has no current selection", () => {
-    expect(commands).toContain(
-      "previous_provider_id.is_none().then_some(&target)",
+    expect(commands).toMatch(
+      /let staged_target = \(matches!\(app_type, AppType::GrokBuild\)\s*\|\| previous_provider_id\.is_none\(\)\)\s*\.then_some\(&target\);/,
+    );
+    expect(commands).toMatch(
+      /set_takeover_for_app_inner_receipted_with_target\(\s*&app_type,\s*routing_required,\s*staged_target,/,
     );
     const proxy = readRust("services/proxy.rs");
     expect(proxy).toContain("Some(provider) => provider.clone()");

@@ -149,6 +149,30 @@ describe("tool registry settings", () => {
     expect(screen.getByText("Codex")).toBeInTheDocument();
     expect(screen.getAllByText("偏好未读取")).toHaveLength(17);
   });
+  it("distinguishes automatic takeover from the Desktop model gateway", () => {
+    render(<ToolRegistryPanel settings={null} native={false} />);
+    expect(
+      screen.getByText("Claude Desktop").closest("details"),
+    ).toHaveTextContent("模型映射");
+    expect(
+      screen.getByText("Claude Code").closest("details"),
+    ).toHaveTextContent("启动时恢复接管");
+  });
+
+  it("rejects malformed or duplicate tool rows without rendering a partial list", async () => {
+    vi.mocked(toolRegistryApi.list)
+      .mockResolvedValueOnce([tools[0], tools[0]])
+      .mockResolvedValueOnce([
+        { ...tools[1], liveFiles: null } as unknown as ToolInfo,
+      ]);
+    render(<ToolRegistryPanel settings={null} native />);
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(toolRegistryApi.list).toHaveBeenCalledTimes(2));
+    await screen.findByRole("alert");
+    expect(screen.queryByText("Codex")).not.toBeInTheDocument();
+  });
+
   it("renders an empty registry explicitly", async () => {
     vi.mocked(toolRegistryApi.list).mockResolvedValue([]);
     render(<ToolRegistryPanel settings={null} native />);

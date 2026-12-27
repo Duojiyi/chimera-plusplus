@@ -161,14 +161,9 @@ export function GrokBuildProviderForm({
   const [rawConfig, setRawConfig] = useState(
     initialConfigText ?? buildGrokBuildConfig(initialConfig),
   );
-  const [apiFormat, setApiFormat] = useState<CodexApiFormatSelection>(() => {
-    const savedFormat = initialData?.meta?.apiFormat as
-      CodexApiFormat | undefined;
-    if (savedFormat) return savedFormat;
-    return initialData
-      ? grokApiFormatFromApiBackend(initialConfig.apiBackend)
-      : "openai_responses";
-  });
+  const [apiFormat, setApiFormat] = useState<CodexApiFormatSelection>(() =>
+    grokApiFormatFromApiBackend(initialConfig.apiBackend),
+  );
   const [anthropicAuthField, setAnthropicAuthField] =
     useState<ClaudeApiKeyField>(
       initialData?.meta?.apiKeyField ?? "ANTHROPIC_AUTH_TOKEN",
@@ -418,6 +413,7 @@ export function GrokBuildProviderForm({
     setBaseUrl(parsed.baseUrl);
     setApiKey(parsed.apiKey);
     setApiBackend(parsed.apiBackend);
+    setApiFormat(grokApiFormatFromApiBackend(parsed.apiBackend));
     setContextWindow(String(parsed.contextWindow));
     if (parsed.name) form.setValue("name", parsed.name);
   };

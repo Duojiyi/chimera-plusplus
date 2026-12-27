@@ -1362,7 +1362,28 @@ fn model_pricing_seed_includes_upstream_resync_rows() {
     let db = Database::memory().expect("create memory db");
     let conn = db.conn.lock().expect("lock conn");
 
-    // cc-switch 种子表比我方多出的 42 行（m0-upstream-items §1.1）
+    // Upstream rate estimates include both API and coding-plan identifiers.
+    for (ids, expected) in [
+        (
+            &["kimi-k3.2-flash", "k3.2-flash"][..],
+            price("0.30", "1.20", "0.006", "0.30"),
+        ),
+        (
+            &["doubao-seed-2-2-turbo", "doubao-seed-2.2-turbo"],
+            price("0.42", "2.1", "0.021", "0"),
+        ),
+        (&["hy4"], price("0.834", "2.501", "0.042", "0")),
+        (
+            &["hy4-flash", "hy4.1-flash"],
+            price("0.07", "0.281", "0.003", "0"),
+        ),
+        (&["muse-spark-1.3"], price("1.25", "4.25", "0.15", "0")),
+        (&["muse-wonder-1.0"], price("4", "20", "0.20", "0")),
+    ] {
+        for id in ids {
+            assert_eq!(pricing_row(&conn, id), expected, "{id}");
+        }
+    }
     for model_id in [
         "claude-fable-5-1",
         "claude-mythos-5-1",

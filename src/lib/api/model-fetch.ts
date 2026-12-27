@@ -21,6 +21,7 @@ export async function fetchModelsForConfig(
   modelsUrl?: string,
   customUserAgent?: string,
   customHeaders?: string | Record<string, string>,
+  useAnthropicKeyHeader = false,
 ): Promise<FetchedModel[]> {
   const parsedHeaders = parseHeaderOverrideJson(
     typeof customHeaders === "string"
@@ -35,6 +36,7 @@ export async function fetchModelsForConfig(
     isFullUrl,
     modelsUrl,
     customUserAgent,
+    ...(useAnthropicKeyHeader ? { useAnthropicKeyHeader: true } : {}),
     ...(parsedHeaders.headers && Object.keys(parsedHeaders.headers).length
       ? { customHeaders: parsedHeaders.headers }
       : {}),

@@ -560,6 +560,39 @@ mod tests {
             assert_eq!(read(&path).unwrap()[field], "custom_provider:chosen/model");
         }
     }
+    #[test]
+    #[serial_test::serial]
+    fn list_uses_native_mcode_names_without_overwriting_the_catalog() {
+        use crate::{
+            app_config::AppType,
+            database::Database,
+            provider::Provider,
+            services::{live_backup::tests::TempHome, provider::ProviderService},
+            store::AppState,
+        };
+        let home = TempHome::new();
+        assert!(config_path().starts_with(home.path()));
+        let state = AppState::new(std::sync::Arc::new(Database::memory().unwrap()));
+        let saved = Provider::with_id("saved".into(), "My alias".into(), json!({}), None);
+        state.db.save_provider("mcode", &saved).unwrap();
+        let before = state.db.get_all_providers("mcode").unwrap();
+        fs::create_dir_all(data_dir()).unwrap();
+        for (name, expected) in [("  Native rename  ", "Native rename"), ("   ", "My alias")] {
+            let native = json!({"custom_provider":{"saved":{"name":name, "options":{"apiKey":"fixture-only"}}}});
+            let contents = serde_yaml::to_string(&native).unwrap();
+            fs::write(config_path(), &contents).unwrap();
+            let listed = ProviderService::list(&state, AppType::Mcode).unwrap();
+            assert_eq!(listed["saved"].name, expected);
+            assert_eq!(fs::read_to_string(config_path()).unwrap(), contents);
+            let after = state.db.get_all_providers("mcode").unwrap();
+            assert_eq!(after["saved"].name, before["saved"].name);
+            assert_eq!(
+                after["saved"].settings_config,
+                before["saved"].settings_config
+            );
+        }
+    }
+
     /// Run alone with an isolated CC_SWITCH_TEST_HOME and MCODE_TEST_API_KEY.
     #[test]
     #[ignore = "requires an isolated home and a real API key"]
@@ -755,14 +788,18 @@ mod capability_tests {
         assert!(PromptService::enable_prompt(&state, AppType::Mcode, "oversized").is_err());
         assert!(db.get_prompts(AppType::Mcode.as_str()).unwrap()[id].enabled);
         assert!(!db.get_prompts(AppType::Mcode.as_str()).unwrap()["oversized"].enabled);
-        db.delete_prompt(AppType::Mcode.as_str(), id).unwrap();
-        oversized.enabled = true;
-        db.save_prompt(AppType::Mcode.as_str(), &oversized).unwrap();
-        assert!(PromptService::enable_prompt(&state, AppType::Mcode, "oversized").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), prompt.content);
+        // Active rows cannot be deleted. Recreate a legacy import in a
+        // separate in-memory library, against the very same live file.
+        assert!(db.delete_prompt(AppType::Mcode.as_str(), id).is_err());
         db.delete_prompt(AppType::Mcode.as_str(), "oversized")
             .unwrap();
-        db.save_prompt(AppType::Mcode.as_str(), prompt).unwrap();
+        let legacy = AppState::new(Arc::new(Database::memory().unwrap()));
+        oversized.enabled = true;
+        legacy.db.save_prompt("mcode", &oversized).unwrap();
+        let before = legacy.db.get_prompts("mcode").unwrap();
+        assert!(PromptService::enable_prompt(&legacy, AppType::Mcode, "oversized").is_err());
+        assert_eq!(legacy.db.get_prompts("mcode").unwrap(), before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), prompt.content);
         let mut disabled = prompt.clone();
         disabled.enabled = false;
         PromptService::upsert_prompt(&state, AppType::Mcode, id, disabled).unwrap();

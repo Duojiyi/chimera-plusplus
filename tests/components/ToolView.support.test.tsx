@@ -191,9 +191,7 @@ describe("additional native tools", () => {
       });
       render(<ToolView toolId={appId} native />);
       const lineCell = await screen.findByText("Line");
-      const row =
-        lineCell.closest(".tool-line-row") ??
-        lineCell.parentElement!.parentElement!;
+      const row = lineCell.closest('[role="row"]');
       const button = within(row as HTMLElement).getByRole("button", {
         name:
           appId === "claude-desktop" || appId === "grokbuild"
@@ -230,9 +228,14 @@ describe("additional native tools", () => {
       screen.getByRole("button", { name: /从 Claude Code 导入/ }),
     ).toBeDisabled();
     expect(screen.queryByText("Desktop route toggle")).not.toBeInTheDocument();
-    expect(screen.getByText("未检测到")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "快速安装" }),
+    ).not.toBeInTheDocument();
     expect(screen.getByText("平台不支持")).toBeVisible();
-    expect(screen.getByText("标准路径未检测到")).not.toBeVisible();
+    expect(screen.queryByText("标准路径未检测到")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "客户端与诊断" }));
+    fireEvent.click(screen.getByText("程序与配置路径"));
+    expect(screen.getByText("标准路径未检测到")).toBeVisible();
   });
 });
 
@@ -243,13 +246,15 @@ it("shows an actual Desktop executable independently of configuration", async ()
     installationPath: "C:/Claude/Claude.exe",
   } as never);
   render(<ToolView toolId="claude-desktop" native />);
+  expect(await screen.findByText("尚未配置第三方")).toBeVisible();
+  expect(screen.queryByText("C:/Claude/Claude.exe")).not.toBeInTheDocument();
   expect(
-    await screen.findByRole("heading", { name: "已找到本机客户端" }),
-  ).toBeVisible();
+    screen.queryByRole("button", { name: "快速安装" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "客户端与诊断" }));
   expect(screen.getByText("已检测到")).toBeVisible();
-  expect(screen.getByText("尚未配置第三方")).toBeVisible();
   expect(screen.getByText("C:/Claude/Claude.exe")).not.toBeVisible();
-  fireEvent.click(screen.getByText("诊断与兼容性"));
+  fireEvent.click(screen.getByText("程序与配置路径"));
   expect(screen.getByText("C:/Claude/Claude.exe")).toBeVisible();
 });
 

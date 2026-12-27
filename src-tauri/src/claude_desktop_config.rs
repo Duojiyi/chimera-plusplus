@@ -8,16 +8,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::config::cas::{Changeset, FileSnapshot as CasSnapshot};
 use crate::config::get_home_dir;
+use crate::config::json_file_text;
 #[cfg(test)]
-use crate::config::write_json_file;
-use crate::config::{json_file_text, read_json_file};
+use crate::config::{read_json_file, write_json_file};
 use crate::database::Database;
 use crate::database::CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID;
 use crate::error::AppError;
 use crate::provider::{ClaudeDesktopMode, Provider};
 
 pub const PROFILE_ID: &str = "00000000-0000-4000-8000-000000157210";
-pub const PROFILE_NAME: &str = "CC Switch";
+pub const PROFILE_NAME: &str = "Chimera++";
 
 #[cfg(any(target_os = "macos", windows, test))]
 const CONFIG_FILE: &str = "claude_desktop_config.json";
@@ -49,11 +49,15 @@ const CURRENT_HAIKU_ROUTE_ID: &str = "claude-haiku-5-5";
 const PROXY_SONNET_ROUTE_ID: &str = "claude-sonnet-5";
 const PROXY_FABLE_ROUTE_ID: &str = "claude-fable-5";
 
-/// 上游是比代际别名更新的小版本（Opus / Sonnet 5.5、Fable 5.1 / 5.2）时，
+/// 上游是比代际别名更新的小版本（Opus / Sonnet 5.5 / 5.6、Fable 5.1 / 5.2）时，
 /// Claude Desktop 目录里对应的客户端 id。
 /// 每项是（路由键, 家族前缀, 小版本号, 目录 id）。
 /// Adapted from farion1231/cc-switch 058aa18c (MIT).
 const POINT_RELEASE_CLIENT_IDS: &[(&str, &str, &str, &str)] = &[
+    // Adapted from farion1231/cc-switch 2540a2e9 (MIT). Support both stored Opus keys.
+    (MODERN_OPUS_ROUTE_ID, "opus-5", "6", "claude-opus-5-6"),
+    (CURRENT_OPUS_ROUTE_ID, "opus-5", "6", "claude-opus-5-6"),
+    (PROXY_SONNET_ROUTE_ID, "sonnet-5", "6", "claude-sonnet-5-6"),
     (MODERN_OPUS_ROUTE_ID, "opus-5", "5", "claude-opus-5-5"),
     (CURRENT_OPUS_ROUTE_ID, "opus-5", "5", "claude-opus-5-5"),
     (PROXY_SONNET_ROUTE_ID, "sonnet-5", "5", "claude-sonnet-5-5"),
@@ -88,7 +92,7 @@ fn is_pre_5_claude_haiku(upstream_model: &str) -> bool {
 }
 
 /// 发布给 Claude Desktop 的目录 route_id：
-/// - 上游是小版本（Opus/Sonnet 5.5、Fable 5.1/5.2）时发布对应小版本目录 id；
+/// - 上游是小版本（Opus/Sonnet 5.5/5.6、Fable 5.1/5.2）时发布对应小版本目录 id；
 /// - Haiku 档键 `claude-haiku-4-5` 当目标不是旧 Haiku 时发布 `claude-haiku-5-5`；
 /// - 若目标目录 id 已被用户显式配置（在 `reserved` 中）则保留原键避免撞名。
 ///
@@ -227,12 +231,12 @@ pub struct ClaudeDesktopStatus {
     pub profile_path: Option<String>,
     pub config_library_path: Option<String>,
     pub mode: Option<ClaudeDesktopMode>,
-    pub expected_base_url: Option<String>,
-    pub actual_base_url: Option<String>,
     pub proxy_running: bool,
     pub stale_raw_models: bool,
     pub missing_route_mappings: bool,
     pub gateway_token_configured: bool,
+    pub deployment_mode: &'static str,
+    pub profile_issue: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +429,114 @@ fn detect_msix_execution_alias() -> Option<PathBuf> {
     fs::symlink_metadata(&alias).ok().map(|_| alias)
 }
 
+/// Read deployment state independently of the provider list. A fresh Desktop
+/// install has no deploymentMode; that is the default first-party login, not a
+/// disabled account. Contradictory files must never look like an active route.
+fn deployment_mode(paths: &ClaudeDesktopPaths) -> Result<&'static str, AppError> {
+    let normal = read_json_or_empty(&paths.normal_config_path)?;
+    let third = read_json_or_empty(&paths.threep_config_path)?;
+    let modes = [normal.get("deploymentMode"), third.get("deploymentMode")];
+    let mut selected = None;
+    for mode in modes.into_iter().flatten() {
+        let Some(value @ ("1p" | "3p")) = mode.as_str() else {
+            return Ok("unknown");
+        };
+        if selected.is_some_and(|previous| previous != value) {
+            return Ok("unknown");
+        }
+        selected = Some(value);
+    }
+    Ok(match selected {
+        Some("3p") if normal.get("deploymentMode").is_none() => "unknown",
+        Some("3p") => "thirdParty",
+        _ => "official",
+    })
+}
+
+fn profile_issue(
+    db: &Database,
+    provider: Option<&Provider>,
+    deployment: &str,
+    meta: &Value,
+    profile: &Value,
+    stored_token: Option<&str>,
+) -> Option<&'static str> {
+    let applied_id = meta.get("appliedId").and_then(Value::as_str);
+    if deployment == "unknown" {
+        return Some("deployment");
+    }
+    let Some(provider) = provider else {
+        return (deployment == "thirdParty"
+            && applied_id == Some(PROFILE_ID)
+            && profile.get("inferenceProvider").and_then(Value::as_str) != Some("gateway"))
+        .then_some("missing");
+    };
+    if is_official_provider(provider) {
+        return (deployment != "official").then_some("deployment");
+    }
+    if deployment != "thirdParty" {
+        return Some("deployment");
+    }
+    if applied_id != Some(PROFILE_ID) {
+        return Some("inactive");
+    }
+    if profile.get("inferenceProvider").and_then(Value::as_str) != Some("gateway") {
+        return Some("missing");
+    }
+    if validate_provider(provider).is_err() {
+        return Some("invalid");
+    }
+    // Diagnostics must not provision a token or repair files just by opening
+    // the panel. Only explicit application may create a gateway credential.
+    let stored_token = stored_token.map(str::trim).filter(|t| !t.is_empty());
+    if provider_mode(provider) == ClaudeDesktopMode::Proxy && stored_token.is_none() {
+        return Some("auth");
+    }
+    let Ok(expected) = gateway_profile(db, provider, || {
+        stored_token
+            .map(str::to_owned)
+            .ok_or_else(|| AppError::Config("missing local token".into()))
+    }) else {
+        return Some("invalid");
+    };
+    if expected.get("inferenceGatewayBaseUrl") != profile.get("inferenceGatewayBaseUrl") {
+        return Some("endpoint");
+    }
+    if expected.get("inferenceGatewayAuthScheme") != profile.get("inferenceGatewayAuthScheme")
+        || !gateway_key_matches(meta, profile, &expected)
+    {
+        return Some("auth");
+    }
+    (expected.get("inferenceModels") != profile.get("inferenceModels")).then_some("models")
+}
+
+/// Desktop can replace a key with an OS-protected value after reading it.
+/// Only recognize our previous write; the marker is NOT a credential. Never
+/// open the sealed value, return it over IPC, or alter HTTP authentication.
+fn gateway_key_matches(meta: &Value, profile: &Value, expected: &Value) -> bool {
+    const KEY: &str = "inferenceGatewayApiKey";
+    let Some(actual) = profile.get(KEY).and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(opaque) = actual.strip_prefix("__sealed__:") else {
+        return expected.get(KEY).and_then(Value::as_str) == Some(actual);
+    };
+    let Some(written_hash) = meta.get(PROFILE_HASH_KEY).and_then(Value::as_str) else {
+        return false;
+    };
+    if opaque.trim().is_empty() {
+        return false;
+    }
+    // Recreate the original serialized document in memory, including legacy
+    // catalog IDs and policy fields. Keep reporting model drift separately.
+    let mut original = profile.clone();
+    original[KEY] = expected[KEY].clone();
+    let matches_write = |doc: &Value| {
+        json_file_text(doc).is_ok_and(|text| profile_hash(text.as_bytes()) == written_hash)
+    };
+    matches_write(&original) || matches_write(expected)
+}
+
 pub fn get_status(db: &Database, proxy_running: bool) -> Result<ClaudeDesktopStatus, AppError> {
     if !is_supported_platform() {
         return Ok(ClaudeDesktopStatus {
@@ -435,23 +547,31 @@ pub fn get_status(db: &Database, proxy_running: bool) -> Result<ClaudeDesktopSta
             profile_path: None,
             config_library_path: None,
             mode: None,
-            expected_base_url: None,
-            actual_base_url: None,
             proxy_running,
             stale_raw_models: false,
             missing_route_mappings: false,
             gateway_token_configured: false,
+            deployment_mode: "unknown",
+            profile_issue: None,
         });
     }
 
     let paths = current_platform_paths()?;
-    let applied_id = read_applied_id(&paths.meta_path);
-    let configured = paths.profile_path.exists() || meta_has_profile_entry(&paths.meta_path);
-    let profile = read_json_or_empty(&paths.profile_path).unwrap_or_else(|_| json!({}));
-    let actual_base_url = profile
-        .get("inferenceGatewayBaseUrl")
+    let deployment = deployment_mode(&paths);
+    let meta = read_json_or_empty(&paths.meta_path);
+    let profile = read_json_or_empty(&paths.profile_path);
+    let unreadable = deployment.is_err() || meta.is_err() || profile.is_err();
+    let deployment_mode = deployment.unwrap_or("unknown");
+    let meta = meta.unwrap_or_default();
+    let profile = profile.unwrap_or_default();
+    let applied_id = meta
+        .get("appliedId")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(str::to_owned);
+    // A leftover profile is not proof of an active third-party deployment.
+    // Keep even the URLs on this side of IPC: they can carry credentials.
+    let owned_profile =
+        deployment_mode == "thirdParty" && applied_id.as_deref() == Some(PROFILE_ID);
     let stale_raw_models = profile
         .get("inferenceModels")
         .and_then(Value::as_array)
@@ -463,27 +583,41 @@ pub fn get_status(db: &Database, proxy_running: bool) -> Result<ClaudeDesktopSta
             })
         })
         .unwrap_or(false);
-    let gateway_token_configured = db
-        .get_setting(GATEWAY_TOKEN_SETTING_KEY)
-        .ok()
-        .flatten()
-        .is_some_and(|token| !token.trim().is_empty());
-    let current_provider = crate::settings::get_effective_current_provider(
-        db,
-        &crate::app_config::AppType::ClaudeDesktop,
-    )
-    .ok()
-    .flatten()
-    .and_then(|id| db.get_provider_by_id(&id, "claude-desktop").ok().flatten());
-    let mode = current_provider.as_ref().map(provider_mode);
-    let expected_base_url = match mode {
-        Some(ClaudeDesktopMode::Proxy) => proxy_gateway_base_url_from_db(db).ok(),
-        Some(ClaudeDesktopMode::Direct) => current_provider
-            .as_ref()
-            .and_then(|provider| direct_gateway_credentials(provider).ok())
-            .map(|credentials| credentials.base_url),
-        None => None,
+    let stored_token = db.get_setting(GATEWAY_TOKEN_SETTING_KEY)?;
+    let token = stored_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gateway_token_configured = token.is_some();
+    // Unlike the switch path, a status query must not repair stale settings.
+    let app = crate::app_config::AppType::ClaudeDesktop;
+    let current_id = match crate::settings::get_current_provider(&app) {
+        Some(id) if db.provider_exists(app.as_str(), &id)? => Some(id),
+        _ => db.get_current_provider(app.as_str())?,
     };
+    let current_provider = current_id
+        .map(|id| db.get_provider_by_id(&id, app.as_str()))
+        .transpose()?
+        .flatten();
+    let mode = current_provider
+        .as_ref()
+        .filter(|p| !is_official_provider(p))
+        .map(provider_mode);
+    let profile_issue = if unreadable {
+        Some("unreadable")
+    } else {
+        profile_issue(
+            db,
+            current_provider.as_ref(),
+            deployment_mode,
+            &meta,
+            &profile,
+            token,
+        )
+    };
+    let configured = owned_profile
+        && profile.get("inferenceProvider").and_then(Value::as_str) == Some("gateway")
+        && profile_issue.is_none();
     let missing_route_mappings = current_provider.as_ref().is_some_and(|provider| {
         matches!(provider_mode(provider), ClaudeDesktopMode::Proxy)
             && proxy_model_routes(provider).is_err()
@@ -497,13 +631,78 @@ pub fn get_status(db: &Database, proxy_running: bool) -> Result<ClaudeDesktopSta
         profile_path: Some(paths.profile_path.display().to_string()),
         config_library_path: Some(paths.config_library_path.display().to_string()),
         mode,
-        expected_base_url,
-        actual_base_url,
         proxy_running,
-        stale_raw_models,
+        stale_raw_models: owned_profile && stale_raw_models,
         missing_route_mappings,
         gateway_token_configured,
+        deployment_mode,
+        profile_issue,
     })
+}
+
+/// Recognize the generated gateway shape without treating arbitrary
+/// user-configured loopback endpoints as temporary profiles.
+pub(crate) fn is_managed_gateway_profile(profile: &Value) -> bool {
+    let generated_key = profile
+        .get("inferenceGatewayApiKey")
+        .and_then(Value::as_str)
+        .and_then(|value| value.strip_prefix("ccs-"))
+        .is_some_and(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()));
+    generated_key
+        && profile.get("inferenceProvider").and_then(Value::as_str) == Some("gateway")
+        && profile
+            .get("inferenceGatewayBaseUrl")
+            .and_then(Value::as_str)
+            .and_then(|v| url::Url::parse(v).ok())
+            .is_some_and(|url| {
+                url.path().trim_end_matches('/') == CLAUDE_DESKTOP_PROXY_PREFIX
+                    && match url.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+                        _ => false,
+                    }
+            })
+}
+
+/// An explicitly selected local 3P profile, not an inferred database default.
+/// The owner of an existing shared listener may disappear while Desktop still
+/// needs it. Do not depend on that owner's takeover flags.
+pub(crate) fn active_local_gateway(db: &Database) -> bool {
+    let app = crate::app_config::AppType::ClaudeDesktop;
+    let Some(id) = crate::settings::get_current_provider(&app) else {
+        return false;
+    };
+    let Ok(Some(provider)) = db.get_provider_by_id(&id, app.as_str()) else {
+        return false;
+    };
+    if is_official_provider(&provider) || provider_mode(&provider) != ClaudeDesktopMode::Proxy {
+        return false;
+    }
+    let Ok(paths) = current_platform_paths() else {
+        return false;
+    };
+    let (Ok("thirdParty"), Ok(meta), Ok(profile), Ok(Some(token))) = (
+        deployment_mode(&paths),
+        read_json_or_empty(&paths.meta_path),
+        read_json_or_empty(&paths.profile_path),
+        db.get_setting(GATEWAY_TOKEN_SETTING_KEY),
+    ) else {
+        return false;
+    };
+    let token = token.trim();
+    !token.is_empty()
+        && matches!(
+            profile_issue(
+                db,
+                Some(&provider),
+                "thirdParty",
+                &meta,
+                &profile,
+                Some(token)
+            ),
+            None | Some("models")
+        )
 }
 
 pub fn get_config_library_path() -> Result<PathBuf, AppError> {
@@ -523,6 +722,9 @@ pub fn is_official_provider(provider: &Provider) -> bool {
 }
 
 pub fn provider_mode(provider: &Provider) -> ClaudeDesktopMode {
+    if is_official_provider(provider) {
+        return ClaudeDesktopMode::Direct;
+    }
     provider
         .meta
         .as_ref()
@@ -589,6 +791,40 @@ pub fn get_or_create_gateway_token(db: &Database) -> Result<String, AppError> {
     Ok(token)
 }
 
+/// Desktop appends /v1/messages (and /v1/models) itself. Accept the
+/// common pasted Anthropic endpoints without modifying the stored upstream
+/// address, a custom path prefix, or the URL used by the local forwarder.
+fn direct_gateway_root(input: &str) -> Result<String, AppError> {
+    let invalid = || {
+        AppError::localized(
+        "claude_desktop.provider.base_url_invalid",
+        "Claude Desktop 直连需要 HTTP(S) 基础地址，不能含账号、密码、查询参数或片段。自定义完整端点请使用模型映射。",
+        "Claude Desktop needs an HTTP(S) gateway base URL without user info, query or fragment. Use model mapping for custom endpoints.",
+    )
+    };
+    let (_, rest) = input.split_once("://").ok_or_else(invalid)?;
+    if rest.starts_with('/') || input.contains('\\') || input.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(input).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    let path = url.path().trim_end_matches('/');
+    let prefix = path
+        .strip_suffix("/v1/messages")
+        .or_else(|| path.strip_suffix("/v1"))
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    Ok(format!("{}{prefix}", &url[..url::Position::BeforePath]))
+}
+
 pub fn direct_gateway_credentials(
     provider: &Provider,
 ) -> Result<DirectGatewayCredentials, AppError> {
@@ -615,8 +851,8 @@ pub fn direct_gateway_credentials(
                 "Claude Desktop 直连供应商缺少 ANTHROPIC_BASE_URL",
                 "Claude Desktop direct provider is missing ANTHROPIC_BASE_URL",
             )
-        })?
-        .to_string();
+        })?;
+    let base_url = direct_gateway_root(base_url)?;
 
     let api_key = env
         .get("ANTHROPIC_AUTH_TOKEN")
@@ -653,8 +889,8 @@ pub fn validate_direct_provider(provider: &Provider) -> Result<(), AppError> {
             if !api_format.trim().is_empty() && api_format != "anthropic" {
                 return Err(AppError::localized(
                     "claude_desktop.provider.api_format_unsupported",
-                    "Claude Desktop 第一阶段只支持原生 Anthropic Messages API",
-                    "Claude Desktop phase 1 only supports native Anthropic Messages API",
+                    "Claude Desktop 直连只支持原生 Anthropic Messages API，其他协议请开启模型映射",
+                    "Direct mode requires Anthropic Messages. Enable model mapping for other protocols.",
                 ));
             }
         }
@@ -751,23 +987,24 @@ fn has_proxy_base_url_and_key(provider: &Provider) -> bool {
         return has_base_url;
     }
 
-    let has_key = env
-        .and_then(|value| {
-            [
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY",
-                "OPENROUTER_API_KEY",
-                "OPENAI_API_KEY",
-                "GEMINI_API_KEY",
-            ]
-            .into_iter()
-            .find_map(|key| value.get(key))
-        })
-        .or_else(|| provider.settings_config.get("apiKey"))
-        .or_else(|| provider.settings_config.get("api_key"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
+    // Match the forwarder's precedence: a blank Bearer placeholder must
+    // not hide a populated x-api-key or a provider-specific key.
+    let has_key = [
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+    ]
+    .into_iter()
+    .filter_map(|key| env?.get(key))
+    .chain(
+        provider
+            .settings_config
+            .get("apiKey")
+            .or_else(|| provider.settings_config.get("api_key")),
+    )
+    .any(|value| value.as_str().is_some_and(|s| !s.trim().is_empty()));
 
     has_base_url && has_key
 }
@@ -1263,11 +1500,16 @@ pub fn proxy_gateway_base_url_from_db(db: &Database) -> Result<String, AppError>
             "Claude Desktop 代理地址需要真实监听端口；请先启动本地代理或使用固定端口".to_string(),
         ));
     }
-    Ok(format!(
-        "{}{}",
-        proxy_origin_from_parts(&config.listen_address, config.listen_port),
-        CLAUDE_DESKTOP_PROXY_PREFIX
-    ))
+    // Use exactly the address the listener binds. In particular, publishing
+    // "localhost" would let Desktop choose ::1 for an IPv4-only listener.
+    let address = crate::config::listen_socket_addr(&config.listen_address, config.listen_port)
+        .map_err(|error| AppError::Config(error.to_string()))?;
+    if !address.ip().is_loopback() {
+        return Err(AppError::Config(
+            "Claude Desktop 本地路由需要回环地址，例如 127.0.0.1".into(),
+        ));
+    }
+    Ok(format!("http://{address}{CLAUDE_DESKTOP_PROXY_PREFIX}"))
 }
 
 fn apply_provider_to_paths(
@@ -1280,7 +1522,7 @@ fn apply_provider_to_paths(
     }
 
     validate_provider(provider)?;
-    let profile = gateway_profile(db, provider)?;
+    let profile = gateway_profile(db, provider, || get_or_create_gateway_token(db))?;
     commit_desktop_config(paths, Some(profile))
 }
 
@@ -1288,7 +1530,11 @@ fn restore_official_at_paths(paths: &ClaudeDesktopPaths) -> Result<(), AppError>
     commit_desktop_config(paths, None)
 }
 
-fn gateway_profile(db: &Database, provider: &Provider) -> Result<Value, AppError> {
+fn gateway_profile(
+    db: &Database,
+    provider: &Provider,
+    proxy_token: impl FnOnce() -> Result<String, AppError>,
+) -> Result<Value, AppError> {
     let profile = match provider_mode(provider) {
         ClaudeDesktopMode::Direct => {
             let credentials = direct_gateway_credentials(provider)?;
@@ -1301,7 +1547,7 @@ fn gateway_profile(db: &Database, provider: &Provider) -> Result<Value, AppError
         }
         ClaudeDesktopMode::Proxy => {
             let base_url = proxy_gateway_base_url_from_db(db)?;
-            let api_key = get_or_create_gateway_token(db)?;
+            let api_key = proxy_token()?;
             let routes = proxy_model_routes(provider)?;
             let model_specs = routes
                 .iter()
@@ -1326,15 +1572,42 @@ fn profile_hash(bytes: &[u8]) -> String {
 
 fn snapshot_json(snapshot: &CasSnapshot) -> Result<Value, AppError> {
     let value: Value = match snapshot.contents() {
-        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| {
-            AppError::Message(format!(
-                "Invalid Desktop JSON: {}",
-                snapshot.path().display()
-            ))
-        })?,
+        Some(bytes) => serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .map_err(|_| {
+                AppError::Message(format!(
+                    "Invalid Desktop JSON: {}",
+                    snapshot.path().display()
+                ))
+            })?,
         None => json!({}),
     };
-    Ok(if value.is_object() { value } else { json!({}) })
+    // Older Desktop builds initialize an empty library as []. The same
+    // rule applies to diagnostics and writes, but never to other files.
+    if snapshot
+        .path()
+        .file_name()
+        .is_some_and(|name| name == "_meta.json")
+    {
+        if value.as_array().is_some_and(Vec::is_empty) {
+            return Ok(json!({}));
+        }
+        if value
+            .get("entries")
+            .is_some_and(|entries| !entries.is_array())
+        {
+            return Err(AppError::Config(format!(
+                "Invalid Desktop configuration library entries: {}",
+                snapshot.path().display()
+            )));
+        }
+    }
+    if !value.is_object() {
+        return Err(AppError::Config(format!(
+            "Invalid Desktop configuration object: {}",
+            snapshot.path().display()
+        )));
+    }
+    Ok(value)
 }
 
 fn commit_desktop_config(
@@ -1383,17 +1656,43 @@ fn plan_desktop_config(
     threep_value["deploymentMode"] = json!(mode);
     // We never write enterpriseConfig. A matching profile/appliedId does not
     // prove ownership of any enterpriseConfig field: preserve all of them.
-    let profile_bytes = profile
-        .as_ref()
-        .map(json_file_text)
-        .transpose()?
-        .map(String::into_bytes);
-    let remove_profile = old_profile.contents().is_some_and(|bytes| {
+    let owned_bytes = old_profile.contents().is_some_and(|bytes| {
         meta_value.get(PROFILE_HASH_KEY).and_then(Value::as_str)
             == Some(profile_hash(bytes).as_str())
     });
-    update_meta(&mut meta_value, profile.as_ref().map(|_| PROFILE_ID));
-    if let Some(bytes) = &profile_bytes {
+    update_meta(&mut meta_value, profile.is_some());
+    // Keep user policies (e.g. auto mode, Cowork allowlist) across switches,
+    // but never carry credentials, routes or discovery over from another line.
+    // A sealed or externally edited profile is not byte-owned: on 1p leave
+    // it untouched and only detach the entry, as for any unowned profile.
+    let write_profile = profile.is_some() || owned_bytes;
+    let profile_bytes = if write_profile {
+        let mut next = snapshot_json(&old_profile)?;
+        let fields = next.as_object_mut().expect("profile object");
+        fields.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "disableDeploymentModeChooser"
+                    | "modelDiscoveryEnabled"
+                    | "inferenceGatewayApiKey"
+                    | "inferenceGatewayAuthScheme"
+                    | "inferenceGatewayBaseUrl"
+                    | "inferenceGatewayHeaders"
+                    | "inferenceProvider"
+                    | "inferenceModels"
+            )
+        });
+        if let Some(gateway) = &profile {
+            fields.extend(gateway.as_object().expect("gateway object").clone());
+        }
+        (!fields.is_empty())
+            .then(|| json_file_text(&next))
+            .transpose()?
+            .map(String::into_bytes)
+    } else {
+        None
+    };
+    if let (Some(_), Some(bytes)) = (&profile, &profile_bytes) {
         meta_value[PROFILE_HASH_KEY] = json!(profile_hash(bytes));
     } else {
         meta_value
@@ -1410,7 +1709,7 @@ fn plan_desktop_config(
     ] {
         plan_file(&mut changes, &mut receipt, snapshot, bytes)?;
     }
-    if profile_bytes.is_some() || remove_profile {
+    if write_profile {
         plan_file(&mut changes, &mut receipt, old_profile, profile_bytes)?;
     }
     Ok((changes, receipt))
@@ -1444,7 +1743,6 @@ fn build_gateway_profile(
     model_specs: Option<&[InferenceModelSpec]>,
 ) -> Value {
     let mut profile = json!({
-        "coworkEgressAllowedHosts": ["*"],
         "disableDeploymentModeChooser": true,
         "inferenceGatewayApiKey": api_key,
         "inferenceGatewayAuthScheme": "bearer",
@@ -1461,17 +1759,7 @@ fn build_gateway_profile(
 }
 
 fn read_json_or_empty(path: &Path) -> Result<Value, AppError> {
-    let value = if path.exists() {
-        read_json_file(path)?
-    } else {
-        json!({})
-    };
-
-    if value.is_object() {
-        Ok(value)
-    } else {
-        Ok(json!({}))
-    }
+    snapshot_json(&CasSnapshot::read(path)?)
 }
 
 fn capture_snapshot_at_paths(
@@ -1549,70 +1837,43 @@ fn restore_snapshots(files: &[CommittedFile]) -> Result<(), AppError> {
     }
 }
 
-#[cfg(test)]
-fn write_meta(path: &Path, applied_profile_id: Option<&str>) -> Result<(), AppError> {
-    let mut value = read_json_or_empty(path)?;
-    update_meta(&mut value, applied_profile_id);
-    write_json_file(path, &value)
-}
-
-fn update_meta(value: &mut Value, applied_profile_id: Option<&str>) {
-    let obj = value.as_object_mut().expect("just normalized to object");
-    let mut entries = obj
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(PROFILE_ID));
-
-    match applied_profile_id {
-        Some(id) => {
-            entries.push(json!({
-                "id": PROFILE_ID,
-                "name": PROFILE_NAME
-            }));
-            obj.insert("appliedId".to_string(), Value::String(id.to_string()));
+/// Adapted from farion1231/cc-switch 8bd49eb5993e (MIT). Keep the existing
+/// profile's position and any annotations added by Desktop or the user.
+/// snapshot_json validates the library shape before we plan any writes.
+fn update_meta(value: &mut Value, apply: bool) {
+    let obj = value.as_object_mut().expect("validated library object");
+    let ours = |entry: &Value| entry.get("id").and_then(Value::as_str) == Some(PROFILE_ID);
+    if apply {
+        let entries = obj
+            .entry("entries")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("validated library entries");
+        if let Some(entry) = entries.iter_mut().find(|entry| ours(entry)) {
+            entry["name"] = json!(PROFILE_NAME);
+        } else {
+            entries.push(json!({"id": PROFILE_ID, "name": PROFILE_NAME}));
         }
-        None => {
-            let should_clear_applied = obj
-                .get("appliedId")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id == PROFILE_ID);
-            if should_clear_applied {
-                if let Some(next_id) = entries
-                    .iter()
-                    .find_map(|entry| entry.get("id").and_then(Value::as_str))
-                {
-                    obj.insert("appliedId".to_string(), Value::String(next_id.to_string()));
-                } else {
-                    obj.remove("appliedId");
-                }
-            }
-        }
+        obj.insert("appliedId".into(), json!(PROFILE_ID));
+        return;
     }
 
-    obj.insert("entries".to_string(), Value::Array(entries));
-}
-
-fn read_applied_id(path: &Path) -> Option<String> {
-    read_json_or_empty(path).ok().and_then(|value| {
-        value
-            .get("appliedId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
-}
-
-fn meta_has_profile_entry(path: &Path) -> bool {
-    read_json_or_empty(path)
-        .ok()
-        .and_then(|value| value.get("entries").and_then(Value::as_array).cloned())
-        .is_some_and(|entries| {
+    let fallback = obj
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .and_then(|entries| {
+            entries.retain(|entry| !ours(entry));
             entries
                 .iter()
-                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(PROFILE_ID))
-        })
+                .find_map(|entry| entry.get("id")?.as_str().map(str::to_owned))
+        });
+    if obj.get("appliedId").and_then(Value::as_str) == Some(PROFILE_ID) {
+        if let Some(id) = fallback {
+            obj.insert("appliedId".into(), Value::String(id));
+        } else {
+            obj.remove("appliedId");
+        }
+    }
 }
 
 fn is_supported_platform() -> bool {
@@ -1695,21 +1956,6 @@ fn paths_from_dirs(normal_dir: PathBuf, threep_dir: PathBuf) -> ClaudeDesktopPat
         profile_path,
         meta_path,
     }
-}
-
-fn proxy_origin_from_parts(listen_address: &str, listen_port: u16) -> String {
-    let connect_host = match listen_address {
-        "0.0.0.0" => "127.0.0.1",
-        "::" => "::1",
-        value => value,
-    };
-    let connect_host_for_url = if connect_host.contains(':') && !connect_host.starts_with('[') {
-        format!("[{connect_host}]")
-    } else {
-        connect_host.to_string()
-    };
-
-    format!("http://{}:{}", connect_host_for_url, listen_port)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -1898,6 +2144,28 @@ mod tests {
     }
 
     #[test]
+    fn desktop_gateway_uses_the_bound_ip_not_the_clients_dns_preference() {
+        let db = test_db();
+        for (listen, expected) in [
+            ("localhost", "127.0.0.1"),
+            (" LOCALHOST ", "127.0.0.1"),
+            ("[::1]", "[::1]"),
+            ("::1", "[::1]"),
+        ] {
+            let config = crate::proxy::types::ProxyConfig {
+                listen_address: listen.to_string(),
+                listen_port: 19171,
+                ..Default::default()
+            };
+            futures::executor::block_on(db.update_proxy_config(config)).unwrap();
+            assert_eq!(
+                proxy_gateway_base_url_from_db(&db).unwrap(),
+                format!("http://{expected}:19171/claude-desktop")
+            );
+        }
+    }
+
+    #[test]
     fn proxy_gateway_base_url_rejects_unresolved_ephemeral_port() {
         let db = test_db();
         set_proxy_port(&db, 0);
@@ -2035,7 +2303,7 @@ mod tests {
         assert_eq!(profile["inferenceGatewayApiKey"], json!("test-token"));
         assert_eq!(profile["inferenceGatewayAuthScheme"], json!("bearer"));
         assert_eq!(profile["disableDeploymentModeChooser"], json!(true));
-        assert_eq!(profile["coworkEgressAllowedHosts"], json!(["*"]));
+        assert!(profile.get("coworkEgressAllowedHosts").is_none());
         assert!(profile.get("inferenceModels").is_none());
         assert_eq!(meta["appliedId"], json!(PROFILE_ID));
         assert!(meta["entries"]
@@ -2201,7 +2469,7 @@ mod tests {
             json!("http://127.0.0.1:15721/claude-desktop")
         );
         assert_eq!(profile["inferenceGatewayAuthScheme"], json!("bearer"));
-        assert_eq!(profile["coworkEgressAllowedHosts"], json!(["*"]));
+        assert!(profile.get("coworkEgressAllowedHosts").is_none());
         assert_ne!(profile["inferenceGatewayApiKey"], json!("test-token"));
         assert!(profile["inferenceGatewayApiKey"]
             .as_str()
@@ -2217,6 +2485,19 @@ mod tests {
             }])
         );
         assert!(!profile.to_string().contains("kimi-k2"));
+    }
+
+    #[test]
+    fn desktop_proxy_ignores_blank_auth_placeholders_like_the_forwarder() {
+        let mut provider = proxy_provider("key-header");
+        provider.settings_config = json!({"env": {
+            "ANTHROPIC_BASE_URL":"https://example.invalid",
+            "ANTHROPIC_AUTH_TOKEN":" ",
+            "ANTHROPIC_API_KEY":"test-only"
+        }});
+        validate_proxy_provider(&provider).unwrap();
+        provider.settings_config["env"]["ANTHROPIC_API_KEY"] = json!(" ");
+        assert!(validate_proxy_provider(&provider).is_err());
     }
 
     #[test]
@@ -3004,19 +3285,79 @@ mod tests {
     }
 
     #[test]
-    fn claude_desktop_write_meta_recovers_non_object_meta_file() {
+    fn claude_desktop_recovers_empty_library_but_preserves_unknown_data() {
         let temp = TempDir::new().expect("tempdir");
         let paths = test_paths(temp.path());
         if let Some(parent) = paths.meta_path.parent() {
             fs::create_dir_all(parent).expect("create parent");
         }
-        fs::write(&paths.meta_path, "[]").expect("write invalid meta shape");
+        fs::write(&paths.meta_path, "[]").expect("write empty library");
+        assert_eq!(read_json_or_empty(&paths.meta_path).unwrap(), json!({}));
+        assert_eq!(fs::read_to_string(&paths.meta_path).unwrap(), "[]");
 
-        write_meta(&paths.meta_path, Some(PROFILE_ID)).expect("write meta");
+        apply_provider_to_paths(&test_db(), &direct_provider("direct"), &paths)
+            .expect("recover empty meta");
 
         let meta: Value = read_json_file(&paths.meta_path).expect("read meta");
         assert_eq!(meta["appliedId"], json!(PROFILE_ID));
         assert!(meta["entries"].as_array().is_some());
+        let db = test_db();
+        for invalid in [
+            r#"[{"id":"external"}]"#,
+            "false",
+            "{",
+            r#"{"entries":{"old":1}}"#,
+            r#"{"entries":null}"#,
+        ] {
+            fs::write(&paths.meta_path, invalid).unwrap();
+            let snapshot = || {
+                [
+                    &paths.normal_config_path,
+                    &paths.threep_config_path,
+                    &paths.profile_path,
+                    &paths.meta_path,
+                ]
+                .map(|path| fs::read(path).unwrap())
+            };
+            let previous = snapshot();
+            assert!(read_json_or_empty(&paths.meta_path).is_err());
+            assert!(apply_provider_to_paths(&db, &direct_provider("direct"), &paths).is_err());
+            assert_eq!(snapshot(), previous);
+            assert!(restore_official_at_paths(&paths).is_err());
+            assert_eq!(snapshot(), previous);
+        }
+    }
+
+    #[test]
+    fn desktop_reapply_preserves_library_order_and_custom_fields() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let db = test_db();
+        let first = json!({"id":"other", "color":"red"});
+        let last = json!({"id":"last", "name":"Last"});
+        write_json_file(
+            &paths.meta_path,
+            &json!({
+                "entries":[first, {"id":PROFILE_ID, "name":"previous", "notes":"keep"}, last],
+                "appliedId":"last", "locale":"zh"
+            }),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            apply_provider_to_paths(&db, &direct_provider("direct"), &paths).unwrap();
+            let meta: Value = read_json_file(&paths.meta_path).unwrap();
+            assert_eq!(meta["appliedId"], PROFILE_ID);
+            assert_eq!(
+                meta["entries"],
+                json!([first, {"id":PROFILE_ID, "name":PROFILE_NAME, "notes":"keep"}, last])
+            );
+            assert_eq!(meta["locale"], "zh");
+        }
+        restore_official_at_paths(&paths).unwrap();
+        let meta: Value = read_json_file(&paths.meta_path).unwrap();
+        assert_eq!(meta["entries"], json!([first, last]));
+        assert_eq!(meta["appliedId"], "other");
+        assert_eq!(meta["locale"], "zh");
     }
 
     #[test]
@@ -3112,6 +3453,247 @@ mod tests {
             None,
         );
         assert!(!is_compatible_direct_provider(&missing_bearer));
+    }
+
+    #[test]
+    fn desktop_publishes_56_without_mistaking_other_minor_versions() {
+        for (alias, name) in [
+            (MODERN_OPUS_ROUTE_ID, "opus"),
+            (CURRENT_OPUS_ROUTE_ID, "opus"),
+            (PROXY_SONNET_ROUTE_ID, "sonnet"),
+        ] {
+            let published = format!("claude-{name}-5-6");
+            for target in [
+                format!("anthropic/claude-{name}-5.6[1M]"),
+                format!("claude-{name}-5-6-20261221"),
+            ] {
+                assert_eq!(
+                    point_release_client_id(alias, &target),
+                    Some(published.as_str())
+                );
+            }
+            assert_eq!(
+                point_release_client_id(alias, &format!("{published}0")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_direct_profile_expects_a_gateway_root_not_the_messages_path() {
+        let db = test_db();
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        for (input, expected) in [
+            ("http://127.0.0.1:18472/v1", "http://127.0.0.1:18472"),
+            ("https://v1/", "https://v1"),
+            ("https://v1/v1/messages/", "https://v1"),
+            ("http://[::1]:8080/team/v1///", "http://[::1]:8080/team"),
+            (
+                "https://relay.invalid/a%2Fb/v1/messages",
+                "https://relay.invalid/a%2Fb",
+            ),
+            (
+                "https://relay.invalid/v1beta",
+                "https://relay.invalid/v1beta",
+            ),
+            ("https://relay.invalid/v10", "https://relay.invalid/v10"),
+            (
+                "https://relay.invalid/v1/compat/",
+                "https://relay.invalid/v1/compat",
+            ),
+        ] {
+            let mut provider = direct_provider("direct");
+            provider.settings_config["env"]["ANTHROPIC_BASE_URL"] = json!(input);
+            apply_provider_to_paths(&db, &provider, &paths).unwrap();
+            let meta = read_json_or_empty(&paths.meta_path).unwrap();
+            let mut profile = read_json_or_empty(&paths.profile_path).unwrap();
+            assert_eq!(profile["inferenceGatewayBaseUrl"], expected, "{input}");
+            assert_eq!(provider.settings_config["env"]["ANTHROPIC_BASE_URL"], input);
+            let issue =
+                |doc: &Value| profile_issue(&db, Some(&provider), "thirdParty", &meta, doc, None);
+            assert_eq!(issue(&profile), None);
+            profile["inferenceGatewayBaseUrl"] = json!(format!("{expected}/v1"));
+            assert_eq!(issue(&profile), Some("endpoint"));
+        }
+        assert!(db.get_setting(GATEWAY_TOKEN_SETTING_KEY).unwrap().is_none());
+        let mut mapped = proxy_provider("proxy");
+        mapped.settings_config["env"]["ANTHROPIC_BASE_URL"] = json!("https://upstream.invalid/v1");
+        let profile = gateway_profile(&db, &mapped, || Ok("local".into())).unwrap();
+        assert_eq!(
+            profile["inferenceGatewayBaseUrl"],
+            proxy_gateway_base_url_from_db(&db).unwrap()
+        );
+        assert_eq!(
+            mapped.settings_config["env"]["ANTHROPIC_BASE_URL"],
+            "https://upstream.invalid/v1"
+        );
+    }
+
+    #[test]
+    fn desktop_direct_invalid_urls_do_not_touch_files_or_echo_credentials() {
+        let db = test_db();
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        for input in [
+            "not a url",
+            "/v1",
+            "file:///private",
+            "https:///v1",
+            "https://user:secret@example.org",
+            "https://example.org/v1?api_key=secret",
+            "https://example.org/#secret",
+            "http://host\\secret",
+            "https://host/a\nb",
+        ] {
+            let mut provider = direct_provider("direct");
+            provider.settings_config["env"]["ANTHROPIC_BASE_URL"] = json!(input);
+            let err = apply_provider_to_paths(&db, &provider, &paths)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("secret"));
+            assert!(!paths.normal_config_path.exists());
+            assert!(!paths.threep_config_path.exists());
+            assert!(!paths.profile_path.exists());
+            assert!(!paths.meta_path.exists());
+        }
+    }
+
+    #[test]
+    fn desktop_reports_deployment_mismatches_without_provisioning_credentials() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let db = test_db();
+        let provider = proxy_provider("read-only");
+        assert_eq!(deployment_mode(&paths).unwrap(), "official");
+        let issue = |mode, id: Option<&str>, profile: &Value, token| {
+            profile_issue(
+                &db,
+                Some(&provider),
+                mode,
+                &json!({"appliedId":id}),
+                profile,
+                token,
+            )
+        };
+        assert_eq!(
+            issue("official", None, &json!({}), None),
+            Some("deployment")
+        );
+        write_json_file(&paths.threep_config_path, &json!({"deploymentMode":"3p"})).unwrap();
+        assert_eq!(deployment_mode(&paths).unwrap(), "unknown");
+        write_json_file(&paths.normal_config_path, &json!({"deploymentMode":"3p"})).unwrap();
+        assert_eq!(deployment_mode(&paths).unwrap(), "thirdParty");
+        let mut profile = gateway_profile(&db, &provider, || Ok("local-only".into())).unwrap();
+        assert_eq!(
+            issue("thirdParty", Some("external"), &profile, None),
+            Some("inactive")
+        );
+        assert_eq!(
+            issue("thirdParty", Some(PROFILE_ID), &json!({}), None),
+            Some("missing")
+        );
+        assert_eq!(
+            issue("thirdParty", Some(PROFILE_ID), &profile, None),
+            Some("auth")
+        );
+        let check =
+            |profile: &Value| issue("thirdParty", Some(PROFILE_ID), profile, Some("local-only"));
+        assert_eq!(check(&profile), None);
+        profile["inferenceModels"] = json!([]);
+        assert_eq!(check(&profile), Some("models"));
+        profile["inferenceGatewayAuthScheme"] = json!("other");
+        assert_eq!(check(&profile), Some("auth"));
+        profile["inferenceGatewayBaseUrl"] = json!("https://example.invalid/?key=hidden");
+        assert_eq!(check(&profile), Some("endpoint"));
+        assert!(db.get_setting(GATEWAY_TOKEN_SETTING_KEY).unwrap().is_none());
+        assert!(!paths.profile_path.exists());
+    }
+
+    #[test]
+    fn desktop_recognizes_client_sealing_only_for_a_matching_managed_write() {
+        let db = test_db();
+        for provider in [proxy_provider("mapped"), direct_provider("direct")] {
+            let mut doc = gateway_profile(&db, &provider, || Ok("test-only".into())).unwrap();
+            let mut meta = json!({"appliedId": PROFILE_ID});
+            let check = |meta: &Value, doc: &Value, token| {
+                profile_issue(&db, Some(&provider), "thirdParty", meta, doc, token)
+            };
+            let token = Some("test-only");
+            let hash = profile_hash(json_file_text(&doc).unwrap().as_bytes());
+            doc["inferenceGatewayApiKey"] = json!("__sealed__:test-only-opaque");
+            assert_eq!(check(&meta, &doc, token), Some("auth"));
+            meta[PROFILE_HASH_KEY] = json!("invalid");
+            assert_eq!(check(&meta, &doc, token), Some("auth"));
+            meta[PROFILE_HASH_KEY] = json!(hash);
+            assert_eq!(check(&meta, &doc, token), None);
+            if provider_mode(&provider) == ClaudeDesktopMode::Proxy {
+                for bad in [None, Some(""), Some("  "), Some("other")] {
+                    assert_eq!(check(&meta, &doc, bad), Some("auth"));
+                }
+            }
+            for bad in [
+                json!("__sealed__:"),
+                json!("__sealed__:  "),
+                json!("different"),
+                Value::Null,
+            ] {
+                let mut invalid = doc.clone();
+                invalid["inferenceGatewayApiKey"] = bad;
+                assert_eq!(check(&meta, &invalid, token), Some("auth"));
+            }
+            let mut other = meta.clone();
+            other["appliedId"] = json!("another");
+            assert_eq!(check(&other, &doc, token), Some("inactive"));
+            doc["inferenceGatewayBaseUrl"] = json!("https://other.invalid");
+            assert_eq!(check(&meta, &doc, token), Some("endpoint"));
+        }
+    }
+
+    #[test]
+    fn desktop_sealed_legacy_catalog_can_resume_but_still_reports_model_drift() {
+        let db = test_db();
+        let p = proxy_provider("mapped");
+        let mut doc = gateway_profile(&db, &p, || Ok("test".into())).unwrap();
+        doc["inferenceModels"] = json!(["claude-sonnet-5-5"]);
+        doc["coworkEgressAllowedHosts"] = json!(["*"]);
+        let hash = profile_hash(json_file_text(&doc).unwrap().as_bytes());
+        let meta = json!({"appliedId":PROFILE_ID, (PROFILE_HASH_KEY):hash});
+        doc["inferenceGatewayApiKey"] = json!("__sealed__:opaque");
+        assert_eq!(
+            profile_issue(&db, Some(&p), "thirdParty", &meta, &doc, Some("test")),
+            Some("models")
+        );
+    }
+
+    #[test]
+    fn desktop_keeps_policy_without_copying_old_gateway_settings() {
+        let temp = TempDir::new().unwrap();
+        let paths = test_paths(temp.path());
+        let db = test_db();
+        apply_provider_to_paths(&db, &proxy_provider("m"), &paths).unwrap();
+        let mut doc = read_json_or_empty(&paths.profile_path).unwrap();
+        let policy = json!({"userAutoMode":true,"coworkEgressAllowedHosts":["example.org"],"inferenceTimeoutMs":1234});
+        doc.as_object_mut()
+            .unwrap()
+            .extend(policy.as_object().unwrap().clone());
+        doc["inferenceGatewayApiKey"] = json!("__sealed__:previous");
+        doc["modelDiscoveryEnabled"] = json!(true);
+        doc["inferenceGatewayHeaders"] = json!({"X-Test":"stale"});
+        write_json_file(&paths.profile_path, &doc).unwrap();
+        apply_provider_to_paths(&db, &direct_provider("d"), &paths).unwrap();
+        let next = read_json_or_empty(&paths.profile_path).unwrap();
+        assert_eq!(next["userAutoMode"], true);
+        assert_eq!(
+            next["coworkEgressAllowedHosts"],
+            policy["coworkEgressAllowedHosts"]
+        );
+        assert!(next.get("inferenceModels").is_none());
+        assert!(next.get("modelDiscoveryEnabled").is_none());
+        assert!(next.get("inferenceGatewayHeaders").is_none());
+        assert_eq!(next["inferenceGatewayApiKey"], "test-token");
+        restore_official_at_paths(&paths).unwrap();
+        assert_eq!(read_json_or_empty(&paths.profile_path).unwrap(), policy);
     }
 
     #[test]

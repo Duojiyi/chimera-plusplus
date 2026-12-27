@@ -9,6 +9,17 @@ import {
 
 export const CODEX_OFFICIAL_PROVIDER_ID = "codex-official";
 export const GROKBUILD_OFFICIAL_PROVIDER_ID = "grokbuild-official";
+export const CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID = "claude-desktop-official";
+
+/** The reserved ID is the only Desktop line which restores first-party login. */
+export function isOfficialLine(
+  appId: AppId,
+  provider: Pick<Provider, "id" | "category">,
+): boolean {
+  return appId === "claude-desktop"
+    ? provider.id === CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID
+    : provider.category === "official";
+}
 
 /** Keep the UI capability rule aligned with the Rust takeover policy. */
 export function supportsOfficialProxyTakeover(
@@ -39,7 +50,7 @@ export function providerNeedsRouting(
   appId: AppId,
   provider: Provider,
 ): boolean {
-  if (provider.category === "official") return false;
+  if (isOfficialLine(appId, provider)) return false;
 
   const isManagedOAuth = isOAuthProviderType(provider.meta?.providerType);
 

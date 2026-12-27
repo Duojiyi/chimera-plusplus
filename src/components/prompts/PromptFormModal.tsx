@@ -13,9 +13,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import MarkdownEditor from "@/components/MarkdownEditor";
-import type { Prompt, PromptCategory } from "@/lib/api/prompts";
+import type { Prompt, PromptAppId, PromptCategory } from "@/lib/api/prompts";
+import { MCODE_PROMPT_LIMIT, MCODE_PROMPT_TOO_LARGE } from "./promptErrors";
 
 interface PromptFormModalProps {
+  appId: PromptAppId;
   appName: string;
   filename: string;
   editingId?: string;
@@ -32,6 +34,7 @@ interface PromptFormModalProps {
 }
 
 const PromptFormModal: React.FC<PromptFormModalProps> = ({
+  appId,
   appName,
   filename,
   editingId,
@@ -69,6 +72,15 @@ const PromptFormModal: React.FC<PromptFormModalProps> = ({
     content !== (initialData?.content ?? "") ||
     categoryId !== (initialData?.categoryId ?? defaultCategoryId ?? "");
   const working = saving || blocked;
+  const overLimit = React.useMemo(
+    () =>
+      appId === "mcode" &&
+      (content.length > MCODE_PROMPT_LIMIT ||
+        new TextEncoder().encode(content).byteLength > MCODE_PROMPT_LIMIT),
+    [appId, content],
+  );
+  const cannotSave =
+    !name.trim() || !content.trim() || working || categoryMissing || overLimit;
   useEffect(() => {
     const observer = new MutationObserver(() =>
       setIsDarkMode(document.documentElement.classList.contains("dark")),
@@ -85,7 +97,7 @@ const PromptFormModal: React.FC<PromptFormModalProps> = ({
     else onClose();
   };
   const handleSave = async () => {
-    if (!name.trim() || !content.trim() || working || categoryMissing) return;
+    if (cannotSave) return;
     setSaving(true);
     try {
       const id = editingId || `prompt-${crypto.randomUUID()}`;
@@ -145,6 +157,11 @@ const PromptFormModal: React.FC<PromptFormModalProps> = ({
               {appName} · {filename} ·{" "}
               {initialData?.enabled ? "已启用" : "尚未启用"}
             </DialogDescription>
+            {overLimit && (
+              <p role="alert" className="text-destructive">
+                {MCODE_PROMPT_TOO_LARGE}
+              </p>
+            )}
           </DialogHeader>
           <div className="prompt-drawer-body">
             {unavailable && (
@@ -267,18 +284,16 @@ const PromptFormModal: React.FC<PromptFormModalProps> = ({
                   编辑内容
                 </Button>
                 {!initialData?.enabled && (
-                  <Button disabled={working} onClick={() => void onActivate()}>
+                  <Button
+                    disabled={working || overLimit}
+                    onClick={() => void onActivate()}
+                  >
                     {appName === "Codex" ? "启用此提示词" : "设为当前"}
                   </Button>
                 )}
               </>
             ) : (
-              <Button
-                disabled={
-                  !name.trim() || !content.trim() || working || categoryMissing
-                }
-                onClick={() => void handleSave()}
-              >
+              <Button disabled={cannotSave} onClick={() => void handleSave()}>
                 {saving
                   ? "正在保存…"
                   : initialData?.enabled && content !== initialData.content

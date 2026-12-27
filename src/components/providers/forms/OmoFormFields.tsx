@@ -1,8 +1,8 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useId } from "react";
 import { useTranslation } from "react-i18next";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
+import { badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -96,7 +96,7 @@ function DeferredKeyInput({
   className,
 }: {
   value: string;
-  onCommit: (value: string) => void;
+  onCommit: (value: string) => boolean;
   placeholder?: string;
   className?: string;
 }) {
@@ -111,9 +111,8 @@ function DeferredKeyInput({
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => {
-        if (draft !== value) {
-          onCommit(draft);
-        }
+        const key = draft.trim();
+        setDraft(key === value || onCommit(key) ? key : value);
       }}
       placeholder={placeholder}
       className={className}
@@ -129,9 +128,7 @@ const BUILTIN_CATEGORY_KEYS = new Set(OMO_BUILTIN_CATEGORIES.map((c) => c.key));
 const EMPTY_VARIANT_VALUE = "__cc_switch_omo_variant_empty__";
 
 // Adapted from farion1231/cc-switch af791fd0 (MIT)
-// 模块级稳定引用：仅用于 `categories` 的默认值。omo-slim 分类下调用点会传 undefined
-// （见 ProviderForm.tsx），若默认值写成 `= {}`，函数每次调用都会创建新对象，触发
-// 依赖 `categories` 的 useEffect 无限重渲染。
+// Stable identity when OMO Slim has no categories.
 const EMPTY_CATEGORIES: Record<string, Record<string, unknown>> = {};
 
 function ModelCombobox({
@@ -286,7 +283,7 @@ export function mergeCustomModelsIntoStore(
       nextEntry.model = custom.model;
       const currentVariant =
         typeof nextEntry.variant === "string" ? nextEntry.variant : "";
-      if (currentVariant) {
+      if (currentVariant && sourceEntry?.model !== custom.model) {
         const validVariants = modelVariantsMap[custom.model] || [];
         if (!validVariants.includes(currentVariant)) {
           delete nextEntry.variant;
@@ -305,6 +302,120 @@ export function mergeCustomModelsIntoStore(
     }
   }
   return updated;
+}
+
+type ModelStore = OmoFormFieldsProps["agents"];
+
+function useModelRows(
+  store: ModelStore,
+  builtinKeys: Set<string>,
+  onChange: ((value: ModelStore) => void) | undefined,
+  variants: Record<string, string[]>,
+) {
+  // The profile omits incomplete rows. Keep those drafts through local edits,
+  // but not when an import or a new preset replaces the controlled store.
+  const [draft, setDraft] = useState<{
+    store: ModelStore;
+    builtinKeys: Set<string>;
+    rows: CustomModelItem[];
+  }>();
+  const rows =
+    draft?.store === store && draft.builtinKeys === builtinKeys
+      ? draft.rows
+      : collectCustomModels(store, builtinKeys);
+
+  const updateStore = (next: ModelStore, items = rows) => {
+    if (!onChange) return;
+    setDraft({
+      store: next,
+      builtinKeys,
+      rows: items.map((item) => ({
+        ...item,
+        sourceKey: Object.hasOwn(next, item.key) ? item.key : "",
+      })),
+    });
+    onChange(next);
+  };
+
+  const editRows = (items: CustomModelItem[], persist: boolean) => {
+    if (!persist) {
+      setDraft({ store, builtinKeys, rows: items });
+      return;
+    }
+    updateStore(
+      mergeCustomModelsIntoStore(store, builtinKeys, items, variants),
+      items,
+    );
+  };
+
+  const addRow = () => editRows([...rows, { key: "", model: "" }], false);
+
+  return { rows, updateStore, editRows, addRow };
+}
+
+function ModelSection({
+  title,
+  isOpen,
+  onToggle,
+  count,
+  preview,
+  action,
+  children,
+}: {
+  title: string;
+  isOpen: boolean;
+  onToggle: () => void;
+  count?: number;
+  preview?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const panelId = useId();
+  const Chevron = isOpen ? ChevronDown : ChevronRight;
+  return (
+    <div className="rounded-lg border border-border/60">
+      <div className="flex items-center pr-3">
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-2 px-3 text-left"
+          aria-expanded={isOpen}
+          aria-controls={panelId}
+          onClick={onToggle}
+        >
+          <Chevron
+            className="h-4 w-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <span className="text-sm font-semibold">{title}</span>
+          {count !== undefined && (
+            <span
+              className={cn(
+                badgeVariants({ variant: "outline" }),
+                "text-[10px] h-5",
+              )}
+            >
+              {count}
+            </span>
+          )}
+          {!isOpen && preview && (
+            <span
+              className={cn(
+                badgeVariants({ variant: "secondary" }),
+                "text-[10px] h-5 font-mono max-w-[200px] truncate",
+              )}
+            >
+              {preview.slice(0, 40)}
+              {preview.length > 40 ? "..." : ""}
+            </span>
+          )}
+        </button>
+        {action}
+      </div>
+      <div id={panelId} hidden={!isOpen} className="px-3 pb-3">
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export function OmoFormFields({
@@ -346,49 +457,17 @@ export function OmoFormFields({
     Record<string, string>
   >({});
 
-  const [customAgents, setCustomAgents] = useState<CustomModelItem[]>(() =>
-    collectCustomModels(agents, builtinAgentKeys),
+  const customAgents = useModelRows(
+    agents,
+    builtinAgentKeys,
+    onAgentsChange,
+    modelVariantsMap,
   );
-
-  const [customCategories, setCustomCategories] = useState<CustomModelItem[]>(
-    () => collectCustomModels(categories, BUILTIN_CATEGORY_KEYS),
-  );
-
-  useEffect(() => {
-    setCustomAgents(collectCustomModels(agents, builtinAgentKeys));
-  }, [agents]);
-
-  useEffect(() => {
-    setCustomCategories(collectCustomModels(categories, BUILTIN_CATEGORY_KEYS));
-  }, [categories]);
-
-  const syncCustomAgents = useCallback(
-    (customs: CustomModelItem[]) => {
-      onAgentsChange(
-        mergeCustomModelsIntoStore(
-          agents,
-          builtinAgentKeys,
-          customs,
-          modelVariantsMap,
-        ),
-      );
-    },
-    [agents, onAgentsChange, modelVariantsMap, builtinAgentKeys],
-  );
-
-  const syncCustomCategories = useCallback(
-    (customs: CustomModelItem[]) => {
-      if (!onCategoriesChange) return;
-      onCategoriesChange(
-        mergeCustomModelsIntoStore(
-          categories,
-          BUILTIN_CATEGORY_KEYS,
-          customs,
-          modelVariantsMap,
-        ),
-      );
-    },
-    [categories, onCategoriesChange, modelVariantsMap],
+  const customCategories = useModelRows(
+    categories,
+    BUILTIN_CATEGORY_KEYS,
+    onCategoriesChange,
+    modelVariantsMap,
   );
 
   const buildEffectiveModelOptions = useCallback(
@@ -645,20 +724,24 @@ export function OmoFormFields({
     setCategoryAdvancedDrafts((prev) => ({ ...prev, [key]: value }));
   };
 
-  const removeAdvancedDraft = (scope: AdvancedScope, key: string) => {
+  const moveAdvancedEditor = (
+    scope: AdvancedScope,
+    key: string,
+    nextKey?: string,
+  ) => {
+    const move = <T,>(prev: Record<string, T>) => {
+      if (!Object.hasOwn(prev, key)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return nextKey ? { ...next, [nextKey]: prev[key] } : next;
+    };
     if (scope === "agent") {
-      setAgentAdvancedDrafts((prev) => {
-        const copied = { ...prev };
-        delete copied[key];
-        return copied;
-      });
-      return;
+      setAgentAdvancedDrafts(move);
+      setExpandedAgents(move);
+    } else {
+      setCategoryAdvancedDrafts(move);
+      setExpandedCategories(move);
     }
-    setCategoryAdvancedDrafts((prev) => {
-      const copied = { ...prev };
-      delete copied[key];
-      return copied;
-    });
   };
 
   const toggleAdvancedEditor = (
@@ -762,7 +845,7 @@ export function OmoFormFields({
         filledCount++;
       }
     }
-    onAgentsChange(updatedAgents);
+    customAgents.updateStore(updatedAgents);
 
     if (!isSlim && onCategoriesChange) {
       const updatedCategories = { ...categories };
@@ -783,7 +866,7 @@ export function OmoFormFields({
           filledCount++;
         }
       }
-      onCategoriesChange(updatedCategories);
+      customCategories.updateStore(updatedCategories);
     }
 
     const exampleNames = unmatchedExamples.slice(0, 3).join(", ");
@@ -840,6 +923,9 @@ export function OmoFormFields({
 
   const readLocalFile = useReadOmoLocalFile();
   const readSlimLocalFile = useReadOmoSlimLocalFile();
+  const importing = isSlim
+    ? readSlimLocalFile.isPending
+    : readLocalFile.isPending;
   const [localFilePath, setLocalFilePath] = useState<string | null>(null);
 
   const handleImportFromLocal = useCallback(async () => {
@@ -863,12 +949,8 @@ export function OmoFormFields({
       );
       setAgentAdvancedDrafts({});
       setCategoryAdvancedDrafts({});
-      setCustomAgents(collectCustomModels(importedAgents, builtinAgentKeys));
-      if (!isSlim) {
-        setCustomCategories(
-          collectCustomModels(importedCategories, BUILTIN_CATEGORY_KEYS),
-        );
-      }
+      setExpandedAgents({});
+      setExpandedCategories({});
       setLocalFilePath(data.filePath);
       toast.success(
         t("omo.importLocalReplaceSuccess", {
@@ -885,6 +967,8 @@ export function OmoFormFields({
       );
     }
   }, [
+    isSlim,
+    readSlimLocalFile,
     readLocalFile,
     onAgentsChange,
     onCategoriesChange,
@@ -898,7 +982,9 @@ export function OmoFormFields({
   ) => {
     const isAgent = scope === "agent";
     const store = isAgent ? agents : categories;
-    const setter = isAgent ? onAgentsChange : onCategoriesChange!;
+    const setter = isAgent
+      ? customAgents.updateStore
+      : customCategories.updateStore;
     const drafts = isAgent ? agentAdvancedDrafts : categoryAdvancedDrafts;
     const expanded = isAgent ? expandedAgents : expandedCategories;
 
@@ -972,12 +1058,15 @@ export function OmoFormFields({
   ) => {
     const isAgent = scope === "agent";
     const store = isAgent ? agents : categories;
-    const setter = isAgent ? onAgentsChange : onCategoriesChange!;
+    const setter = isAgent
+      ? customAgents.updateStore
+      : customCategories.updateStore;
     const drafts = isAgent ? agentAdvancedDrafts : categoryAdvancedDrafts;
     const expanded = isAgent ? expandedAgents : expandedCategories;
-    const customs = isAgent ? customAgents : customCategories;
-    const setCustoms = isAgent ? setCustomAgents : setCustomCategories;
-    const syncCustoms = isAgent ? syncCustomAgents : syncCustomCategories;
+    const { rows: customs, editRows } = isAgent
+      ? customAgents
+      : customCategories;
+    const builtinKeys = isAgent ? builtinAgentKeys : BUILTIN_CATEGORY_KEYS;
 
     const rowPrefix = isAgent ? "custom-agent" : "custom-cat";
     const emptyKeyPrefix = isAgent ? "__custom_agent_" : "__custom_cat_";
@@ -996,9 +1085,36 @@ export function OmoFormFields({
 
     const updateCustom = (patch: Partial<CustomModelItem>) => {
       const next = [...customs];
-      next[index] = { ...next[index], ...patch };
-      setCustoms(next);
-      syncCustoms(next);
+      const row = { ...item, ...patch };
+      next[index] = row;
+      editRows(next, Boolean(item.sourceKey || (row.key && row.model)));
+    };
+
+    const rename = (value: string) => {
+      if (!value && item.sourceKey) {
+        toast.error(
+          t("omo.customKeyRequired", {
+            defaultValue:
+              "The key cannot be empty. To remove the row, use Delete.",
+          }),
+        );
+        return false;
+      }
+      if (
+        value &&
+        (builtinKeys.has(value) ||
+          customs.some((other, i) => i !== index && other.key === value))
+      ) {
+        toast.error(
+          t("opencode.providerKeyDuplicate", {
+            defaultValue: "This key is already in use",
+          }),
+        );
+        return false;
+      }
+      if (item.key) moveAdvancedEditor(scope, item.key, value);
+      updateCustom({ key: value });
+      return true;
     };
 
     return (
@@ -1009,7 +1125,7 @@ export function OmoFormFields({
         <div className="flex items-center gap-2 py-1.5">
           <DeferredKeyInput
             value={item.key}
-            onCommit={(value) => updateCustom({ key: value })}
+            onCommit={rename}
             placeholder={keyPlaceholder}
             className="w-32 shrink-0 h-8 text-sm text-primary"
           />
@@ -1022,6 +1138,8 @@ export function OmoFormFields({
           })}
           <Button
             type="button"
+            disabled={!item.key}
+            aria-expanded={isExpanded}
             variant={isExpanded ? "secondary" : "ghost"}
             size="icon"
             className={cn("h-7 w-7 shrink-0", advStr && "text-primary")}
@@ -1035,11 +1153,11 @@ export function OmoFormFields({
             variant="ghost"
             size="icon"
             className="h-7 w-7 shrink-0 text-destructive"
+            aria-label={t("common.delete", { defaultValue: "Delete" })}
             onClick={() => {
               const next = customs.filter((_, idx) => idx !== index);
-              setCustoms(next);
-              syncCustoms(next);
-              removeAdvancedDraft(scope, key);
+              editRows(next, Boolean(item.sourceKey));
+              if (item.key) moveAdvancedEditor(scope, item.key);
             }}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -1059,81 +1177,9 @@ export function OmoFormFields({
     );
   };
 
-  const SectionHeader = ({
-    title,
-    isOpen,
-    onToggle,
-    badge,
-    action,
-  }: {
-    title: string;
-    isOpen: boolean;
-    onToggle: () => void;
-    badge?: React.ReactNode | string;
-    action?: React.ReactNode;
-  }) => (
-    <button
-      type="button"
-      className="flex items-center justify-between w-full py-2 px-3 text-left"
-      onClick={onToggle}
-    >
-      <div className="flex items-center gap-2">
-        {isOpen ? (
-          <ChevronDown className="h-4 w-4 text-muted-foreground" />
-        ) : (
-          <ChevronRight className="h-4 w-4 text-muted-foreground" />
-        )}
-        <Label className="text-sm font-semibold cursor-pointer">{title}</Label>
-        {typeof badge === "string" ? (
-          <Badge variant="outline" className="text-[10px] h-5">
-            {badge}
-          </Badge>
-        ) : (
-          badge
-        )}
-      </div>
-      {action && <div onClick={(e) => e.stopPropagation()}>{action}</div>}
-    </button>
-  );
-
-  const renderModelSection = ({
-    title,
-    isOpen,
-    onToggle,
-    badge,
-    action,
-    maxHeightClass = "max-h-[5000px]",
-    children,
-  }: {
-    title: string;
-    isOpen: boolean;
-    onToggle: () => void;
-    badge?: React.ReactNode | string;
-    action?: React.ReactNode;
-    maxHeightClass?: string;
-    children: React.ReactNode;
-  }) => (
-    <div className="rounded-lg border border-border/60">
-      <SectionHeader
-        title={title}
-        isOpen={isOpen}
-        onToggle={onToggle}
-        badge={badge}
-        action={action}
-      />
-      <div
-        className={cn(
-          "overflow-hidden transition-all duration-200",
-          isOpen ? `${maxHeightClass} opacity-100` : "max-h-0 opacity-0",
-        )}
-      >
-        <div className="px-3 pb-3">{children}</div>
-      </div>
-    </div>
-  );
-
-  const renderCustomAddButton = (onClick: () => void) => (
+  const renderCustomAddButton = (label: string, onClick: () => void) => (
     <Button
+      aria-label={label}
       type="button"
       variant="ghost"
       size="sm"
@@ -1153,21 +1199,12 @@ export function OmoFormFields({
     </div>
   );
 
-  const addCustomModel = (scope: AdvancedScope) => {
-    if (scope === "agent") {
-      setCustomAgents((prev) => [
-        ...prev,
-        { key: "", model: "", sourceKey: "" },
-      ]);
-      setSubAgentsOpen(true);
-      return;
-    }
-    setCustomCategories((prev) => [
-      ...prev,
-      { key: "", model: "", sourceKey: "" },
-    ]);
-    setCategoriesOpen(true);
-  };
+  const customAgentsLabel = t("omo.customAgents", {
+    defaultValue: "Custom Agents",
+  });
+  const customCategoriesLabel = t("omo.customCategories", {
+    defaultValue: "Custom Categories",
+  });
 
   return (
     <div className="space-y-2">
@@ -1181,10 +1218,10 @@ export function OmoFormFields({
             variant="outline"
             size="sm"
             className="h-7 text-xs"
-            disabled={readLocalFile.isPending}
+            disabled={importing}
             onClick={handleImportFromLocal}
           >
-            {readLocalFile.isPending ? (
+            {importing ? (
               <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
             ) : (
               <FolderInput className="h-3.5 w-3.5 mr-1" />
@@ -1228,99 +1265,73 @@ export function OmoFormFields({
         )}
       </div>
 
-      {renderModelSection({
-        title: t("omo.mainAgents", { defaultValue: "Main Agents" }),
-        isOpen: mainAgentsOpen,
-        onToggle: () => setMainAgentsOpen(!mainAgentsOpen),
-        badge: `${mainAgents.length}`,
-        children: mainAgents.map(renderAgentRow),
-      })}
+      <ModelSection
+        title={t("omo.mainAgents", { defaultValue: "Main Agents" })}
+        isOpen={mainAgentsOpen}
+        onToggle={() => setMainAgentsOpen(!mainAgentsOpen)}
+        count={mainAgents.length}
+      >
+        {mainAgents.map(renderAgentRow)}
+      </ModelSection>
 
-      {renderModelSection({
-        title: t("omo.subAgents", { defaultValue: "Sub Agents" }),
-        isOpen: subAgentsOpen,
-        onToggle: () => setSubAgentsOpen(!subAgentsOpen),
-        badge: `${subAgents.length + customAgents.length}`,
-        action: renderCustomAddButton(() => addCustomModel("agent")),
-        children: (
-          <>
-            {subAgents.map(renderAgentRow)}
-            {customAgents.length > 0 && (
-              <>
-                {renderCustomDivider(
-                  t("omo.customAgents", { defaultValue: "Custom Agents" }),
-                )}
-                {customAgents.map((a, i) =>
-                  renderCustomModelRow("agent", a, i),
-                )}
-              </>
-            )}
-          </>
-        ),
-      })}
-
-      {!isSlim &&
-        renderModelSection({
-          title: t("omo.categories", { defaultValue: "Categories" }),
-          isOpen: categoriesOpen,
-          onToggle: () => setCategoriesOpen(!categoriesOpen),
-          badge: `${OMO_BUILTIN_CATEGORIES.length + customCategories.length}`,
-          action: renderCustomAddButton(() => addCustomModel("category")),
-          children: (
-            <>
-              {OMO_BUILTIN_CATEGORIES.map(renderCategoryRow)}
-              {customCategories.length > 0 && (
-                <>
-                  {renderCustomDivider(
-                    t("omo.customCategories", {
-                      defaultValue: "Custom Categories",
-                    }),
-                  )}
-                  {customCategories.map((c, i) =>
-                    renderCustomModelRow("category", c, i),
-                  )}
-                </>
-              )}
-            </>
-          ),
+      <ModelSection
+        title={t("omo.subAgents", { defaultValue: "Sub Agents" })}
+        isOpen={subAgentsOpen}
+        onToggle={() => setSubAgentsOpen(!subAgentsOpen)}
+        count={subAgents.length + customAgents.rows.length}
+        action={renderCustomAddButton(customAgentsLabel, () => {
+          customAgents.addRow();
+          setSubAgentsOpen(true);
         })}
+      >
+        {subAgents.map(renderAgentRow)}
+        {customAgents.rows.length > 0 && renderCustomDivider(customAgentsLabel)}
+        {customAgents.rows.map((a, i) => renderCustomModelRow("agent", a, i))}
+      </ModelSection>
 
-      {renderModelSection({
-        title: t("omo.otherFieldsJson", {
+      {!isSlim && (
+        <ModelSection
+          title={t("omo.categories", { defaultValue: "Categories" })}
+          isOpen={categoriesOpen}
+          onToggle={() => setCategoriesOpen(!categoriesOpen)}
+          count={OMO_BUILTIN_CATEGORIES.length + customCategories.rows.length}
+          action={renderCustomAddButton(customCategoriesLabel, () => {
+            customCategories.addRow();
+            setCategoriesOpen(true);
+          })}
+        >
+          {OMO_BUILTIN_CATEGORIES.map(renderCategoryRow)}
+          {customCategories.rows.length > 0 &&
+            renderCustomDivider(customCategoriesLabel)}
+          {customCategories.rows.map((c, i) =>
+            renderCustomModelRow("category", c, i),
+          )}
+        </ModelSection>
+      )}
+
+      <ModelSection
+        title={t("omo.otherFieldsJson", {
           defaultValue: "Other Fields (JSON)",
-        }),
-        isOpen: otherFieldsOpen,
-        onToggle: () => setOtherFieldsOpen(!otherFieldsOpen),
-        badge:
-          !otherFieldsOpen && otherFieldsStr.trim() ? (
-            <Badge
-              variant="secondary"
-              className="text-[10px] h-5 font-mono max-w-[200px] truncate"
-            >
-              {otherFieldsStr.trim().slice(0, 40)}
-              {otherFieldsStr.trim().length > 40 ? "..." : ""}
-            </Badge>
-          ) : undefined,
-        maxHeightClass: "max-h-[500px]",
-        children: (
-          <>
-            <Textarea
-              value={otherFieldsStr}
-              onChange={(e) => onOtherFieldsStrChange(e.target.value)}
-              placeholder='{ "custom_key": "value" }'
-              className="font-mono text-xs min-h-[60px]"
-            />
-            {isSlim && (
-              <p className="mt-1 text-[10px] text-muted-foreground">
-                {t("omo.slimOtherFieldsHint", {
-                  defaultValue:
-                    "Use this area for top-level OMO Slim config such as council, fallback, multiplexer, disabled_mcps, and todoContinuation.",
-                })}
-              </p>
-            )}
-          </>
-        ),
-      })}
+        })}
+        isOpen={otherFieldsOpen}
+        onToggle={() => setOtherFieldsOpen(!otherFieldsOpen)}
+        preview={otherFieldsStr.trim()}
+      >
+        <Textarea
+          value={otherFieldsStr}
+          onChange={(e) => onOtherFieldsStrChange(e.target.value)}
+          placeholder='{ "custom_key": "value" }'
+          className="font-mono text-xs min-h-[60px]"
+        />
+        {isSlim && (
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            {t("omo.slimOtherFieldsHint", {
+              defaultValue:
+                "Use this area for top-level OMO Slim config such as council, fallback, multiplexer, disabled_mcps, and todoContinuation.",
+            })}
+          </p>
+        )}
+      </ModelSection>
     </div>
   );
 }

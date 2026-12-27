@@ -1227,7 +1227,7 @@ const STARTUP_EXITED_MESSAGE: &str =
     "Codex 启动后立即退出。请在“Codex 管理”中运行诊断，必要时执行“修复”。";
 const STARTUP_NOT_STARTED_MESSAGE: &str =
     "Codex 没有启动起来。请在“Codex 管理”中运行诊断，必要时执行“修复”。";
-const STARTUP_SLOW_NOTICE: &str = "Codex 已经启动，但 90 秒内还没有出现稳定的主窗口，可能仍在加载。请稍候查看 Codex 窗口；一直没有出现时，请在“Codex 管理”中运行诊断。";
+const STARTUP_SLOW_NOTICE: &str = "Codex 进程已启动，但尚未确认主窗口稳定显示，可能仍在加载。请稍候查看 Codex 窗口；一直没有出现时，请在“Codex 管理”中运行诊断。";
 
 /// The startup decision, free of clocks and processes so it can be tested.
 /// A dialog fails at once; a main window must stay up for `stable_for`;
@@ -2082,10 +2082,41 @@ fn verify_codex_model_catalog_blocking(
     })
 }
 
+/// A progress event, not the command result. A still-running process without
+/// a stable window must never be described as an open window.
+fn ready_window_id<'a>(verdict: &StartupVerdict, launch_id: Option<&'a str>) -> Option<&'a str> {
+    launch_id.filter(|id| !id.is_empty() && matches!(verdict, StartupVerdict::Ready))
+}
+
+fn finish_command_launch(
+    app: &AppHandle,
+    launch_id: Option<&str>,
+    installed: &codex_win_engine::InstalledWindowsCodex,
+    was_running: bool,
+    launch: LaunchReport,
+    stopped_message: &str,
+) -> Result<CodexLaunchResult, String> {
+    let running = wait_for_codex_running(installed)?;
+    if !running {
+        return Err(stopped_message.to_string());
+    }
+    // The model check can take longer than bringing up the main window.
+    // Missing listeners (e.g. older frontends) must not fail the launch.
+    if let Some(id) = ready_window_id(&launch.verdict, launch_id) {
+        let _ = app.emit("codex-runtime-window-ready", id);
+    }
+    let model_unlock = renderer_unlock_status(installed);
+    Ok(launch_result(was_running, running, model_unlock, launch))
+}
+
 /// Restart Codex after an explicit renderer confirmation so it reloads the
 /// startup-only model catalog. Reuses Codex App Manager's install detection.
 #[tauri::command]
-pub async fn restart_codex_for_model_catalog(confirm: bool) -> Result<CodexLaunchResult, String> {
+pub async fn restart_codex_for_model_catalog(
+    app: AppHandle,
+    confirm: bool,
+    launch_id: Option<String>,
+) -> Result<CodexLaunchResult, String> {
     require_confirmation(confirm, "重启 Codex 以刷新模型列表")?;
     require_windows()?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -2095,12 +2126,14 @@ pub async fn restart_codex_for_model_catalog(confirm: bool) -> Result<CodexLaunc
         let was_running = codex_is_running(installed)?;
         close_codex_for_restart(installed)?;
         let launch = launch_for_command(&target, "")?;
-        let running = wait_for_codex_running(installed)?;
-        if !running {
-            return Err("Codex 重启后未保持运行，请在“Codex 管理”中运行诊断".to_string());
-        }
-        let model_unlock = renderer_unlock_status(installed);
-        Ok(launch_result(was_running, running, model_unlock, launch))
+        finish_command_launch(
+            &app,
+            launch_id.as_deref(),
+            installed,
+            was_running,
+            launch,
+            "Codex 重启后未保持运行，请在“Codex 管理”中运行诊断",
+        )
     })
     .await
     .map_err(|e| format!("Codex 重启任务中断: {e}"))?
@@ -2199,6 +2232,8 @@ pub const OPEN_CODEX_RESTART_CONFIRMATION_REQUIRED_PREFIX: &str = "CONFIRM_RESTA
 /// (possibly stale) polled process status must not substitute for it.
 #[tauri::command]
 pub async fn open_codex_runtime(
+    app: AppHandle,
+    launch_id: Option<String>,
     restart_if_running: Option<bool>,
     confirm_restart: Option<bool>,
 ) -> Result<CodexLaunchResult, String> {
@@ -2227,12 +2262,14 @@ pub async fn open_codex_runtime(
         // previous target was either absent or confirmed closed, so accepting
         // it could hide a failed replacement.
         let launch = launch_for_command(&target, "无法启动 Codex：")?;
-        let running = wait_for_codex_running(installed)?;
-        if !running {
-            return Err("Codex 启动后未保持运行，请在“Codex 管理”中运行诊断".to_string());
-        }
-        let model_unlock = renderer_unlock_status(installed);
-        Ok(launch_result(was_running, running, model_unlock, launch))
+        finish_command_launch(
+            &app,
+            launch_id.as_deref(),
+            installed,
+            was_running,
+            launch,
+            "Codex 启动后未保持运行，请在“Codex 管理”中运行诊断",
+        )
     })
     .await
     .map_err(|error| format!("Codex 启动任务中断: {error}"))?
@@ -4729,6 +4766,21 @@ mod tests {
                 (5_000, MainWindow),
                 (7_000, MainWindow)
             ]),
+            None
+        );
+    }
+
+    #[test]
+    fn window_ready_progress_requires_a_confirmed_window_and_a_request_id() {
+        use super::{ready_window_id, StartupProbe::*, StartupVerdict};
+        let ready = run_tracker(&[(0, Running), (1_000, MainWindow), (4_000, MainWindow)]).unwrap();
+        assert_eq!(ready_window_id(&ready, Some("launch-1")), Some("launch-1"));
+        assert_eq!(ready_window_id(&ready, None), None);
+        assert_eq!(ready_window_id(&ready, Some("")), None);
+        let failed = run_tracker(&[(0, MainWindow), (500, Dialog)]).unwrap();
+        assert_eq!(ready_window_id(&failed, Some("launch-2")), None);
+        assert_eq!(
+            ready_window_id(&StartupVerdict::Slow, Some("launch-3")),
             None
         );
     }

@@ -20,6 +20,9 @@ import {
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useContext } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { invalidateProviderRouting } from "@/lib/query/providerRouting";
 import { providerPresets } from "@/config/claudeProviderPresets";
 import { geminiProviderPresets } from "@/config/geminiProviderPresets";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -45,6 +48,10 @@ import { providersApi } from "@/lib/api/providers";
 import { vscodeApi } from "@/lib/api/vscode";
 import { copyText } from "@/lib/clipboard";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import {
+  isOfficialLine,
+  providerNeedsRouting,
+} from "@/utils/providerCapabilities";
 import { ClaudeAccountsCard } from "@/components/claude-accounts/ClaudeAccountsCard";
 import { LocalLoginNotice } from "@/components/claude-accounts/LocalLoginNotice";
 import { ClaudeBindingsCard } from "@/components/claude-accounts/ClaudeBindingsCard";
@@ -257,6 +264,7 @@ function KnownToolView({
   onSectionChange,
 }: ToolViewProps) {
   const tool = TOOL_META[toolId];
+  const queryClient = useContext(QueryClientContext);
   const [designPreview] = useState(isToolDesignPreview);
   const sections = TOOL_SECTIONS[toolId];
   const defaultSection = tool.appId === "pi" ? "routes" : "lines";
@@ -282,7 +290,10 @@ function KnownToolView({
   };
   const [statusRefresh, setStatusRefresh] = useState(0);
   const [desktopSupported, setDesktopSupported] = useState(false);
-  const canMutate = tool.appId !== "claude-desktop" || desktopSupported;
+  const desktop = tool.appId === "claude-desktop";
+  const [desktopToolbar, setDesktopToolbar] = useState<HTMLDivElement | null>(
+    null,
+  );
   const [removing, setRemoving] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState<Provider | "new" | null>(null);
@@ -297,6 +308,8 @@ function KnownToolView({
   const [currentId, setCurrentId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const canMutate =
+    !desktop || (desktopSupported && !loading && !error && !designPreview);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -473,58 +486,80 @@ function KnownToolView({
     void scan();
   };
 
-  const officialPreset =
-    tool.appId === "claude"
-      ? providerPresets.find((preset) => preset.isOfficial)
-      : tool.appId === "gemini"
-        ? geminiProviderPresets.find((preset) => preset.category === "official")
-        : tool.appId === "claude-desktop"
-          ? {
-              name: "Claude Desktop Official",
-              settingsConfig: {},
-              websiteUrl: "https://claude.ai/download",
-            }
-          : tool.appId === "grokbuild"
-            ? {
-                name: "Grok Official",
-                settingsConfig: { auth: {}, config: "" },
-                websiteUrl: "https://x.ai/grok",
-              }
-            : undefined;
   const hasOfficialGuide = tool.appId === "claude" || tool.appId === "gemini";
-  // Built-in entry is visible even in older databases. Only an explicit switch
-  // persists it; rendering this page never writes credentials or live config.
-  let officialId = tool.appId + "-official";
-  for (let suffix = 1; providers.some((p) => p.id === officialId); suffix++) {
-    officialId = tool.appId + "-official-" + suffix;
-  }
-  const officialProvider: Provider | undefined =
-    providers.find((provider) => provider.category === "official") ??
-    (officialPreset
-      ? {
-          id: officialId,
-          name: officialPreset.name,
-          category: "official",
-          settingsConfig: officialPreset.settingsConfig,
-          websiteUrl: officialPreset.websiteUrl,
-        }
-      : undefined);
-  const hasBuiltInEntry =
-    Boolean(officialProvider) &&
-    !providers.some((p) => p.id === officialProvider?.id);
-  const visibleProviders =
-    officialProvider && hasBuiltInEntry
-      ? [officialProvider, ...providers]
-      : providers;
+  const isOfficial = (line: Provider) => isOfficialLine(tool.appId, line);
+  // Keep the virtual entry stable across modal state and status updates: the
+  // shared table invalidates in-flight measurements on provider changes.
+  const {
+    officialPreset,
+    officialProvider,
+    hasBuiltInEntry,
+    visibleProviders,
+  } = useMemo(() => {
+    const officialPreset =
+      tool.appId === "claude"
+        ? providerPresets.find((preset) => preset.isOfficial)
+        : tool.appId === "gemini"
+          ? geminiProviderPresets.find(
+              (preset) => preset.category === "official",
+            )
+          : tool.appId === "claude-desktop"
+            ? {
+                name: "Claude Desktop Official",
+                settingsConfig: {},
+                websiteUrl: "https://claude.ai/download",
+              }
+            : tool.appId === "grokbuild"
+              ? {
+                  name: "Grok Official",
+                  settingsConfig: { auth: {}, config: "" },
+                  websiteUrl: "https://x.ai/grok",
+                }
+              : undefined;
+
+    // Built-in entry is visible even in older databases. Only an explicit switch
+    // persists it; rendering this page never writes credentials or live config.
+    let officialId = tool.appId + "-official";
+    for (let suffix = 1; providers.some((p) => p.id === officialId); suffix++) {
+      officialId = tool.appId + "-official-" + suffix;
+    }
+    const officialProvider: Provider | undefined =
+      providers.find((line) => isOfficialLine(tool.appId, line)) ??
+      (officialPreset
+        ? {
+            id: officialId,
+            name: officialPreset.name,
+            category: "official",
+            settingsConfig: officialPreset.settingsConfig,
+            websiteUrl: officialPreset.websiteUrl,
+          }
+        : undefined);
+    const hasBuiltInEntry =
+      Boolean(officialProvider) &&
+      !providers.some((p) => p.id === officialProvider?.id);
+    const visibleProviders =
+      officialProvider && hasBuiltInEntry
+        ? [officialProvider, ...providers]
+        : providers;
+
+    return {
+      officialPreset,
+      officialProvider,
+      hasBuiltInEntry,
+      visibleProviders,
+    };
+  }, [providers, tool.appId]);
   const currentProvider = providers.find((p) => p.id === currentId);
   const activeSummary =
-    currentProvider && toolProviderSummary(tool.appId, currentProvider);
+    !desktop && currentProvider
+      ? toolProviderSummary(tool.appId, currentProvider)
+      : undefined;
   const activeHost = routeEndpointHost(activeSummary?.baseUrl);
   // A single-line tool imports its live config only while it has no saved
   // custom line (the backend skips it otherwise), so the offer would be a no-op.
   const importApplies =
     tool.category === "accumulate" ||
-    !providers.some((provider) => provider.category !== "official");
+    !providers.some((provider) => !isOfficial(provider));
 
   const importLocalConfig = async () => {
     const importConfig = liveConfigImporters[tool.appId];
@@ -598,14 +633,21 @@ function KnownToolView({
         await providersApi.addAndActivate(provider, tool.appId);
       }
       if (mutationRequest.current !== request) return;
-      toast.success("已切换至「" + provider.name + "」", {
+      invalidateProviderRouting(queryClient, tool.appId);
+      const action =
+        desktop && currentId === provider.id ? "已重新应用" : "已切换至";
+      toast.success(`${action}「${provider.name}」`, {
         description:
           tool.appId === "claude-desktop"
-            ? desktopRestarted
-              ? "本地会话已保留，Claude Desktop 已重新打开。"
-              : desktopWasRunning
-                ? "本地会话已保留，请手动打开 Claude Desktop。"
-                : "本地会话已保留，下次打开 Claude Desktop 即可使用。"
+            ? providerNeedsRouting(tool.appId, provider)
+              ? desktopRestarted
+                ? "Claude Desktop 已重新打开。模型映射需要保持 Chimera 运行。"
+                : "请打开 Claude Desktop，并保持 Chimera 运行以转发消息。"
+              : desktopRestarted
+                ? "本地会话已保留，Claude Desktop 已重新打开。"
+                : desktopWasRunning
+                  ? "本地会话已保留，请手动打开 Claude Desktop。"
+                  : "本地会话已保留，下次打开 Claude Desktop 即可使用。"
             : "已打开的 " + tool.name + " 需重新启动后使用新线路。",
       });
       await load();
@@ -709,6 +751,7 @@ function KnownToolView({
   };
 
   const busy = Boolean(busyId) || importing;
+  const reapplying = desktopSwitch?.id === currentId;
   const loginCommand =
     tool.appId === "claude" ? (
       <>
@@ -737,14 +780,17 @@ function KnownToolView({
   };
 
   return (
-    <div className="tool-view" data-kind={tool.category}>
+    <div className="tool-view" data-kind={tool.category} data-tool={tool.appId}>
       {editing && !isNativeToolAppId(tool.appId) && tool.appId !== "omp" && (
         <Suspense fallback={<p role="status">正在打开编辑器…</p>}>
           <ToolProviderEditor
             appId={tool.appId}
             provider={editing === "new" ? null : editing}
             onClose={() => setEditing(null)}
-            onSaved={() => void load()}
+            onSaved={() => {
+              invalidateProviderRouting(queryClient, tool.appId);
+              void load();
+            }}
             onDelete={
               editing !== "new" && native && canMutate
                 ? () => setRemoving(editing)
@@ -756,34 +802,58 @@ function KnownToolView({
           />
         </Suspense>
       )}
-      <header className="tool-header">
+      <header
+        className={
+          desktop && onLines
+            ? "tool-header provider-page-heading"
+            : "tool-header"
+        }
+      >
         <div className="tool-title">
           <h1>{sectionLabel}</h1>
-          <p>{subtitle[currentSection] ?? tool.name}</p>
+          <p>
+            {desktop && onLines ? (
+              <>
+                Claude Desktop 同一时间只走一条线路
+                {!loading && !error && ` · 共 ${visibleProviders.length} 条`}
+              </>
+            ) : (
+              (subtitle[currentSection] ?? tool.name)
+            )}
+          </p>
         </div>
         <div
-          className="tool-actions"
+          className={desktop ? "provider-page-heading-actions" : "tool-actions"}
           hidden={!onLines}
           role="group"
           aria-label={`${tool.name} 工具操作`}
         >
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={refresh}
-            disabled={refreshing || loading || importing}
-          >
-            <RefreshCw
-              size={14}
-              aria-hidden="true"
-              className={refreshing ? "animate-spin" : ""}
+          {desktop ? (
+            <div
+              className="provider-page-heading-tools"
+              ref={setDesktopToolbar}
             />
-            刷新线路
-          </button>
+          ) : (
+            <button
+              type="button"
+              className="tool-btn"
+              onClick={refresh}
+              disabled={refreshing || loading || importing}
+            >
+              <RefreshCw
+                size={14}
+                aria-hidden="true"
+                className={refreshing ? "animate-spin" : ""}
+              />
+              刷新线路
+            </button>
+          )}
           <button
             type="button"
-            className="tool-btn is-primary"
-            disabled={!canMutate || importing || designPreview}
+            className={desktop ? "provider-add" : "tool-btn is-primary"}
+            disabled={
+              !canMutate || importing || designPreview || (desktop && busy)
+            }
             onClick={() => editLine("new")}
           >
             <Plus size={15} aria-hidden="true" />
@@ -848,7 +918,7 @@ function KnownToolView({
             onOpen={() => selectSection("accounts")}
           />
         ) : null}
-        {tool.appId === "claude-desktop" ? (
+        {desktop && !loading && !error ? (
           <Suspense
             fallback={<p role="status">正在读取 Claude Desktop 状态…</p>}
           >
@@ -858,10 +928,24 @@ function KnownToolView({
               onChanged={load}
               onSupported={setDesktopSupported}
               hasOfficialProvider={Boolean(officialProvider)}
+              lines={{
+                providers: visibleProviders,
+                currentId,
+                toolbarContainer: desktopToolbar,
+                keyboardActive:
+                  onLines && !editing && !desktopSwitch && !removing,
+                readOnly: !canMutate || refreshing,
+                switchingId: deleting ? null : busyId,
+                deletingProviderId: deleting ? busyId : null,
+                refreshing,
+                onRefresh: refresh,
+                onImportingChange: setImporting,
+                onSwitch: changeProvider,
+                onEdit: (provider) => editLine(provider.id),
+                onDelete: setRemoving,
+              }}
               activeProviderIsOfficial={
-                currentProvider
-                  ? currentProvider.category === "official"
-                  : undefined
+                currentProvider ? isOfficial(currentProvider) : undefined
               }
             />
           </Suspense>
@@ -1062,6 +1146,7 @@ function KnownToolView({
 
         {!loading &&
           !error &&
+          !desktop &&
           tool.category === "switch" &&
           currentProvider &&
           activeSummary && (
@@ -1078,7 +1163,7 @@ function KnownToolView({
                   <div className="tool-station-eyebrow">
                     <span className="tool-active-flag">当前运行线路</span>
                     <span className="tool-station-kind">
-                      {currentProvider.category === "official"
+                      {isOfficial(currentProvider)
                         ? "官方入口"
                         : "第三方 · API 密钥"}
                     </span>
@@ -1111,7 +1196,7 @@ function KnownToolView({
                 {activeHost && <span>{activeHost}</span>}
                 <span>
                   {activeSummary.model ||
-                    (currentProvider.category === "official"
+                    (isOfficial(currentProvider)
                       ? "官方默认模型"
                       : "未指定默认模型")}
                 </span>
@@ -1120,7 +1205,7 @@ function KnownToolView({
               </p>
             </section>
           )}
-        {!loading && !error && visibleProviders.length > 0 && (
+        {!desktop && !loading && !error && visibleProviders.length > 0 && (
           <section
             className="tool-lines-card"
             aria-label={`${tool.name} 线路列表`}
@@ -1182,11 +1267,11 @@ function KnownToolView({
               {(() => {
                 const officialLines =
                   tool.category === "switch"
-                    ? visibleProviders.filter((p) => p.category === "official")
+                    ? visibleProviders.filter(isOfficial)
                     : [];
                 const customLines =
                   tool.category === "switch"
-                    ? visibleProviders.filter((p) => p.category !== "official")
+                    ? visibleProviders.filter((p) => !isOfficial(p))
                     : visibleProviders;
                 const groups =
                   tool.category === "switch" &&
@@ -1208,7 +1293,7 @@ function KnownToolView({
                   const endpoint = builtIn
                     ? "内置官方入口（未启用）"
                     : summary.baseUrl ||
-                      (provider.category === "official" ? "官方默认端点" : "—");
+                      (isOfficial(provider) ? "官方默认端点" : "—");
                   const model = summary.model || "—";
                   const protectedCurrent = Boolean(
                     deleteBlockedReason(provider),
@@ -1385,13 +1470,15 @@ function KnownToolView({
       <ConfirmDialog
         isOpen={desktopSwitch !== null}
         busy={busyId !== null}
-        title="切换线路并保留本地会话"
+        title={
+          reapplying ? "重新应用线路并保留本地会话" : "切换线路并保留本地会话"
+        }
         message={
-          "切换到「" +
+          (reapplying ? "重新应用「" : "切换到「") +
           (desktopSwitch?.name ?? "") +
           "」需要先关闭 Claude Desktop（包括托盘），保留本地会话后会自动重新打开。请先等正在进行的回复或任务结束，并处理好未发送的输入。"
         }
-        confirmText="关闭并切换"
+        confirmText={reapplying ? "关闭并重新应用" : "关闭并切换"}
         cancelText="取消"
         variant="info"
         onCancel={() => {

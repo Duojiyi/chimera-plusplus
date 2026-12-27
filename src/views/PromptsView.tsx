@@ -1397,6 +1397,7 @@ ${entry.prompt.description ?? ""}`
       {editor && (
         <Suspense fallback={<p role="status">正在加载编辑器…</p>}>
           <PromptFormModal
+            appId={targetApp}
             appName={target.name}
             filename={target.file}
             categories={categories}

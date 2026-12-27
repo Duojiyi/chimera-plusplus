@@ -77,10 +77,18 @@ pub async fn check_for_updates(handle: AppHandle) -> Result<bool, String> {
 #[tauri::command]
 pub async fn is_portable_mode() -> Result<bool, String> {
     let exe_path = std::env::current_exe().map_err(|e| format!("获取可执行路径失败: {e}"))?;
-    if let Some(dir) = exe_path.parent() {
-        Ok(dir.join("portable.ini").is_file())
-    } else {
-        Ok(false)
+    let dir = exe_path
+        .parent()
+        .ok_or_else(|| "无法识别应用目录".to_string())?;
+    portable_marker(&dir.join("portable.ini"))
+}
+
+// A missing marker means installer mode; a file-system error does not.
+fn portable_marker(path: &Path) -> Result<bool, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err("无法识别便携版标记，已暂停自动更新。请检查应用目录。".into()),
     }
 }
 
@@ -4180,6 +4188,16 @@ pub async fn set_window_theme(window: tauri::Window, theme: String) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_marker_distinguishes_missing_regular_and_invalid() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("portable.ini");
+        assert_eq!(super::portable_marker(&path), Ok(false));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(super::portable_marker(&path), Ok(true));
+        assert!(super::portable_marker(home.path()).is_err());
+    }
+
     #[test]
     fn windows_open_terminal_does_not_wait_for_the_console_to_close() {
         let body = include_str!("misc.rs")

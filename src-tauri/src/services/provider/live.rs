@@ -2015,6 +2015,42 @@ pub(crate) fn sync_current_provider_for_app_to_live(
     Ok(())
 }
 
+/// Restore/import is not an explicit switch. Do not publish a local URL
+/// without its listener, nor copy a mapped protocol into a native client.
+async fn ensure_live_route_ready(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+) -> Result<(), AppError> {
+    if matches!(app_type, AppType::ClaudeDesktop)
+        && crate::claude_desktop_config::provider_mode(provider)
+            != crate::provider::ClaudeDesktopMode::Direct
+    {
+        let local = crate::settings::get_current_provider(app_type);
+        if local.as_deref() != Some(provider.id.as_str()) || !state.proxy_service.is_running().await
+        {
+            return Err(AppError::Message(
+                "Claude Desktop 的映射线路需要本机路由，未更改桌面配置。请在本机重新应用该线路。"
+                    .into(),
+            ));
+        }
+    }
+    if super::provider_requires_automatic_routing(app_type, provider)
+        && !(state.proxy_service.is_running().await
+            && state
+                .proxy_service
+                .live_takeover_matches_current_proxy(app_type)
+                .await
+                .unwrap_or(false))
+    {
+        return Err(AppError::Message(format!(
+            "{} 的线路需要本机路由，未写入直连配置。请在本机重新应用该线路。",
+            app_type.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn sync_current_provider_for_app_respecting_takeover(
     state: &AppState,
     app_type: &AppType,
@@ -2024,15 +2060,16 @@ fn sync_current_provider_for_app_respecting_takeover(
         None => return Ok(()),
     };
 
-    let providers = state.db.get_all_providers(app_type.as_str())?;
-    let Some(provider) = providers.get(&current_id) else {
-        return Ok(());
-    };
+    let current = state
+        .db
+        .get_provider_by_id(&current_id, app_type.as_str())?
+        .ok_or_else(|| AppError::Config("当前线路已变更，请重新读取后再同步。".into()))?;
+    let provider = &current;
 
-    let has_live_backup = futures::executor::block_on(state.db.get_live_backup(app_type.as_str()))
-        .ok()
-        .flatten()
-        .is_some();
+    // Keep the synchronous writers outside the executor: some of them
+    // resolve the listener address via their own synchronous bridge.
+    futures::executor::block_on(ensure_live_route_ready(state, app_type, provider))?;
+    let has_takeover_state = state.db.has_takeover_state(app_type.as_str())?;
     let live_taken_over = state
         .proxy_service
         .detect_takeover_in_live_config_for_app(app_type);
@@ -2040,7 +2077,7 @@ fn sync_current_provider_for_app_respecting_takeover(
     // `enabled` is set only after takeover writes complete. During that
     // activation window, backup/live placeholders are the authoritative signal
     // that normal provider sync must not rewrite the managed live file.
-    if has_live_backup || live_taken_over {
+    if has_takeover_state || live_taken_over {
         if matches!(app_type, AppType::ClaudeDesktop) {
             write_live_with_common_config(state.db.as_ref(), app_type, provider)?;
         } else {
@@ -2082,27 +2119,46 @@ pub fn sync_current_to_live_except(
         .visible_apps
         .unwrap_or_default();
     let apps: Vec<AppType> = AppType::all()
-        .filter(|app| crate::product_policy::is_tool_enabled(app, &visible_apps))
+        .filter(|app| {
+            skip != Some(app) && crate::product_policy::is_tool_enabled(app, &visible_apps)
+        })
         .collect();
+    sync_selected_apps(state, &apps)
+}
 
+/// Confirmation is not another import. Do not touch another tool’s config,
+/// MCP servers or skills, even if the user has enabled that tool since then.
+pub(crate) fn sync_reviewed_codex_to_live(state: &AppState) -> Result<(), AppError> {
+    let visible = crate::settings::get_settings()
+        .visible_apps
+        .unwrap_or_default();
+    if !crate::product_policy::is_tool_enabled(&AppType::Codex, &visible) {
+        return Err(AppError::Config(
+            "请先在工具管理中显示 Codex，再确认同步。".into(),
+        ));
+    }
+    sync_selected_apps(state, &[AppType::Codex])
+}
+
+fn sync_selected_apps(state: &AppState, apps: &[AppType]) -> Result<(), AppError> {
     let mut failures = Vec::new();
-    for app_type in &apps {
-        if skip == Some(app_type) {
-            continue;
-        }
+    for app_type in apps {
         let will_write = if app_type.is_additive_mode() {
             state
                 .db
                 .get_all_providers(app_type.as_str())
                 .map(|p| !p.is_empty())
-                .unwrap_or(false)
         } else {
             crate::settings::get_effective_current_provider(&state.db, app_type)
                 .map(|p| p.is_some())
-                .unwrap_or(false)
         };
-        if !will_write {
-            continue;
+        match will_write {
+            Err(error) => {
+                failures.push(format!("{app_type:?} provider: {error}"));
+                continue;
+            }
+            Ok(false) => continue,
+            Ok(true) => {}
         }
 
         // First-switch protection: the first write of a tool's live config
@@ -2121,12 +2177,12 @@ pub fn sync_current_to_live_except(
     }
     // Best effort must still report partial failure after attempting every
     // projection. Otherwise restore/import callers incorrectly report success.
-    for app_type in &apps {
+    for app_type in apps {
         if let Err(error) = McpService::sync_enabled_for_app(state, app_type) {
             failures.push(format!("{app_type:?} MCP: {error}"));
         }
     }
-    for app_type in &apps {
+    for app_type in apps {
         if let Err(error) = crate::services::skill::SkillService::sync_to_app(&state.db, app_type) {
             failures.push(format!("{app_type:?} Skill: {error}"));
         }

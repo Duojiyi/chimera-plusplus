@@ -439,6 +439,8 @@ export const StationSignboard: React.FC<StationSignboardProps> = ({
             <span
               role="listitem"
               className="station-foot-item station-foot-runtime"
+              aria-live="polite"
+              aria-atomic="true"
               title={runtimeHint}
             >
               {sample?.runtimeLabel ?? runtimeLabel}

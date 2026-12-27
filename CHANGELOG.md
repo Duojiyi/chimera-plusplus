@@ -10,6 +10,30 @@ numbers belong to a separate upstream line.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.13] - 2026-12-27
+
+### Fixed
+
+- 保存线路后点「立即重启」，确认弹窗随即关闭。Codex 主窗口就绪后单独显示「正在检查模型列表」，后续状态刷新不再阻塞按钮。重启期间再次保存的配置仍会提示重新加载。
+- 区分「仅保存」和「保存并切换」。手动切换会暂停自动故障转移，切换失败回滚；修复自动模式队列清空、保存参数意外改开关、共用监听被提前释放等问题。
+- Codex 自动转入不支持原模型的备用线路时，先选择该线路的默认模型，再选择协议。保留备用线路已支持的模型。Grok Build 本机接口与上游协议分别保存。
+- 恢复备份时不再直接写入缺少本机监听的临时配置。导入的 Codex 配置按批次审核，未完成时可从「备份与恢复」重新审核。切换工具目录后独立保存首次写入备份。
+- 用量视图切换工具时清空旧统计和导出内容。会话复制使用实际文件路径；Hermes 删除核对会话与来源，遇到重复来源保留原数据。
+- 修复绿色版后台预下载、MCode 原生名称显示和提示词大小校验不一致的问题。
+- 修复 OpenCode 的 OMO 表单在输入自定义键名后切到模型就丢行的问题。折叠区不再截获键盘焦点；重命名拒绝覆盖内置或已有项，不影响其他行的模型变体。
+- Claude Desktop 现在区分默认官方模式、Chimera 中已选的线路和第三方配置异常。官方入口用于返回内置登录，不表示已登录。保存新线路不会自动接管客户端，当前线路可直接「重新应用」。
+- 修复第三方线路重启后无法发消息的两类问题：直连写入时避免重复拼接 `/v1`；模型映射先启动本地路由，再写入实际端口，Chimera 重启后按本机配置恢复。兼容 Claude 封存的密钥，切换失败时回滚，不覆盖用户的 Cowork 策略。
+- 映射模式下粘贴与协议匹配的完整 Messages、Chat Completions 或 Responses 地址时，不再重复拼接端点。重新应用会保留配置库的条目位置和自定义字段，遇到结构异常时停止写入。
+- 切换直连和映射时分别保留草稿，不带入旧的完整 URL 标志。原生 Messages 线路可明确选择 Bearer 或经本地路由发送的 `x-api-key`，获取模型使用相应的认证方式。Windows 本地开发使用 IPv4 回环；系统禁止 IPv6 回连时，明确提示而不写入失效线路。
+- Codex 在会话中途调整推理强度时，第三方 Responses、Chat 与 Anthropic 转换采用最后一次有效设置。转回原生 Responses 时不再把没有有效载荷的本地生成推理 ID 当作服务端数据。
+- Gemini 原生请求兼容 AI Studio 的 OpenAI 形式地址。补记 HTTP 成功但流内报错、只返回思考就意外结束的请求，不改写流内容或重复统计已记账用量。
+
+### Changed
+
+- Claude Desktop 和 Codex 共用线路表格。首屏保留当前模式、筛选、测速、添加与切换，安装和路径收进「客户端与诊断」。区分「默认」与「已选」，只有需要映射时才在首屏显示本地路由。地址超过 32 个时按批测速，单批失败不清空其他结果。
+- 对齐 Claude Desktop Opus / Sonnet 5.6 目录、Kimi For Coding 标准预设的 1M 上下文和 OpenCode Go 新地址。补齐 Kimi、Muse、混元和豆包的标准估价及别名，不覆盖本机自定价格。
+- [上游版本与取舍](docs/upstream/review-2026-12-27.md) · [Claude Desktop 使用与排查](docs/user-manual/zh/2-providers/2.6-claude-desktop.md)
+
 ## [2.9.12] - 2026-12-23
 
 ### Added

@@ -11,6 +11,7 @@ interface EndpointFieldProps {
   onChange: (value: string) => void;
   placeholder: string;
   hint?: string;
+  error?: string;
   fullUrlHint?: string;
   showManageButton?: boolean;
   onManageClick?: () => void;
@@ -36,6 +37,7 @@ export function EndpointField({
   onChange,
   placeholder,
   hint,
+  error,
   fullUrlHint,
   showManageButton = true,
   onManageClick,
@@ -51,7 +53,7 @@ export function EndpointField({
   const defaultManageLabel = t("providerForm.manageAndTest", {
     defaultValue: "管理和测速",
   });
-  const effectiveHint =
+  const defaultHint =
     showFullUrlToggle && isFullUrl
       ? fullUrlHint ||
         t("providerForm.fullUrlHint", {
@@ -62,6 +64,7 @@ export function EndpointField({
         (showFullUrlToggle
           ? "填写基础地址（例如 https://api.chimerahub.org/v1）。仅在服务商提供包含 /responses 等请求路径的完整地址时开启完整 URL。"
           : undefined);
+  const effectiveHint = error || defaultHint;
   const hasFullUrlToggle = showFullUrlToggle && Boolean(onFullUrlChange);
   const hasManage = showManageButton && Boolean(onManageClick);
 
@@ -107,6 +110,7 @@ export function EndpointField({
         value={value}
         onValueChange={onChange}
         placeholder={placeholder}
+        aria-invalid={error ? true : undefined}
         aria-describedby={effectiveHint ? `${id}-hint` : undefined}
         autoComplete="off"
         spellCheck={false}
@@ -114,7 +118,8 @@ export function EndpointField({
       {effectiveHint ? (
         <small
           id={`${id}-hint`}
-          className={isFullUrl ? "is-warning" : undefined}
+          className={error ? "is-error" : isFullUrl ? "is-warning" : undefined}
+          aria-live="polite"
         >
           {effectiveHint.replace(/^💡\s*/, "")}
         </small>

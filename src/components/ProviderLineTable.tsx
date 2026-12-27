@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Gauge,
@@ -9,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { openDialogCount } from "@/hooks/useDialogFocus";
 import type { Provider } from "@/types";
@@ -39,11 +47,11 @@ const PROTOCOL_LABELS: Record<string, string> = {
   gemini_native: "Gemini",
 };
 
-// Official lines talk to the ChatGPT backend through Codex itself.
-const DIRECT: CodexRouting = { routed: false, reasons: [] };
-
 /** Matches the latency readout used on the station signboard. */
 const SLOW_LATENCY_MS = 1000;
+// Match MAX_SPEEDTEST_URLS in services/speedtest.rs. The backend limits
+// concurrency within one batch, so do not launch batches in parallel.
+const LATENCY_BATCH_SIZE = 32;
 
 const lineConfig = (provider: Provider) =>
   String(provider.settingsConfig?.config ?? "");
@@ -101,25 +109,7 @@ export function ProviderLineLoading() {
   );
 }
 
-export function ProviderLineTable({
-  readOnly = false,
-  designSamples,
-  toolbarContainer,
-  onManage,
-  managerTriggerRef,
-  providers,
-  currentId,
-  currentConnection,
-  switchingId,
-  deletingProviderId,
-  labels,
-  testAllRequested = false,
-  onTestAllHandled,
-  onSwitch,
-  onEdit,
-  onPreviewDraft,
-  onDelete,
-}: {
+export interface LineGridProps {
   readOnly?: boolean;
   designSamples?: readonly CanonicalLine[];
   toolbarContainer?: HTMLDivElement | null;
@@ -131,7 +121,6 @@ export function ProviderLineTable({
   currentConnection?: ConnectionState;
   switchingId: string | null;
   deletingProviderId: string | null;
-  labels: Map<string, { name: string; source: string; official: boolean }>;
   /** Set by the command palette; the table runs one bulk test and clears it. */
   testAllRequested?: boolean;
   onTestAllHandled?: () => void;
@@ -140,6 +129,77 @@ export function ProviderLineTable({
   /** Opens a sample draft in the browser preview; never used for a real row. */
   onPreviewDraft?: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
+}
+
+/** Data prepared by the tool that owns the configuration. Only endpoint is
+ * sent to the latency check. Never fall back to another tool's extractor. */
+export interface ProviderLineDisplay {
+  name: string;
+  source: string;
+  official: boolean;
+  endpoint?: string;
+  model: string;
+  protocol: string;
+  routed: boolean;
+  searchText: string;
+  icon?: ReactNode;
+}
+
+export function ProviderLineTable({
+  labels,
+  ...props
+}: LineGridProps & {
+  labels: Map<string, { name: string; source: string; official: boolean }>;
+}) {
+  const { providers } = props;
+  const rows = useMemo(() => {
+    const result = new Map<string, ProviderLineDisplay>();
+    for (const p of providers) {
+      const label = labels.get(p.id);
+      if (!label) continue;
+      const config = lineConfig(p);
+      const endpoint = extractCodexBaseUrl(config);
+      const model = extractCodexModelName(config);
+      result.set(p.id, {
+        ...label,
+        endpoint: endpoint || undefined,
+        model: model || (label.official ? "Codex 默认" : "未设置"),
+        searchText: `${label.name} ${p.name} ${endpoint} ${model}`,
+        protocol: protocolLabel(p, label.official),
+        routed: !label.official && codexProviderRouting(p).routed,
+      });
+    }
+    return result;
+  }, [providers, labels]);
+  return <ProviderLineGrid {...props} rows={rows} />;
+}
+
+export function ProviderLineGrid({
+  readOnly = false,
+  designSamples,
+  toolbarContainer,
+  onManage,
+  managerTriggerRef,
+  providers,
+  currentId,
+  currentConnection,
+  switchingId,
+  deletingProviderId,
+  rows,
+  desktop,
+  testAllRequested = false,
+  onTestAllHandled,
+  onSwitch,
+  onEdit,
+  onPreviewDraft,
+  onDelete,
+}: LineGridProps & {
+  rows: ReadonlyMap<string, ProviderLineDisplay>;
+  desktop?: {
+    actions: ReactNode;
+    defaultOfficial: boolean;
+    keyboardActive: boolean;
+  };
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Record<string, EndpointLatencyResult>>(
@@ -148,16 +208,6 @@ export function ProviderLineTable({
   const [testing, setTesting] = useState(false);
   const generation = useRef(0);
   const search = useRef<HTMLInputElement>(null);
-  const routing = useMemo(
-    () =>
-      new Map(
-        providers.map((provider) => [
-          provider.id,
-          codexProviderRouting(provider),
-        ]),
-      ),
-    [providers],
-  );
   useEffect(() => {
     generation.current++;
     setTesting(false);
@@ -167,40 +217,53 @@ export function ProviderLineTable({
     };
   }, [providers]);
   useEffect(() => {
+    if (desktop?.keyboardActive === false) return;
     const handler = (event: KeyboardEvent) => {
-      if (openDialogCount() > 0 || event.defaultPrevented) return;
+      if (
+        openDialogCount() > 0 ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.shiftKey
+      )
+        return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         search.current?.focus();
+        search.current?.select();
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, []);
+  }, [desktop?.keyboardActive]);
   const endpoints = providers
-    .map((p) => extractCodexBaseUrl(lineConfig(p)))
+    .map((p) => rows.get(p.id)?.endpoint)
     .filter((url): url is string => Boolean(url));
   const testAll = async () => {
     if (readOnly || testing || !endpoints.length) return;
     const token = ++generation.current;
+    const targets = [...new Set(endpoints)];
     setTesting(true);
+    setResults({});
     try {
-      const measured = await vscodeApi.testApiEndpoints(
-        [...new Set(endpoints)],
-        { timeoutSecs: 12 },
-      );
-      if (generation.current === token)
-        setResults(Object.fromEntries(measured.map((r) => [r.url, r])));
-    } catch (error) {
-      if (generation.current === token)
-        setResults(
-          Object.fromEntries(
-            endpoints.map((url) => [
-              url,
-              { url, latency: null, error: String(error) },
-            ]),
-          ),
-        );
+      for (let i = 0; i < targets.length; i += LATENCY_BATCH_SIZE) {
+        const batch = targets.slice(i, i + LATENCY_BATCH_SIZE);
+        let measured: EndpointLatencyResult[];
+        try {
+          measured = await vscodeApi.testApiEndpoints(batch, {
+            timeoutSecs: 12,
+          });
+        } catch (error) {
+          measured = batch.map((url) => ({
+            url,
+            latency: null,
+            error: String(error),
+          }));
+        }
+        if (generation.current !== token) return;
+        const next = Object.fromEntries(measured.map((r) => [r.url, r]));
+        setResults((previous) => ({ ...previous, ...next }));
+      }
     } finally {
       if (generation.current === token) setTesting(false);
     }
@@ -215,13 +278,9 @@ export function ProviderLineTable({
       requestRunning.current = false;
     });
   }, [testAllRequested]);
-  const current = providers.find((p) => p.id === currentId);
-  const currentEndpoint = current
-    ? extractCodexBaseUrl(lineConfig(current))
-    : undefined;
+  const currentEndpoint = rows.get(currentId)?.endpoint;
   const readingFor = (endpoint: string | undefined): Reading => {
     if (!endpoint) return { kind: "none" };
-    if (testing) return { kind: "checking" };
     const result = results[endpoint];
     if (result) {
       if (result.error) return { kind: "error", message: result.error };
@@ -229,6 +288,7 @@ export function ProviderLineTable({
         ? { kind: "ok", latencyMs: result.latency }
         : { kind: "none" };
     }
+    if (testing) return { kind: "checking" };
     // Latency belongs to the address: rows sharing the current line's address
     // show the signboard's measurement as well.
     if (endpoint !== currentEndpoint || !currentConnection)
@@ -243,31 +303,59 @@ export function ProviderLineTable({
       return { kind: "ok", latencyMs: currentConnection.latencyMs };
     return { kind: "none" };
   };
-  const filtered = providers.filter((p) => {
-    const label = labels.get(p.id);
-    const config = lineConfig(p);
-    return `${label?.name} ${p.name} ${extractCodexBaseUrl(config)} ${extractCodexModelName(config)}`
-      .toLowerCase()
-      .includes(query.trim().toLowerCase());
-  });
+  const term = query.trim().toLowerCase();
+  const filtered = providers.filter((p) =>
+    rows.get(p.id)?.searchText.toLowerCase().includes(term),
+  );
+  const clearFilter = () => {
+    setQuery("");
+    search.current?.focus();
+  };
   const toolbar = (
     <div className="provider-table-tools">
-      <label className="provider-table-search">
+      <div className="provider-table-search">
         <Search size={14} aria-hidden="true" />
         <input
           ref={search}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !e.nativeEvent.isComposing && query) {
+              e.preventDefault();
+              e.stopPropagation();
+              clearFilter();
+            }
+          }}
+          autoComplete="off"
+          spellCheck={false}
           placeholder="筛选线路"
           aria-label="筛选线路"
         />
-        <kbd>Ctrl F</kbd>
-      </label>
+        {query ? (
+          <button
+            type="button"
+            className="provider-search-clear"
+            aria-label="清空筛选框"
+            title="清空筛选 (Esc)"
+            onClick={clearFilter}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        ) : (
+          <kbd>Ctrl F</kbd>
+        )}
+      </div>
       <button
         type="button"
         onClick={() => void testAll()}
         disabled={readOnly || testing || !endpoints.length}
-        title={endpoints.length ? undefined : "没有填写请求地址的线路可测速"}
+        title={
+          !endpoints.length
+            ? "没有填写请求地址的线路可测速"
+            : desktop
+              ? "只测服务地址响应时间，不验证密钥或模型"
+              : undefined
+        }
       >
         {testing ? (
           <RefreshCw size={14} className="spin" aria-hidden="true" />
@@ -282,27 +370,44 @@ export function ProviderLineTable({
   return (
     <>
       {toolbarContainer ? createPortal(toolbar, toolbarContainer) : toolbar}
-      {/* 卡头（设计稿 L01）：「全部线路 n」+ 右侧「管理线路 →」。
-          管理入口只有这一处，筛选为空时也不消失。 */}
-      <section className="provider-table-card" aria-label="全部线路">
+      {/* Keep the tool's management actions visible even when a filter has no matches. */}
+      <section
+        className="provider-table-card"
+        aria-label={desktop ? "Claude Desktop 线路列表" : "全部线路"}
+      >
         <div className="provider-table-cardhead">
-          <span className="provider-table-cardtitle">
-            全部线路<span>{providers.length}</span>
+          <span
+            className="provider-table-cardtitle"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {term ? "筛选结果" : "全部线路"}
+            <span>
+              {term
+                ? `${filtered.length} / ${providers.length}`
+                : providers.length}
+            </span>
           </span>
-          {(onManage || readOnly) && (
-            <button
-              type="button"
-              ref={managerTriggerRef}
-              onClick={readOnly ? undefined : onManage}
-              disabled={readOnly}
-              className="provider-group-manage"
-              aria-label="管理线路"
-            >
-              管理线路 <span aria-hidden="true">→</span>
-            </button>
-          )}
+          {desktop
+            ? desktop.actions
+            : (onManage || readOnly) && (
+                <button
+                  type="button"
+                  ref={managerTriggerRef}
+                  onClick={readOnly ? undefined : onManage}
+                  disabled={readOnly}
+                  className="provider-group-manage"
+                  aria-label="管理线路"
+                >
+                  管理线路 <span aria-hidden="true">→</span>
+                </button>
+              )}
         </div>
-        <div className="provider-table" role="table" aria-label="线路切换">
+        <div
+          className="provider-table"
+          role="table"
+          aria-label={desktop ? "Claude Desktop 线路" : "线路切换"}
+        >
           <div className="provider-table-row provider-table-head" role="row">
             <span role="columnheader" aria-label="状态" />
             <span role="columnheader" aria-label="线路色" />
@@ -317,7 +422,7 @@ export function ProviderLineTable({
           </div>
           {[true, false].map((official) => {
             const group = filtered.filter(
-              (p) => labels.get(p.id)?.official === official,
+              (p) => rows.get(p.id)?.official === official,
             );
             if (!group.length) return null;
             return (
@@ -328,12 +433,16 @@ export function ProviderLineTable({
                     aria-colspan={6}
                     className="provider-table-group"
                   >
-                    {official ? "官方账号" : "第三方线路"}
+                    {official
+                      ? desktop
+                        ? "官方入口"
+                        : "官方账号"
+                      : "第三方线路"}
                     <span>{group.length}</span>
                   </div>
                 </div>
                 {group.map((p) => {
-                  const label = labels.get(p.id)!;
+                  const label = rows.get(p.id)!;
                   const sample = readOnly
                     ? designSamples?.find((line) => line.id === p.id)
                     : undefined;
@@ -344,23 +453,17 @@ export function ProviderLineTable({
                       ? onPreviewDraft
                       : undefined
                     : onEdit;
-                  const config = lineConfig(p);
-                  const endpoint = extractCodexBaseUrl(config);
+                  const { endpoint, model, routed } = label;
                   const reading = readingFor(endpoint);
                   const active = p.id === currentId;
-                  const protocol =
-                    sample?.protocol ?? protocolLabel(p, official);
-                  const route = official
-                    ? DIRECT
-                    : (routing.get(p.id) ?? DIRECT);
-                  const model =
-                    extractCodexModelName(config) ||
-                    (official ? "Codex 默认" : "未设置");
+                  const isDefault = desktop?.defaultOfficial && official;
+                  const protocol = sample?.protocol ?? label.protocol;
                   const busy = Boolean(switchingId || deletingProviderId);
                   return (
                     <div
                       className={`provider-table-row${active ? " is-current" : ""}${official ? " is-official" : ""}`}
                       role="row"
+                      aria-current={active ? "true" : undefined}
                       key={p.id}
                     >
                       <span role="cell" className="provider-row-indicator" />
@@ -376,23 +479,32 @@ export function ProviderLineTable({
                           } as React.CSSProperties
                         }
                       >
-                        <span aria-hidden="true" data-route-monogram="">
-                          <span aria-hidden="true">
-                            {Array.from(p.name.trim() || "线")[0]}
+                        {label.icon ?? (
+                          <span aria-hidden="true" data-route-monogram="">
+                            <span aria-hidden="true">
+                              {Array.from(p.name.trim() || "线")[0]}
+                            </span>
                           </span>
-                        </span>
+                        )}
                       </span>
                       <span role="cell">
                         <button
                           type="button"
                           className="provider-row-name"
-                          aria-label={`${label.name}，${label.source}${active ? "，当前线路" : ""}`}
+                          aria-label={`${label.name}，${label.source}${active ? (desktop ? "，已选线路" : "，当前线路") : ""}`}
                           // Reading a name is not a request to switch: it opens
                           // the line for editing. Switching is the row's own button.
                           onClick={() => editLine?.(p)}
                           disabled={!editLine || busy || official}
                         >
-                          <b title={label.name}>{label.name}</b>
+                          {desktop && active ? (
+                            <span className="provider-selected-name">
+                              <b title={label.name}>{label.name}</b>
+                              <span>已选</span>
+                            </span>
+                          ) : (
+                            <b title={label.name}>{label.name}</b>
+                          )}
                           <small
                             className={
                               sample?.expired
@@ -403,17 +515,22 @@ export function ProviderLineTable({
                                     ? "is-account"
                                     : undefined
                             }
-                            title={`${official ? "ChatGPT 登录" : "API 密钥"} · ${protocol}`}
+                            title={
+                              desktop
+                                ? label.source
+                                : `${official ? "ChatGPT 登录" : "API 密钥"} · ${protocol}`
+                            }
                           >
-                            {sample?.sub ??
-                              (endpoint?.replace(/^https?:\/\//, "") ||
-                                label.source)}
-                            {route.routed && !official ? (
+                            {desktop
+                              ? label.source
+                              : (sample?.sub ??
+                                (endpoint?.replace(/^https?:\/\//, "") ||
+                                  label.source))}
+                            {!official && (routed || desktop) && (
                               <span className="provider-route-inline">
-                                {" "}
-                                · 本地路由
+                                {routed ? " · 本地路由" : " · 直连"}
                               </span>
-                            ) : null}
+                            )}
                           </small>
                         </button>
                       </span>
@@ -423,7 +540,7 @@ export function ProviderLineTable({
                         className="provider-row-model"
                       >
                         <code title={model}>{model}</code>
-                        <small title={protocol}>{protocol}</small>
+                        {protocol && <small title={protocol}>{protocol}</small>}
                       </span>
                       <span
                         role="cell"
@@ -477,21 +594,31 @@ export function ProviderLineTable({
                         )}
                       </span>
                       <span role="cell" className="provider-row-actions">
-                        {active ? (
-                          <span className="provider-current-tag">当前</span>
+                        {isDefault || (active && !desktop) ? (
+                          <span className="provider-current-tag">
+                            {isDefault ? "默认" : "当前"}
+                          </span>
                         ) : (
                           <button
                             type="button"
                             onClick={() => void onSwitch(p)}
                             disabled={readOnly || busy}
                             aria-label={
-                              sample?.expired
-                                ? `重新登录${label.name}`
-                                : `切换到${label.name}`
+                              desktop
+                                ? switchingId === p.id
+                                  ? "正在应用线路"
+                                  : undefined
+                                : sample?.expired
+                                  ? `重新登录${label.name}`
+                                  : `切换到${label.name}`
                             }
+                            aria-description={desktop ? label.name : undefined}
+                            aria-busy={switchingId === p.id || undefined}
                           >
                             {switchingId === p.id ? (
                               <LoaderCircle size={14} className="spin" />
+                            ) : active && desktop ? (
+                              "重新应用"
                             ) : sample?.expired ? (
                               "重新登录"
                             ) : (
@@ -537,7 +664,7 @@ export function ProviderLineTable({
           {!filtered.length && (
             <div className="provider-table-empty">
               <p>没有匹配的线路。</p>
-              <button type="button" onClick={() => setQuery("")}>
+              <button type="button" onClick={clearFilter}>
                 清除筛选
               </button>
             </div>

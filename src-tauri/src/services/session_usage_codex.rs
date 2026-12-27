@@ -793,9 +793,6 @@ struct CodexFileSyncResult {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexSyncReport {
     pub sync: SessionSyncResult,
-    /// Complete JSONL lines that were oversized, not UTF-8 or not JSON and
-    /// were skipped.
-    pub skipped_lines: u32,
     /// Imported usage records whose event had no valid timestamp; they are
     /// dated from the nearest earlier timestamp in their file.
     pub undated_events: u32,
@@ -835,7 +832,7 @@ fn sync_codex_files(
                 if file_result.deferred {
                     result.deferred_files = result.deferred_files.saturating_add(1);
                 }
-                report.skipped_lines = report
+                result.skipped_lines = result
                     .skipped_lines
                     .saturating_add(file_result.skipped_lines);
                 report.undated_events = report
@@ -911,10 +908,10 @@ fn rebuild_codex_usage_from_dir(
     let report = sync_codex_files(&staging, &files, true);
     clear_codex_replay_caches();
     let mut report = report?;
-    if report.skipped_lines > 0 {
+    if report.sync.skipped_lines > 0 {
         log::warn!(
             "[CODEX-SYNC] 重建跳过 {} 行无法解析的记录（超长、非 UTF-8 或非 JSON）",
-            report.skipped_lines
+            report.sync.skipped_lines
         );
     }
     let result = &mut report.sync;
@@ -1236,7 +1233,10 @@ fn parse_codex_file(
         } else {
             match serde_json::from_str(&line) {
                 Ok(value) => value,
-                Err(_) => continue,
+                Err(_) => {
+                    skipped_lines = skipped_lines.saturating_add(1);
+                    continue;
+                }
             }
         };
         let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
@@ -5273,7 +5273,7 @@ mod tests {
         fs::write(&file, &contents).unwrap();
 
         let report = rebuild_codex_usage_from_dir(&db, temp.path())?;
-        assert_eq!((report.sync.imported, report.skipped_lines), (1, 3));
+        assert_eq!((report.sync.imported, report.sync.skipped_lines), (1, 3));
         assert_eq!(
             imported_usage(&db)?,
             vec![(request_id(PARENT_ID, 1), 1_000, 300, 50)]
@@ -5285,6 +5285,30 @@ mod tests {
         fs::write(&file, &contents).unwrap();
         assert!(rebuild_codex_usage_from_dir(&db, temp.path()).is_err());
         assert_eq!(imported_usage(&db)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_usage_keeps_skipped_lines_through_merge_and_wire_format() -> Result<(), AppError>
+    {
+        clear_codex_replay_caches();
+        let db = Database::memory()?;
+        let temp = tempdir().unwrap();
+        let file = rollout_path(temp.path(), PARENT_ID);
+        let mut contents =
+            format!("{}\n{}\n", session_meta(PARENT_ID), turn_context()).into_bytes();
+        contents.extend_from_slice(b"\xff\n{\"type\":\"token_usage_record\",bad}\n");
+        contents.extend_from_slice(format!("{}\n", token_count(1000, 300, 50)).as_bytes());
+        fs::write(&file, contents).unwrap();
+        let result = sync_codex_files(&db, std::slice::from_ref(&file), false)?.sync;
+        assert_eq!(result.imported, 1);
+        let mut all = SessionSyncResult::default();
+        all.merge(result);
+        let wire = serde_json::to_value(&all).unwrap();
+        assert_eq!(wire["skippedLines"], 2);
+        assert_eq!(wire["errors"], serde_json::json!([]));
+        let unchanged = sync_codex_files(&db, &[file], false)?.sync;
+        assert_eq!(serde_json::to_value(unchanged).unwrap()["skippedLines"], 0);
         Ok(())
     }
 

@@ -17,6 +17,7 @@ use super::{
     types::*,
     ProxyError,
 };
+use crate::config::listen_socket_addr;
 use crate::database::Database;
 use axum::{
     extract::{DefaultBodyLimit, Request},
@@ -27,7 +28,6 @@ use axum::{
     Router,
 };
 use hyper_util::rt::TokioIo;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
@@ -179,7 +179,8 @@ impl ProxyServer {
         }
 
         // Adapted from farion1231/cc-switch 52752710 (MIT)
-        let addr = listen_socket_addr(&self.config.listen_address, self.config.listen_port)?;
+        let addr = listen_socket_addr(&self.config.listen_address, self.config.listen_port)
+            .map_err(|e| ProxyError::BindFailed(format!("无效的地址: {e}")))?;
         // The proxy forwards provider credentials and its token guards a single
         // machine's users, not a network. Non-loopback binds would expose it to
         // the LAN, so they stay rejected.
@@ -204,6 +205,29 @@ impl ProxyServer {
             .local_addr()
             .map_err(|e| ProxyError::BindFailed(e.to_string()))?;
         let actual_port = local_addr.port();
+
+        // On Windows a local IPv6 bind may succeed even though a loopback
+        // connect is denied (WSAEACCES). Do not publish an unusable endpoint
+        // to Desktop or mark the proxy running. Test only our own new socket,
+        // with no HTTP data and no implicit change of the configured address.
+        #[cfg(windows)]
+        if local_addr.is_ipv6() {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::net::TcpStream::connect(local_addr),
+            )
+            .await;
+            let reason = match result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some("连接超时".to_string()),
+            };
+            if let Some(reason) = reason {
+                return Err(ProxyError::BindFailed(format!(
+                    "本机无法连接 IPv6 回环地址 {local_addr}（{reason}）。请将本地路由监听地址改为 127.0.0.1 后重试。"
+                )));
+            }
+        }
 
         log::info!("[{}] 代理服务器启动于 {local_addr}", log_srv::STARTED);
 
@@ -591,25 +615,6 @@ impl ProxyServer {
     pub(crate) fn provider_router(&self) -> Arc<ProviderRouter> {
         self.state.provider_router.clone()
     }
-}
-
-/// 监听地址 + 端口拼成 SocketAddr。不能拼字符串再 parse：裸 IPv6（`::1`）拼出来是
-/// `::1:15721`，`SocketAddr` 只认 `[::1]:15721`（#9743）。方括号写法也收；`localhost`
-/// 是旧库可能留下的值，按 IPv4 回环处理。
-// Adapted from farion1231/cc-switch 52752710 (MIT)
-fn listen_socket_addr(listen_address: &str, port: u16) -> Result<SocketAddr, ProxyError> {
-    let host = listen_address.trim();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    let ip = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else {
-        host.parse::<IpAddr>()
-            .map_err(|e| ProxyError::BindFailed(format!("无效的地址: {e}")))?
-    };
-    Ok(SocketAddr::new(ip, port))
 }
 
 /// Largest request body any proxy endpoint buffers.
@@ -1083,12 +1088,20 @@ mod tests {
         }
     }
 
-    /// IPv6 回环上能起服务；本机没有 IPv6 时跳过。
+    /// Bind and connect can have different permissions. In the blocked
+    /// Windows case require an explicit failure before publication.
     #[tokio::test]
     async fn proxy_starts_on_ipv6_loopback() {
-        if std::net::TcpListener::bind("[::1]:0").is_err() {
+        let Ok(control) = std::net::TcpListener::bind("[::1]:0") else {
             return;
-        }
+        };
+        let denied = cfg!(windows)
+            && std::net::TcpStream::connect_timeout(
+                &control.local_addr().unwrap(),
+                std::time::Duration::from_secs(2),
+            )
+            .is_err_and(|err| err.raw_os_error() == Some(10013));
+        drop(control);
         let db = Arc::new(Database::memory().expect("memory database"));
         let proxy = ProxyServer::new(
             ProxyConfig {
@@ -1099,7 +1112,19 @@ mod tests {
             db,
             None,
         );
-        let info = proxy.start().await.expect("start proxy on ::1");
+        let start = proxy.start().await;
+        if denied {
+            let err = start.unwrap_err();
+            assert!(matches!(err, ProxyError::BindFailed(_)));
+            let reason = err.to_string();
+            assert!(
+                reason.contains("IPv6") && reason.contains("10013") && reason.contains("127.0.0.1"),
+                "{reason}"
+            );
+            assert!(!proxy.get_status().await.running);
+            return;
+        }
+        let info = start.expect("start proxy on ::1");
         assert_ne!(info.port, 0);
         assert!(
             active_proxy_listeners()

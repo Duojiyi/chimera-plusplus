@@ -185,7 +185,7 @@ impl PromptService {
         if _id != prompt.id || prompt.id.trim().is_empty() {
             return Err(AppError::InvalidInput("提示词标识不一致或为空。".into()));
         }
-        validate_prompt_content(&prompt.content, prompt.enabled)?;
+        app.validate_content(&prompt.content, prompt.enabled)?;
         if app.is_codex() {
             return update_codex_prompts(state, |prompts| {
                 check_prompt_baseline(prompts, _id, expected.as_ref())?;
@@ -227,7 +227,7 @@ impl PromptService {
                 let prompt = prompts
                     .get_mut(id)
                     .ok_or_else(|| AppError::InvalidInput("提示词不存在，请刷新后重试。".into()))?;
-                validate_prompt_content(&prompt.content, enabled)?;
+                app.validate_content(&prompt.content, enabled)?;
                 prompt.enabled = enabled;
                 prompt.updated_at = Some(get_unix_timestamp()?);
                 Ok(())
@@ -241,7 +241,7 @@ impl PromptService {
             .get_mut(id)
             .ok_or_else(|| AppError::InvalidInput("提示词不存在，请刷新后重试。".into()))?;
         if enabled {
-            validate_prompt_content(&prompt.content, true)?;
+            app.validate_content(&prompt.content, true)?;
             for value in next.values_mut() {
                 value.enabled = value.id == id;
             }
@@ -352,6 +352,7 @@ impl PromptService {
         if content.trim().is_empty() {
             return Err(AppError::InvalidInput("不能导入空提示词。".into()));
         }
+        app.validate_content(&content, false)?;
         if app.is_codex() {
             // Validate with the same rules as activation; importing is not takeover.
             crate::managed_prompts::project("", Some(&content), None)?;
@@ -617,6 +618,7 @@ impl PromptService {
             return Ok(0);
         }
 
+        app.validate_content(&content, true)?;
         log::info!("发现提示词文件，自动导入: {file_path:?}");
 
         // 创建提示词对象
@@ -643,16 +645,6 @@ impl PromptService {
         log::info!("自动导入完成: {}", app.as_str());
         Ok(1)
     }
-}
-
-fn validate_prompt_content(content: &str, enabled: bool) -> Result<(), AppError> {
-    if content.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        return Err(AppError::InvalidInput("提示词内容超过大小上限。".into()));
-    }
-    if enabled && content.trim().is_empty() {
-        return Err(AppError::InvalidInput("启用的提示词不能为空。".into()));
-    }
-    Ok(())
 }
 
 fn check_prompt_baseline(
@@ -690,6 +682,9 @@ fn apply_non_codex_prompts(
     let mut changes = crate::config::cas::Changeset::new();
     // Metadata-only changes never overwrite external file edits.
     if force_write || previous != current {
+        if let Some(body) = current {
+            app.validate_content(body, true)?;
+        }
         let content = current.unwrap_or("").to_owned();
         let snapshot = crate::config::cas::FileSnapshot::read(app.file_path()?)?;
         let live = std::str::from_utf8(snapshot.contents().unwrap_or_default())
@@ -1875,6 +1870,45 @@ mod audit_a03_tests {
                 .values()
                 .any(|p| !p.enabled && p.content == "new external body before clearing"));
         }
+    }
+
+    #[test]
+    #[serial]
+    fn mcode_checks_utf8_bytes_before_any_import_save_or_reactivation() {
+        let (home, state, path) = setup(&AppType::Mcode);
+        assert!(path.starts_with(home.path()));
+        let exact = format!("{}ab", "中".repeat(10_922));
+        assert_eq!(exact.len(), 32_768);
+        let large = format!("{exact}x");
+        fs::write(&path, &large).unwrap();
+        assert!(PromptService::import_from_file_on_first_launch(&state, AppType::Mcode).is_err());
+        assert!(PromptService::import_from_file(&state, AppType::Mcode).is_err());
+        assert!(PromptService::import_markdown_file(&state, AppType::Mcode, &path).is_err());
+        for enabled in [false, true] {
+            assert!(PromptService::upsert_prompt(
+                &state,
+                AppType::Mcode,
+                "bad",
+                prompt("bad", &large, enabled)
+            )
+            .is_err());
+        }
+        assert!(state.db.get_prompts("mcode").unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), large);
+        fs::write(&path, "").unwrap();
+        PromptService::upsert_prompt(&state, AppType::Mcode, "ok", prompt("ok", &exact, true))
+            .unwrap();
+        state
+            .db
+            .save_prompt("mcode", &prompt("legacy", &large, false))
+            .unwrap();
+        let before = state.db.get_prompts("mcode").unwrap();
+        assert!(PromptService::enable_prompt(&state, AppType::Mcode, "legacy").is_err());
+        assert_eq!(state.db.get_prompts("mcode").unwrap(), before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), exact);
+        // Other tools keep their existing file-size budget.
+        PromptService::upsert_prompt(&state, AppType::Pi, "large", prompt("large", &large, false))
+            .unwrap();
     }
 
     #[test]

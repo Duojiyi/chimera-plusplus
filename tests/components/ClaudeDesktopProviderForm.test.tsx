@@ -4,6 +4,12 @@ import type { ComponentProps } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ClaudeDesktopProviderForm } from "@/components/providers/forms/ClaudeDesktopProviderForm";
 import { createTestQueryClient } from "../utils/testQueryClient";
+import { fetchModelsForConfig } from "@/lib/api/model-fetch";
+
+vi.mock("@/lib/api/model-fetch", () => ({
+  fetchModelsForConfig: vi.fn().mockResolvedValue([]),
+  showFetchModelsError: vi.fn(),
+}));
 
 vi.mock("@/lib/api/providers", () => ({
   providersApi: {
@@ -32,6 +38,25 @@ function renderForm(
 }
 
 describe("ClaudeDesktopProviderForm", () => {
+  it("uses the same imported address as the Desktop table and saves edits to the native field", async () => {
+    const { onSubmit } = renderForm({
+      name: "Imported",
+      settingsConfig: {
+        base_url: "https://imported.example/v1",
+        env: { ANTHROPIC_AUTH_TOKEN: "fixture-key" },
+      },
+      meta: { claudeDesktopMode: "direct" },
+    });
+    const input = screen.getByDisplayValue("https://imported.example/v1");
+    fireEvent.change(input, {
+      target: { value: "https://updated.example/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const settings = JSON.parse(onSubmit.mock.calls[0][0].settingsConfig);
+    expect(settings.env.ANTHROPIC_BASE_URL).toBe("https://updated.example/v1");
+  });
+
   it("marks model mapping changes as unsaved", () => {
     const { onDirtyChange } = renderForm(undefined);
     expect(onDirtyChange).not.toHaveBeenCalled();
@@ -384,6 +409,330 @@ describe("ClaudeDesktopProviderForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalled());
     expect(onSubmit.mock.calls[0][0].meta.isFullUrl).toBeUndefined();
+    expect(onSubmit.mock.calls[0][0].meta.claudeDesktopModelRoutes).toEqual({});
+    expect(onSubmit.mock.calls[0][0].meta.apiFormat).toBe("anthropic");
+  });
+
+  it("直连只沿用上游实际可识别的模型，切换模式保留各自草稿", async () => {
+    const { onSubmit } = renderForm({
+      name: "Separate drafts",
+      settingsConfig: {
+        env: {
+          ANTHROPIC_BASE_URL: "https://example.com/v1",
+          ANTHROPIC_AUTH_TOKEN: "test",
+        },
+      },
+      meta: {
+        claudeDesktopMode: "proxy",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5": { model: "other", labelOverride: "Non-native" },
+          "claude-opus-4-8": { model: "claude-opus-5-6", supports1m: true },
+          "claude-haiku-4-5": { model: "claude-opus-5-6" },
+        },
+      },
+    });
+    const toggle = screen.getByRole("switch", { name: "需要模型映射" });
+    fireEvent.click(toggle);
+    const model = screen.getByLabelText("模型 1 ID");
+    expect(model).toHaveValue("claude-opus-5-6");
+    expect(screen.queryByLabelText("模型 2 ID")).toBeNull();
+    fireEvent.change(model, { target: { value: "claude-opus-5-5" } });
+    fireEvent.click(toggle);
+    expect(screen.getByLabelText("Sonnet 菜单显示名")).toHaveValue(
+      "Non-native",
+    );
+    expect(screen.getByLabelText("Opus 实际请求模型")).toHaveValue(
+      "claude-opus-5-6",
+    );
+    fireEvent.click(toggle);
+    expect(screen.getByLabelText("模型 1 ID")).toHaveValue("claude-opus-5-5");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(onSubmit.mock.calls[0][0].meta.claudeDesktopModelRoutes).toEqual({
+      "claude-opus-5-5": { model: "claude-opus-5-5", supports1m: true },
+    });
+  });
+
+  it("选择 x-api-key 同时切换到 Messages 映射，取模型和发消息采用相同请求头", async () => {
+    vi.mocked(fetchModelsForConfig).mockClear();
+    const { onSubmit } = renderForm({
+      name: "Native",
+      settingsConfig: {
+        env: {
+          ANTHROPIC_BASE_URL: "https://example.com/tenant/v1",
+          ANTHROPIC_AUTH_TOKEN: "test-only",
+        },
+      },
+      meta: {
+        claudeDesktopMode: "direct",
+        apiFormat: "anthropic",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5-6": { model: "claude-sonnet-5-6" },
+        },
+      },
+    });
+    const mapping = screen.getByRole("switch", { name: "需要模型映射" });
+    expect(mapping).not.toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "x-api-key" }));
+    expect(mapping).toBeChecked();
+    expect(mapping).toBeDisabled();
+    expect(
+      screen.getByRole("radio", { name: "Anthropic Messages" }),
+    ).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    await waitFor(() =>
+      expect(fetchModelsForConfig).toHaveBeenCalledWith(
+        "https://example.com/tenant/v1",
+        "test-only",
+        false,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    const saved = onSubmit.mock.calls[0][0];
+    expect(saved.meta.claudeDesktopMode).toBe("proxy");
+    expect(saved.meta.claudeDesktopModelRoutes["claude-sonnet-5"].model).toBe(
+      "claude-sonnet-5-6",
+    );
+    expect(JSON.parse(saved.settingsConfig).env).toEqual({
+      ANTHROPIC_BASE_URL: "https://example.com/tenant/v1",
+      ANTHROPIC_API_KEY: "test-only",
+    });
+    fireEvent.click(
+      screen.getByRole("radio", { name: "Authorization: Bearer" }),
+    );
+    expect(mapping).toBeEnabled();
+  });
+
+  it.each([
+    ["anthropic", "messages", true],
+    ["openai_chat", "chat/completions", false],
+    ["openai_responses", "responses", false],
+  ] as const)(
+    "映射 %s 的完整地址只查询同一目录下的模型",
+    async (apiFormat, suffix, keyHeader) => {
+      vi.mocked(fetchModelsForConfig).mockClear();
+      const address = `https://example.org/v1/tenant%20a/v1/${suffix}/?deployment=test%2Fa`;
+      renderForm({
+        name: "Pasted endpoint",
+        settingsConfig: {
+          env: { ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "test" },
+        },
+        meta: {
+          apiFormat,
+          claudeDesktopMode: "proxy",
+          claudeDesktopModelRoutes: {
+            "claude-sonnet-5": { model: "claude-sonnet-5-6" },
+          },
+        },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+      await waitFor(() =>
+        expect(fetchModelsForConfig).toHaveBeenCalledWith(
+          address,
+          "test",
+          false,
+          "https://example.org/v1/tenant%20a/v1/models?deployment=test%2Fa",
+          undefined,
+          undefined,
+          keyHeader,
+        ),
+      );
+    },
+  );
+
+  it("提示完整地址的协议冲突，改选后直接使用该地址的模型目录", async () => {
+    vi.mocked(fetchModelsForConfig).mockClear();
+    const address = "https://example.org/tenant/v1/responses";
+    const { onSubmit } = renderForm({
+      name: "Responses endpoint",
+      settingsConfig: {
+        env: { ANTHROPIC_BASE_URL: address, ANTHROPIC_AUTH_TOKEN: "test" },
+      },
+      meta: {
+        claudeDesktopMode: "direct",
+        apiFormat: "anthropic",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5-6": { model: "claude-sonnet-5-6" },
+        },
+      },
+    });
+    const input = screen.getByDisplayValue(address);
+    expect(input).toBeInvalid();
+    expect(input).toHaveAccessibleDescription(
+      /直连只支持 Anthropic Messages。.*选择 Responses/,
+    );
+    expect(screen.getByText("请检查地址")).toBeVisible();
+    expect(screen.getByText("请检查协议")).toBeVisible();
+    expect(screen.queryByText("已完成")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    expect(fetchModelsForConfig).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("switch", { name: "需要模型映射" }));
+    expect(screen.getByText(/地址对应 Responses/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    expect(fetchModelsForConfig).not.toHaveBeenCalled();
+    const explicit = screen.getByRole("switch", { name: "完整 URL" });
+    fireEvent.click(explicit);
+    expect(screen.queryByText(/地址对应 Responses/)).toBeNull();
+    fireEvent.click(explicit);
+    fireEvent.click(screen.getByRole("radio", { name: "Responses" }));
+    expect(screen.queryByText(/地址对应 Responses/)).toBeNull();
+    expect(input).toBeValid();
+    expect(screen.queryByText("请检查地址")).toBeNull();
+    expect(screen.queryByText("请检查协议")).toBeNull();
+    expect(screen.getAllByText("已完成")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    await waitFor(() =>
+      expect(fetchModelsForConfig).toHaveBeenCalledWith(
+        address,
+        "test",
+        false,
+        "https://example.org/tenant/v1/models",
+        undefined,
+        undefined,
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(onSubmit.mock.calls[0][0].meta.apiFormat).toBe("openai_responses");
+  });
+
+  it("切换协议后不被隐藏的 x-api-key 选项锁在映射模式", async () => {
+    const { onSubmit } = renderForm({
+      name: "Protocol switch",
+      settingsConfig: {
+        env: {
+          ANTHROPIC_BASE_URL: "https://example.org/v1",
+          ANTHROPIC_API_KEY: "test",
+        },
+      },
+      meta: {
+        apiFormat: "anthropic",
+        claudeDesktopMode: "proxy",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5": { model: "claude-sonnet-5-6" },
+        },
+      },
+    });
+    const mapping = screen.getByRole("switch", { name: "需要模型映射" });
+    expect(mapping).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Responses" }));
+    expect(mapping).toBeEnabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Anthropic Messages" }));
+    expect(screen.getByRole("radio", { name: "x-api-key" })).toBeChecked();
+    expect(mapping).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Chat Completions" }));
+    fireEvent.click(mapping);
+    expect(
+      screen.getByRole("radio", { name: "Authorization: Bearer" }),
+    ).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    const saved = onSubmit.mock.calls[0][0];
+    expect(saved.meta.claudeDesktopMode).toBe("direct");
+    expect(saved.meta.apiFormat).toBe("anthropic");
+    expect(JSON.parse(saved.settingsConfig).env).toEqual({
+      ANTHROPIC_BASE_URL: "https://example.org/v1",
+      ANTHROPIC_AUTH_TOKEN: "test",
+    });
+  });
+
+  it("只支持 x-api-key 的配置不把密钥改为 Bearer 直连", async () => {
+    const { onSubmit } = renderForm({
+      name: "Key based",
+      settingsConfig: {
+        env: {
+          ANTHROPIC_BASE_URL: "https://example.com",
+          ANTHROPIC_API_KEY: "test-only",
+        },
+      },
+      meta: {
+        claudeDesktopMode: "direct",
+        apiFormat: "anthropic",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5": { model: "claude-sonnet-5" },
+        },
+      },
+    });
+    const toggle = screen.getByRole("switch", { name: "需要模型映射" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    const saved = onSubmit.mock.calls[0][0];
+    expect(saved.meta.claudeDesktopMode).toBe("proxy");
+    expect(JSON.parse(saved.settingsConfig).env).toEqual({
+      ANTHROPIC_BASE_URL: "https://example.com",
+      ANTHROPIC_API_KEY: "test-only",
+    });
+  });
+
+  it("无效直连地址在获取模型和保存之前标错，改正后恢复", async () => {
+    vi.mocked(fetchModelsForConfig).mockClear();
+    const address = "https://example.org/tenant/v1/messages?deployment=test";
+    const { onSubmit } = renderForm({
+      name: "Direct",
+      settingsConfig: {
+        env: { ANTHROPIC_BASE_URL: address, ANTHROPIC_AUTH_TOKEN: "test" },
+      },
+      meta: { claudeDesktopMode: "direct" },
+    });
+    const input = screen.getByDisplayValue(address);
+    expect(input).toBeInvalid();
+    expect(input).toHaveAccessibleDescription(
+      /不要包含账号密码、查询参数或片段/,
+    );
+    expect(screen.getByText("请检查地址")).toBeVisible();
+    expect(screen.queryByText("请检查协议")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    expect(fetchModelsForConfig).not.toHaveBeenCalled();
+    fireEvent.change(input, {
+      target: { value: "https://example.org/tenant/v1" },
+    });
+    expect(input).toBeValid();
+    expect(screen.queryByText("请检查地址")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+  });
+
+  it("直连获取模型使用 Desktop 实际目录地址，保存时不改用户输入的上游路径", async () => {
+    vi.mocked(fetchModelsForConfig).mockClear();
+    const address = "http://[::1]:8080/prefix/v1/messages";
+    const { onSubmit } = renderForm({
+      name: "Native gateway",
+      settingsConfig: {
+        env: { ANTHROPIC_BASE_URL: address, ANTHROPIC_AUTH_TOKEN: "test" },
+      },
+      meta: {
+        claudeDesktopMode: "direct",
+        claudeDesktopModelRoutes: {
+          "claude-sonnet-5": { model: "claude-sonnet-5" },
+        },
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "获取模型" }));
+    await waitFor(() =>
+      expect(fetchModelsForConfig).toHaveBeenCalledWith(
+        address,
+        "test",
+        false,
+        "http://[::1]:8080/prefix/v1/models",
+        undefined,
+        undefined,
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(
+      JSON.parse(onSubmit.mock.calls[0][0].settingsConfig).env
+        .ANTHROPIC_BASE_URL,
+    ).toBe(address);
   });
 
   it("托管 OAuth 模式下不显示完整 URL 开关", () => {

@@ -148,6 +148,9 @@ fn model_list_error_envelope(body: &[u8]) -> Option<String> {
 // No `Debug`: header values may be credentials.
 #[derive(Clone, Default)]
 pub struct UpstreamRequestHeaders {
+    /// A native Anthropic line can explicitly select x-api-key instead of
+    /// Bearer for discovery. Never retry with a different credential header.
+    pub use_anthropic_key_header: bool,
     pub user_agent: Option<HeaderValue>,
     pub extra: Vec<(reqwest::header::HeaderName, HeaderValue)>,
     /// Values masked in every error string returned to the caller.
@@ -276,19 +279,28 @@ async fn fetch_models_unredacted(
             crate::url_for_log_with_secrets(url, &log_secrets)
         );
         // Gemini 原生端点只认 `x-goog-api-key`（Bearer 会被当成 OAuth 令牌拒绝）。
-        let (auth_header, auth_value) = if is_gemini_native_models_url(url) {
+        let (auth_header, auth_value) = if headers.use_anthropic_key_header {
+            ("x-api-key", api_key.to_string())
+        } else if is_gemini_native_models_url(url) {
             ("x-goog-api-key", api_key.to_string())
         } else {
             ("Authorization", format!("Bearer {api_key}"))
         };
         // Every page uses the same authenticated client and gateway headers.
         let request = |endpoint: &str| {
-            headers.apply(
-                client
-                    .get(endpoint)
-                    .header(auth_header, auth_value.as_str())
-                    .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS)),
-            )
+            let mut request = client
+                .get(endpoint)
+                .header(auth_header, auth_value.as_str())
+                .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
+            if headers.use_anthropic_key_header
+                && !headers
+                    .extra
+                    .iter()
+                    .any(|(key, _)| key == "anthropic-version")
+            {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            headers.apply(request)
         };
         let response = match request(url).send().await {
             Ok(r) => r,
@@ -1880,6 +1892,45 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (url, server)
+    }
+
+    #[tokio::test]
+    async fn desktop_model_pages_use_only_the_selected_anthropic_header() {
+        use axum::http::{HeaderMap, Uri};
+        use serde_json::json;
+        let (origin, server) = serve_test_router(axum::Router::new().fallback(
+            |uri: Uri, headers: HeaderMap| async move {
+                assert_eq!(headers["x-api-key"], "test-only");
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("x-goog-api-key"));
+                assert_eq!(uri.path(), "/tenant/v1/models");
+                axum::Json(match uri.query() {
+                    None => json!({"data":[{"id":"one"}],"has_more":true,"last_id":"one"}),
+                    Some("after_id=one") => json!({"data":[{"id":"two"}],"has_more":false}),
+                    _ => panic!("unexpected cursor"),
+                })
+            },
+        ))
+        .await;
+        let headers = UpstreamRequestHeaders {
+            use_anthropic_key_header: true,
+            ..Default::default()
+        };
+        let models = fetch_models(
+            &format!("{origin}/tenant/v1"),
+            "test-only",
+            false,
+            None,
+            headers,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
     }
 
     #[tokio::test]

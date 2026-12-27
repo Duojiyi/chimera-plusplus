@@ -307,11 +307,44 @@ describe("multi-tool Live recovery", () => {
     expect(screen.queryByText("AGENTS.md")).not.toBeInTheDocument();
   });
 
-  it("describes the tool picker with the tools that have no backups", () => {
+  it("lists registered tools, including independent Pi and oh-my-pi snapshots", async () => {
     render(<LiveBackupsPanel />);
-    expect(screen.getByLabelText("备份的工具")).toHaveAccessibleDescription(
-      "Pi 暂不支持备份。",
-    );
+    await screen.findByText("AGENTS.md");
+    const picker = screen.getByLabelText("备份的工具") as HTMLSelectElement;
+    expect(Array.from(picker.options, (option) => option.value)).toEqual([
+      "codex",
+      "claude",
+      "claude-desktop",
+      "gemini",
+      "grokbuild",
+      "opencode",
+      "openclaw",
+      "hermes",
+      "pi",
+      "omp",
+      "agy",
+      "mcode",
+      "kimi",
+      "dsh",
+      "copilot",
+      "workbuddy",
+      "codebuddy",
+    ]);
+    for (const app of ["pi", "omp"]) {
+      fireEvent.change(picker, { target: { value: app } });
+      await waitFor(() =>
+        expect(liveBackupsApi.list).toHaveBeenLastCalledWith(app),
+      );
+      await screen.findByText("AGENTS.md");
+      fireEvent.click(
+        screen.getByRole("button", { name: "恢复备份 backup-1" }),
+      );
+      await screen.findByRole("dialog");
+      expect(picker).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      expect(picker).toBeEnabled();
+    }
+    expect(liveBackupsApi.restore).not.toHaveBeenCalled();
   });
 });
 

@@ -659,24 +659,51 @@ pub fn delete_session_sqlite(session_id: &str, source: &str) -> Result<bool, Str
         return Err("SQLite path does not match expected Hermes database".to_string());
     }
 
-    let conn =
-        Connection::open(&db_path).map_err(|e| format!("Failed to open Hermes database: {e}"))?;
+    // The list coalesces a JSONL backup and the SQLite row into one
+    // visible session. Deleting just the row would bring the copy back on
+    // refresh. Do not implicitly remove the user's second file.
+    let mut status = ScanStatus::default();
+    let files = scan_sessions_jsonl(&mut status);
+    if status.incomplete {
+        return Err("无法完整核对 Hermes 会话目录，未删除。请刷新后重试。".into());
+    }
+    if files.iter().any(|file| file.session_id == session_id) {
+        return Err(
+            "Hermes 中同一会话有数据库和文件两份记录，请在 Hermes 中处理。两份记录均已保留。"
+                .into(),
+        );
+    }
+    let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("Failed to open Hermes database: {e}"))?;
 
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-    // Delete messages first (child records)
-    let _ = tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id]);
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to verify Hermes session: {e}"))?;
+    if !exists {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])
+        .map_err(|e| format!("Failed to delete Hermes messages: {e}"))?;
 
     let deleted = tx
         .execute("DELETE FROM sessions WHERE id = ?1", [session_id])
         .map_err(|e| format!("Failed to delete Hermes session: {e}"))?;
 
+    if deleted != 1 {
+        return Err("Hermes 会话已改变，未删除消息。请刷新后重试。".into());
+    }
     tx.commit()
         .map_err(|e| format!("Failed to commit session deletion: {e}"))?;
 
-    Ok(deleted > 0)
+    Ok(true)
 }
 
 pub(crate) fn parse_sqlite_source(source: &str) -> Option<(PathBuf, String)> {
@@ -922,7 +949,42 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
 }
 
 /// Delete a Hermes JSONL session file.
-pub fn delete_session(_root: &Path, path: &Path, _session_id: &str) -> Result<bool, String> {
+pub fn delete_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
+    if session_id.trim().is_empty()
+        || path.parent() != Some(root)
+        || !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("json" | "jsonl")
+        )
+    {
+        return Err("无法核对 Hermes 会话文件，未删除。".into());
+    }
+    // Match the same head window and filename fallback as the scanner. A
+    // broken first line is not evidence that an old filename still matches.
+    let (head, _) =
+        read_head_tail_lines(path, 30, 0).map_err(|e| format!("无法读取 Hermes 会话: {e}"))?;
+    let mut explicit_id = None;
+    for line in head.iter().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line)
+            .map_err(|_| "Hermes 会话头部不完整，未删除。请刷新后重试。")?;
+        if !row.is_object() {
+            return Err("无法识别 Hermes 会话，未删除。".into());
+        }
+        if matches!(
+            row.get("type").and_then(Value::as_str),
+            Some("init" | "session")
+        ) {
+            if let Some(value) = row.get("id").or_else(|| row.get("sessionId")) {
+                if value.as_str() != Some(session_id) {
+                    return Err("Hermes 会话已改变，未删除。请刷新后重试。".into());
+                }
+                explicit_id = Some(session_id);
+            }
+        }
+    }
+    if explicit_id.or_else(|| path.file_stem().and_then(|s| s.to_str())) != Some(session_id) {
+        return Err("Hermes 会话已改变，未删除。请刷新后重试。".into());
+    }
     std::fs::remove_file(path).map_err(|e| {
         format!(
             "Failed to delete Hermes session file {}: {e}",
@@ -1046,6 +1108,58 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
         assert!(msgs[0].ts.is_some());
+    }
+
+    #[test]
+    fn hermes_jsonl_delete_verifies_the_listed_identity() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("archived.jsonl");
+        let replaced = r#"{"type":"init","sessionId":"other"}"#;
+        std::fs::write(&path, replaced).unwrap();
+        assert!(delete_session(dir.path(), &path, "previous").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), replaced);
+        std::fs::write(&path, "{incomplete").unwrap();
+        assert!(delete_session(dir.path(), &path, "archived").is_err());
+        assert!(path.exists());
+        std::fs::write(&path, r#"{"role":"user","content":"Hello"}"#).unwrap();
+        assert!(delete_session(dir.path(), &path, "archived").unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hermes_sqlite_delete_refuses_hidden_copy_and_rolls_back_message_failure() {
+        if crate::config::sqlite_unsupported_in_temp_dir() {
+            return;
+        }
+        let home = crate::test_support::TestHome::new();
+        let _env = crate::test_support::EnvVars::new().set("HERMES_HOME", home.path());
+        assert_eq!(get_hermes_dir(), home.path());
+        let (path, conn) = hermes_db(home.path());
+        conn.execute_batch("INSERT INTO sessions(id,started_at) VALUES('one',1);")
+            .unwrap();
+        insert_message(&conn, "one", "user", "keep", 1.);
+        let src = format!("sqlite:{}#one", path.display());
+        let sessions = get_hermes_sessions_dir();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let copy = sessions.join("copy.jsonl");
+        std::fs::write(&copy, r#"{"type":"session","id":"one"}"#).unwrap();
+        assert_eq!(scan_sessions().len(), 1);
+        assert!(delete_session_sqlite("one", &src).is_err());
+        assert!(copy.is_file());
+        assert_eq!(contents(&conn, "one"), ["keep"]);
+        std::fs::remove_file(&copy).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER busy BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'busy'); END;",
+        )
+        .unwrap();
+        assert!(delete_session_sqlite("one", &src).is_err());
+        assert_eq!(scan_sessions().len(), 1);
+        assert_eq!(contents(&conn, "one"), ["keep"]);
+        conn.execute_batch("DROP TRIGGER busy;").unwrap();
+        assert!(delete_session_sqlite("one", &src).unwrap());
+        assert!(scan_sessions().is_empty());
+        assert!(contents(&conn, "one").is_empty());
     }
 
     #[test]

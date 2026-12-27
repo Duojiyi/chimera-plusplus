@@ -1785,6 +1785,71 @@ describe("SessionManagerPage", () => {
     expect(toastSuccessMock).toHaveBeenCalled();
   });
 
+  it("copies only physical paths, never session database locators", () => {
+    const db = "C:\\data\\db#2\\state.db";
+    expect(
+      sessionSourceFile({
+        providerId: "opencode",
+        sessionId: "ses_1",
+        sourcePath: `sqlite:${db}:ses_1`,
+      }),
+    ).toBe(db);
+    expect(
+      sessionSourceFile({
+        providerId: "hermes",
+        sessionId: "s1",
+        sourcePath: `sqlite:${db}#s1`,
+      }),
+    ).toBe(db);
+    expect(
+      sessionSourceFile({
+        providerId: "hermes",
+        sessionId: "s2",
+        sourcePath: `sqlite:${db}#s1`,
+      }),
+    ).toBeUndefined();
+    expect(
+      sessionSourceFile({
+        providerId: "mcode",
+        sessionId: "1",
+        sourcePath: "mcode:1",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("offers Antigravity deletion only for the matching CLI transcript", () => {
+    const cli = {
+      providerId: "agy",
+      sessionId: "abc-3",
+      sourcePath:
+        "/home/.gemini/antigravity-cli/brain/abc-3/.system_generated/logs/transcript_full.jsonl",
+    };
+    expect(canDeleteSession(cli)).toBe(true);
+    expect(
+      canDeleteSession({
+        ...cli,
+        sourcePath: cli.sourcePath.replaceAll("/", "\\"),
+      }),
+    ).toBe(true);
+    expect(canDeleteSession({ ...cli, sessionId: "else" })).toBe(false);
+    for (const name of ["antigravity", "antigravity-acp", "antigravity-ide"]) {
+      expect(
+        canDeleteSession({
+          ...cli,
+          sourcePath: cli.sourcePath.replace("antigravity-cli", name),
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("names the selected app on an entirely empty session page", async () => {
+    setSessionFixtures([], {});
+    renderPage("hermes");
+    expect(await screen.findByText("还没有会话记录")).toBeVisible();
+    expect(screen.getByText(/在 Hermes .*开始对话/)).toBeVisible();
+    expect(screen.queryByText(/在 Codex/)).not.toBeInTheDocument();
+  });
+
   it("keeps OpenClaw agent stores read-only without disabling legacy JSONL deletion", () => {
     const session = { providerId: "openclaw", sessionId: "s1" };
     const stored = {

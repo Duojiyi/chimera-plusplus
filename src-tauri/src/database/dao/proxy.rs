@@ -853,6 +853,19 @@ impl Database {
         Ok(())
     }
 
+    /// 一次只读查询同时检查已启用的接管和仍待恢复的备份。
+    /// 不初始化缺失的代理行，也不读取备份正文；查询错误不得降级为“未接管”。
+    pub(crate) fn has_takeover_state(&self, app_type: &str) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proxy_config WHERE app_type = ?1 AND enabled != 0)
+                 OR EXISTS(SELECT 1 FROM proxy_live_backup WHERE app_type = ?1)",
+            [app_type],
+            |row| row.get(0),
+        )
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// 检查是否存在任意 Live 配置备份
     pub async fn has_any_live_backup(&self) -> Result<bool, AppError> {
         let conn = lock_conn!(self.conn);
@@ -1025,6 +1038,49 @@ impl Database {
 mod tests {
     use crate::database::Database;
     use crate::error::AppError;
+
+    #[tokio::test]
+    async fn takeover_state_is_scoped_read_only_and_propagates_database_errors(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM proxy_config WHERE app_type = 'codex'", [])
+            .unwrap();
+        assert!(!db.has_takeover_state("codex")?);
+        let count: usize = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM proxy_config WHERE app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        db.save_live_backup("codex", "{}").await?;
+        assert!(db.has_takeover_state("codex")?);
+        assert!(!db.has_takeover_state("claude")?);
+        db.delete_live_backup("codex").await?;
+        assert!(!db.has_takeover_state("codex")?);
+        let mut config = db.get_proxy_config_for_app("claude").await?;
+        config.enabled = true;
+        db.update_proxy_config_for_app(config).await?;
+        assert!(db.has_takeover_state("claude")?);
+        assert!(!db.has_takeover_state("codex")?);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE proxy_live_backup", [])
+            .unwrap();
+        assert!(matches!(
+            db.has_takeover_state("codex"),
+            Err(AppError::Database(_))
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_default_cost_multiplier_round_trip() -> Result<(), AppError> {

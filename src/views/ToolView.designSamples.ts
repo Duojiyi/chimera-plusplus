@@ -74,9 +74,14 @@ export const TOOL_SAMPLE_LINES: Partial<
     ],
   },
   "claude-desktop": {
-    current: "cd-official",
+    current: "claude-desktop-official",
     lines: [
-      line("cd-official", "Claude 官方", { env: {} }, { category: "official" }),
+      line(
+        "claude-desktop-official",
+        "Claude 官方",
+        { env: {} },
+        { category: "official" },
+      ),
       line(
         "cd-relay",
         "自建中转",

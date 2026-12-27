@@ -28,7 +28,7 @@ Chimera++ 以 Codex 为核心，提供 17 款 AI 编程工具的供应商配置�
 - **模型目录**：同步可用模型并更新 Codex 桌面端模型列表。
 - **词元统计**：查看请求、词元消耗、模型分布和历史记录。
 - **外观管理**：预览、安装、应用和恢复 Codex 客户端皮肤（皮肤注入与应用仅 Windows 支持）。
-- **会话管理**：浏览本机会话，按对话内容、目录或 ID 搜索，按来源筛选，复制恢复命令和项目目录。支持删除的会话可在确认后单个或批量删除。OpenClaw 支持旧版 JSONL 与新版 SQLite，数据库会话只读，冷归档内容需回到 OpenClaw 查看。在终端中直接恢复目前仅 macOS 可用，Windows 上可复制恢复命令。
+- **会话管理**：浏览本机会话，按标题、摘要、目录或 ID 搜索（不检索完整正文），按来源筛选，复制恢复命令和项目目录。支持删除的会话可在确认后单个或批量删除。OpenClaw 支持旧版 JSONL 与新版 SQLite，数据库会话只读，冷归档内容需回到 OpenClaw 查看。在终端中直接恢复目前仅 macOS 可用，Windows 上可复制恢复命令。
 - **应用更新**：启动后自动检查，运行期间每 15 分钟检查一次；发现新版本会在后台预下载安装包，点击“安装并重启”时直接安装。“设置 → 更新”可手动检查，有新版本时线路页顶部会显示更新横幅。
 
 ## 提示词
@@ -44,7 +44,7 @@ Chimera++ 以 Codex 为核心，提供 17 款 AI 编程工具的供应商配置�
 
 ### 多工具管理
 
-- 支持 17 款工具的统一配置与能力分级管理：**Codex、Claude Code、Claude Desktop、Gemini CLI、Grok Build、OpenCode、OpenClaw、Hermes、Pi、oh-my-pi、Antigravity、MiniMax Code、Kimi Code、DeepSeek Harness、Copilot CLI、WorkBuddy、CodeBuddy Code**。首次启动侧栏默认聚焦 Codex，其余工具可在“设置 → 管理工具”按需开启，未启用时不静默修改本机配置。
+- 支持 17 款工具的统一配置与能力分级管理：**Codex、Claude Code、Claude Desktop、Gemini CLI、Grok Build、OpenCode、OpenClaw、Hermes、Pi、oh-my-pi、Antigravity、MiniMax Code、Kimi Code、DeepSeek Harness、Copilot CLI、WorkBuddy、CodeBuddy Code**。首次启动侧栏默认聚焦 Codex，其余工具可在左上角的“管理工具”按需开启，未启用时不静默修改本机配置。
 - 各工具按真实能力提供线路/条目管理、提示词文件管理、MCP / Skills 投影（支持的工具）、本机会话浏览（16 款）与本地用量统计（14 路会话/代理扫描器），并在“用量”页顶部应用切换栏统一展示。
 - Claude Code、Gemini CLI 和 OpenCode 页面提供本机安装检测、当前/最新版本、安装与升级入口；也可在“设置 → 工具”统一检测 Codex CLI、Grok Build、Pi、OpenClaw、Hermes、MiniMax Code、Kimi Code、DeepSeek Harness、Copilot CLI、WorkBuddy、CodeBuddy Code 等本机工具。
 - 检测失败不会显示成“未安装”；已安装但无法运行时显示环境异常。升级会复查版本，多处安装冲突需要确认。
@@ -133,6 +133,14 @@ Chimera++ 只会把包含有效 `tokens.access_token` 的 ChatGPT 认证视为�
 
 默认不会。`preserve_codex_official_auth_on_switch` 默认为开启，第三方 API 密钥通过供应商配置投影，不覆盖长期保存的 ChatGPT OAuth。兼容旧工作流时仍可显式关闭该行为。
 
+### Claude Desktop 需要先启用官方入口吗？
+
+不需要。未设置第三方模式时，Claude Desktop 默认使用自己的登录界面。「默认官方模式」说明使用哪种连接方式，不表示已经登录或有订阅。选择官方入口可以从第三方线路切回内置登录。
+
+### Claude Desktop 切换第三方 API 后，重启不能发消息怎么办？
+
+请核对接口协议、认证头和实际模型，在已选线路点「重新应用」，完全退出并重开 Claude Desktop。直连要求原生 Anthropic Messages 和 Bearer；使用 `x-api-key`、Chat Completions、Responses 或模型别名时要开启映射，先启动 Chimera++ 并保持运行。详见[接入与排错](docs/user-manual/zh/2-providers/2.6-claude-desktop.md)。
+
 ### 应用更新会结束正在运行的 Codex 吗？
 
 不会。Chimera++ 应用更新只重启自身，不会主动关闭 Codex。线路切换后的 Codex 重启由用户单独触发。
@@ -167,6 +175,15 @@ cargo fmt --check --manifest-path src-tauri/Cargo.toml
 ```
 
 ### 桌面开发与 Rust 验证
+
+Windows 可使用 [PowerShell 启动脚本](scripts/dev-windows.ps1) 检查工具、查找 VS 自带的 CMake，并把 Cargo 输出放在 `E:\cargo-target\chimera-plusplus`。脚本要求 E 盘至少有 10 GiB 可用空间，不会替换现有盘符。**如果没有 E 盘**，可在下面两条命令中加上 `-StorageRoot C:\ChimeraDevStorage`（或其他已存在且空间充足的本地目录），为当前 Windows 会话映射盘符。重启后用同一命令重新映射。
+
+```powershell
+powershell.exe -NoProfile -File .\scripts\dev-windows.ps1 -CheckOnly
+powershell.exe -NoProfile -File .\scripts\dev-windows.ps1 -IsolatedHome "$env:LOCALAPPDATA\ChimeraDev\home"
+```
+
+`-IsolatedHome` 为开发版指定独立的配置和 WebView 目录，并在该进程内清除工具目录覆盖（如 `MINIMAX_DATA_DIR`、`OPENCODE_DB`）。它不会让单独启动的官方 Claude 客户端改用测试配置，也不隔离系统中已运行的进程。省略时使用正常配置；`-NoWatch` 可关闭 Rust 文件变化触发的自动重启。Windows 开发服务器仅绑定 `127.0.0.1:3000`。
 
 编码代理只有在用户明确要求时，才能运行会编译 Rust 的命令；未经许可不得删除已有 Rust 构建产物或缓存。下面的桌面命令及 Clippy、Rust 测试都会触发编译，不属于默认轻量检查。
 

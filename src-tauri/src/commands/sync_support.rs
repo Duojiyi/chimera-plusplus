@@ -85,7 +85,7 @@ fn review_imported_codex_config(state: &AppState) -> Result<(), AppError> {
     state
         .db
         .delete_setting(crate::mcp::CODEX_MCP_PROJECTION_LEDGER_KEY)?;
-    let review = state.db.sanitize_untrusted_codex_configs()?;
+    let mut review = state.db.sanitize_untrusted_codex_configs()?;
     if review.is_empty() {
         return state.db.delete_setting(CODEX_IMPORT_REVIEW_KEY);
     }
@@ -94,9 +94,48 @@ fn review_imported_codex_config(state: &AppState) -> Result<(), AppError> {
         review.providers.len(),
         review.common_config.is_some()
     );
+    assign_review_id(state, &mut review)
+}
+
+fn assign_review_id(
+    state: &AppState,
+    review: &mut crate::codex_key_ownership::CodexImportReview,
+) -> Result<(), AppError> {
+    review.review_id = uuid::Uuid::new_v4().to_string();
     let json =
-        serde_json::to_string(&review).map_err(|source| AppError::JsonSerialize { source })?;
+        serde_json::to_string(review).map_err(|source| AppError::JsonSerialize { source })?;
     state.db.set_setting(CODEX_IMPORT_REVIEW_KEY, &json)
+}
+
+/// Read the same batch on every retry. A legacy row is upgraded exactly once.
+/// Caller holds the profile lock shared by imports, restores and confirmations.
+pub(crate) fn read_codex_import_review_locked(
+    state: &AppState,
+) -> Result<Option<crate::codex_key_ownership::CodexImportReview>, AppError> {
+    let mut pending = pending_codex_import_review(state)?;
+    if let Some(review) = pending.as_mut() {
+        if review.review_id.trim().is_empty() {
+            assign_review_id(state, review)?;
+        }
+    }
+    Ok(pending)
+}
+
+/// Keep the record on every error. The entire compare / project / acknowledge
+/// operation uses the same lock order as database replacement.
+pub(crate) fn confirm_codex_review(state: &AppState, review_id: &str) -> Result<(), AppError> {
+    with_stopped_proxy(state, || {
+        let pending = pending_codex_import_review(state)?;
+        if review_id.trim().is_empty() || pending.is_none_or(|review| review.review_id != review_id)
+        {
+            return Err(AppError::Config(
+                "待确认的 Codex 导入批次已变化，请重新审核。".into(),
+            ));
+        }
+        prepare_live_sync(state)?;
+        crate::services::provider::sync_reviewed_codex_to_live(state)?;
+        state.db.delete_setting(CODEX_IMPORT_REVIEW_KEY)
+    })
 }
 
 /// The pending MH-13b review, if any.
@@ -105,9 +144,9 @@ pub(crate) fn pending_codex_import_review(
 ) -> Result<Option<crate::codex_key_ownership::CodexImportReview>, AppError> {
     match state.db.get_setting(CODEX_IMPORT_REVIEW_KEY)? {
         None => Ok(None),
-        Some(json) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|e| AppError::Config(format!("待确认的 Codex 导入记录无效: {e}"))),
+        Some(json) => serde_json::from_str(&json).map(Some).map_err(|_| {
+            AppError::Config("待确认的 Codex 导入记录无效，请重新检查导入来源。".into())
+        }),
     }
 }
 
@@ -121,6 +160,14 @@ pub(crate) fn run_post_import_sync(state: &AppState) -> Result<(), AppError> {
 /// Live sync after an import or on request. Leaves Codex alone while an
 /// MH-13b review is pending (`confirm_codex_import_sync` clears it).
 pub(crate) fn run_live_sync(state: &AppState) -> Result<(), AppError> {
+    prepare_live_sync(state)?;
+    let skip = pending_codex_import_review(state)?
+        .is_some()
+        .then_some(AppType::Codex);
+    ProviderService::sync_current_to_live_except(state, skip.as_ref())
+}
+
+fn prepare_live_sync(state: &AppState) -> Result<(), AppError> {
     // Same post-import path, but never construct an isolated AppState. Reload
     // settings even when the imported DB contains takeover data we cannot apply.
     crate::settings::reload_settings()?;
@@ -157,10 +204,7 @@ pub(crate) fn run_live_sync(state: &AppState) -> Result<(), AppError> {
         Err(e) => log::warn!("✗ Post-import Codex wire_api normalization failed: {e}"),
     }
 
-    let skip = pending_codex_import_review(state)?
-        .is_some()
-        .then_some(AppType::Codex);
-    ProviderService::sync_current_to_live_except(state, skip.as_ref())
+    Ok(())
 }
 
 pub(crate) fn post_import_warning(state: &AppState) -> Option<String> {

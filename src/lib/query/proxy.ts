@@ -233,7 +233,7 @@ export function useUpdateAppProxyConfig() {
       proxyApi.updateProxyConfigForApp(config),
     onSuccess: (_, variables) => {
       toast.success(t("proxy.settings.toast.saved"), { closeButton: true });
-      queryClient.invalidateQueries({
+      const refresh = queryClient.invalidateQueries({
         queryKey: ["appProxyConfig", variables.appType],
       });
       queryClient.invalidateQueries({
@@ -242,6 +242,7 @@ export function useUpdateAppProxyConfig() {
       queryClient.invalidateQueries({ queryKey: ["proxyConfig"] });
       queryClient.invalidateQueries({ queryKey: ["circuitBreakerConfig"] });
       queryClient.invalidateQueries({ queryKey: ["proxyStatus"] });
+      return refresh;
     },
     onError: (error: unknown) => {
       toast.error(

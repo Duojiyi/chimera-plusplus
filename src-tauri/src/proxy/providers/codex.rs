@@ -10,7 +10,6 @@ use crate::provider::{CodexChatReasoningConfig, CodexModelRoute, Provider};
 use crate::proxy::error::ProxyError;
 use regex::Regex;
 use serde_json::Value as JsonValue;
-use std::collections::HashSet;
 use std::sync::LazyLock;
 use toml::Value as TomlValue;
 
@@ -549,10 +548,40 @@ const OPENAI_PRIVATE_ENCRYPTED_ITEM_TYPES: &[&str] = &[
     "image_generation_call",
 ];
 
+/// In a continuing conversation Codex can keep the initial effort at the
+/// top level and append changes to input. A converter (or a native endpoint
+/// which cannot accept configuration_update) needs the latest non-empty one.
+/// Adapted from farion1231/cc-switch faaabf99e, 866a655f7 (MIT).
+pub(super) fn sync_configuration_effort(body: &mut JsonValue) {
+    let Some(input) = body.get("input") else {
+        return;
+    };
+    let items = input
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(input));
+    let Some(effort) = items
+        .iter()
+        .rev()
+        .filter(|item| item.get("type").and_then(JsonValue::as_str) == Some("configuration_update"))
+        .filter_map(|item| item.pointer("/reasoning/effort")?.as_str().map(str::trim))
+        .find(|level| !level.is_empty())
+    else {
+        return;
+    };
+    let value = JsonValue::String(effort.to_owned());
+    if !body["reasoning"].is_object() {
+        body["reasoning"] = JsonValue::Object(Default::default());
+    }
+    body["reasoning"]["effort"] = value;
+}
+
 /// Remove OpenAI backend-private fields for third-party native Responses only.
 /// Preserve opaque reasoning/compaction data and unknown options; return whether
 /// the request changed. The caller excludes official and managed ChatGPT routes.
 pub fn normalize_third_party_codex_responses(body: &mut JsonValue) -> bool {
+    // A successful sync always entails removal of a configuration item below.
+    sync_configuration_effort(body);
     // Adapted from farion1231/cc-switch 56ac21cf1a (MIT). Local compaction has
     // no trigger. A strict gateway may reject auto inside a successful SSE stream.
     let drop_auto = body.get("tool_choice").and_then(JsonValue::as_str) == Some("auto")
@@ -752,22 +781,86 @@ pub fn codex_provider_upstream_model(provider: &Provider) -> Option<String> {
         })
 }
 
-fn codex_provider_catalog_model_ids(provider: &Provider) -> HashSet<String> {
+fn codex_lists_model(provider: &Provider, path: &str, model: &str, bare: &str) -> bool {
     provider
         .settings_config
-        .get("modelCatalog")
-        .and_then(|catalog| catalog.get("models"))
-        .and_then(|models| models.as_array())
-        .map(|models| {
+        .pointer(path)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|models| {
             models
                 .iter()
-                .filter_map(|model| model.get("model").and_then(|value| value.as_str()))
+                .filter_map(|entry| entry.get("model")?.as_str())
                 .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(ToString::to_string)
-                .collect()
+                .any(|id| id == model || id == bare)
         })
-        .unwrap_or_default()
+}
+
+/// Only the failover path additionally considers explicit per-model settings,
+/// manual rows and the upstream name without the client-side [1m] marker.
+fn codex_declares_model(provider: &Provider, model: &str) -> bool {
+    let bare = crate::proxy::model_mapper::strip_one_m_suffix_for_upstream(model);
+    provider.meta.as_ref().is_some_and(|meta| {
+        meta.codex_model_api_formats.contains_key(bare)
+            || meta
+                .codex_model_routes
+                .get(bare)
+                .is_some_and(CodexModelRoute::is_enabled)
+            || meta.codex_auto_review_model() == Some(bare)
+    }) || codex_lists_model(provider, "/modelCatalog/models", model, bare)
+        || codex_lists_model(provider, "/modelMappings/models", model, bare)
+}
+
+/// Capture queue identity *before* open breakers are filtered out. Otherwise
+/// the first remaining backup is indistinguishable from a healthy primary.
+/// Model selection policy adapted from yynxxxxx/Codex-X e8003c6f7ee2 (MIT).
+#[derive(Clone, Debug)]
+pub(crate) struct CodexFailoverModels {
+    primary_id: String,
+    prior_default: Option<String>,
+}
+
+impl CodexFailoverModels {
+    pub(crate) fn new(primary_id: &str, active: Option<&Provider>) -> Self {
+        Self {
+            primary_id: primary_id.to_owned(),
+            prior_default: active
+                .filter(|p| p.id != primary_id)
+                .and_then(codex_provider_upstream_model),
+        }
+    }
+
+    /// A manual P1 choice is never substituted. During recovery only a
+    /// known previous default is stale. Do not infer support from list order.
+    pub(crate) fn replacement(&self, provider: &Provider, request: &str) -> Option<String> {
+        let request = request.trim();
+        if request.is_empty()
+            || provider.category.as_deref() == Some("official")
+            || provider.uses_managed_account_auth()
+            || (provider.id == self.primary_id && self.prior_default.as_deref() != Some(request))
+            || codex_declares_model(provider, request)
+        {
+            return None;
+        }
+        codex_provider_upstream_model(provider)
+            .filter(|name| !name.trim().is_empty() && name != request)
+    }
+
+    /// Finish model selection on this attempt's body, before protocol/URL
+    /// selection. A preserved user choice must also survive conversion.
+    pub(crate) fn apply(&self, provider: &Provider, body: &mut JsonValue) -> bool {
+        let Some(request) = body
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        if let Some(target) = self.replacement(provider, request) {
+            body["model"] = JsonValue::String(target);
+        }
+        true
+    }
 }
 
 pub fn apply_codex_chat_upstream_model_for_model(
@@ -785,14 +878,18 @@ pub fn apply_codex_chat_upstream_model_for_model(
 /// the chat gating check. Reused by the anthropic conversion path (the forwarder has
 /// already confirmed this provider uses anthropic).
 pub fn apply_codex_upstream_model(provider: &Provider, body: &mut JsonValue) -> Option<String> {
-    let catalog_model_ids = codex_provider_catalog_model_ids(provider);
     if let Some(request_model) = body
         .get("model")
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|model| !model.is_empty())
     {
-        if catalog_model_ids.contains(request_model) {
+        if codex_lists_model(
+            provider,
+            "/modelCatalog/models",
+            request_model,
+            request_model,
+        ) {
             return Some(request_model.to_string());
         }
     }
@@ -1443,6 +1540,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_mid_session_effort_applies_before_stripping_and_conversion() {
+        use super::super::{transform_codex_anthropic, transform_codex_chat};
+        let mut body = json!({
+            "model":"kimi-for-coding",
+            "max_output_tokens":40000,
+            "reasoning":{"effort":"low", "summary":"auto"},
+            "input":[
+                {"type":"configuration_update","reasoning":{"effort":"medium"}},
+                {"type":"message","role":"user","content":"hi"},
+                {"type":"configuration_update","reasoning":{"effort":" high "}},
+                {"type":"configuration_update","reasoning":{"effort":" "}},
+                {"type":"configuration_update","reasoning":{"summary":"auto"}}
+            ]
+        });
+        let chat =
+            transform_codex_chat::responses_to_chat_completions_with_reasoning(body.clone(), None)
+                .unwrap();
+        assert_eq!(chat["reasoning_effort"], "high");
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        let anthropic =
+            transform_codex_anthropic::responses_request_to_anthropic(body.clone(), 4096).unwrap();
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 16384);
+        assert_eq!(anthropic["messages"].as_array().unwrap().len(), 1);
+        assert!(normalize_third_party_codex_responses(&mut body));
+        assert_eq!(body["reasoning"], json!({"effort":"high","summary":"auto"}));
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert!(!normalize_third_party_codex_responses(&mut body));
+
+        let mut single =
+            json!({"input":{"type":"configuration_update","reasoning":{"effort":"none"}}});
+        assert!(normalize_third_party_codex_responses(&mut single));
+        assert_eq!(single, json!({"reasoning":{"effort":"none"},"input":[]}));
+        let mut untouched = json!({"reasoning":{"effort":"low"},"input":[
+            {"type":"message","role":"user","content":"hi","reasoning":{"effort":"high"}}]});
+        let original = untouched.clone();
+        assert!(!normalize_third_party_codex_responses(&mut untouched));
+        assert_eq!(untouched, original);
+    }
+
+    #[test]
     fn third_party_responses_removes_private_fields_without_losing_context() {
         let mut body = json!({
             "model": "model-a",
@@ -1468,6 +1605,7 @@ mod tests {
             body,
             json!({
                 "model": "model-a",
+                "reasoning": {"effort": "high"},
                 "include": ["reasoning.encrypted_content", "web_search_call.action.sources"],
                 "stream_options": {"include_usage": true},
                 "prompt_cache_key": "session-1",
@@ -2253,6 +2391,75 @@ wire_api = "anthropic"
             resolve_codex_catalog_tool_profile(&chat),
             CodexCatalogToolProfile::ProxyChat
         );
+    }
+
+    #[test]
+    fn codex_failover_only_replaces_known_stale_defaults_on_recovery() {
+        let mut primary = create_provider(json!({"model":"native"}));
+        primary.id = "primary".into();
+        let backup = create_provider(json!({"model":"old-backup"}));
+        let recovering = CodexFailoverModels::new("primary", Some(&backup));
+        for (input, expected) in [
+            ("old-backup", "native"),
+            ("typed-by-user", "typed-by-user"),
+            ("native", "native"),
+        ] {
+            let mut body = json!({"model":input});
+            recovering.apply(&primary, &mut body);
+            assert_eq!(body["model"], expected);
+        }
+        let mut body = json!({"model":"old-backup"});
+        CodexFailoverModels::new("primary", Some(&primary)).apply(&primary, &mut body);
+        assert_eq!(body["model"], "old-backup");
+        primary.settings_config["modelCatalog"] = json!({"models":[{"model":"old-backup"}]});
+        recovering.apply(&primary, &mut body);
+        assert_eq!(body["model"], "old-backup");
+    }
+
+    #[test]
+    fn codex_failover_respects_declared_models_and_does_not_invent_a_default() {
+        let policy = CodexFailoverModels::new("first", None);
+        let mut backup = create_provider(json!({
+            "model":"backup",
+            "modelCatalog":{"models":[{"model":"listed"}]},
+            "modelMappings":{"models":[{"model":"manual"}]}
+        }));
+        backup.meta = Some(crate::provider::ProviderMeta {
+            codex_model_api_formats: [("declared".to_string(), "anthropic".to_string())].into(),
+            codex_model_routes: [(
+                "routed".to_string(),
+                CodexModelRoute {
+                    api_format: Some("openai_chat".into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        });
+        for model in [
+            "manual",
+            "listed",
+            "listed[1m]",
+            "declared",
+            "routed",
+            "backup",
+        ] {
+            let mut body = json!({"model":model});
+            assert!(policy.apply(&backup, &mut body));
+            assert_eq!(body["model"], model);
+        }
+        let mut unknown = json!({"model":"foreign"});
+        policy.apply(&create_provider(json!({"model":" "})), &mut unknown);
+        assert_eq!(unknown["model"], "foreign");
+        let mut absent = json!({"input":"only"});
+        policy.apply(&backup, &mut absent);
+        assert!(absent.get("model").is_none());
+        backup.category = Some("official".into());
+        policy.apply(&backup, &mut unknown);
+        assert_eq!(unknown["model"], "foreign");
+        backup.category = None;
+        policy.apply(&backup, &mut unknown);
+        assert_eq!(unknown["model"], "backup");
     }
 
     #[test]

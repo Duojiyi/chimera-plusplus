@@ -1250,14 +1250,29 @@ mod tests {
         // 1. Direct connect to bracketed IPv6 loopback (skip live dial if IPv6 loopback is unavailable).
         if let Ok(v6_listener) = tokio::net::TcpListener::bind("[::1]:0").await {
             let addr = v6_listener.local_addr().expect("v6 local addr");
-            let stream = tokio::time::timeout(
+            let dial = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 connect_with_race("[::1]", addr.port()),
             )
             .await
-            .expect("v6 connect must not time out")
-            .expect("v6 listener must accept bracketed host");
-            assert_eq!(stream.peer_addr().expect("v6 peer addr"), addr);
+            .expect("v6 connect must not time out");
+            match dial {
+                Ok(stream) => assert_eq!(stream.peer_addr().expect("v6 peer addr"), addr),
+                // Some Windows hosts allow bind but block ::1 connects. An
+                // independent raw socket must fail identically at the same
+                // address. The IPv4 CONNECT tunnel below still runs.
+                #[cfg(windows)]
+                Err(ProxyError::ForwardFailed(detail)) => {
+                    let control = std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_secs(2),
+                    )
+                    .expect_err("bracketed host must work when a raw IPv6 dial works");
+                    assert_eq!(control.raw_os_error(), Some(10013));
+                    assert_eq!(detail, format!("TCP connect failed: {addr}: {control}"));
+                }
+                Err(error) => panic!("v6 listener must accept bracketed host: {error}"),
+            }
         }
 
         // 2. CONNECT tunnel must preserve brackets around an IPv6 target host.

@@ -46,6 +46,7 @@ export interface CodexImportReviewLine extends UntrustedConfigReport {
 
 /** Pending after an import/restore/download; Codex live is not synced until confirmed. */
 export interface CodexImportReview {
+  reviewId: string;
   providers: CodexImportReviewLine[];
   commonConfig?: UntrustedConfigReport;
 }
@@ -316,8 +317,10 @@ export const settingsApi = {
     return await invoke("get_codex_import_review");
   },
 
-  async confirmCodexImportSync(): Promise<void> {
-    const result = (await invoke("confirm_codex_import_sync")) as {
+  async confirmCodexImportSync(reviewId: string): Promise<void> {
+    const result = (await invoke("confirm_codex_import_sync", {
+      reviewId,
+    })) as {
       success?: boolean;
       message?: string;
     };

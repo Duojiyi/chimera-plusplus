@@ -154,11 +154,14 @@ const isOpenClawStore = (session: SessionMeta) =>
 /** The database locator includes a session id and is not a filesystem path. */
 export const sessionSourceFile = (session: SessionMeta) => {
   const source = session.sourcePath;
-  if (!source || !isOpenClawStore(session)) return source;
-  const suffix = `:${session.sessionId}`;
-  return source.endsWith(suffix)
-    ? source.slice("openclaw-sqlite:".length, -suffix.length)
-    : undefined;
+  if (!source || source.startsWith("mcode:")) return undefined;
+  const openClaw = isOpenClawStore(session);
+  if (!openClaw && !source.startsWith("sqlite:")) return source;
+  const prefix = openClaw ? "openclaw-sqlite:" : "sqlite:";
+  const separator = session.providerId === "hermes" ? "#" : ":";
+  const suffix = separator + session.sessionId;
+  if (!session.sessionId || !source.endsWith(suffix)) return undefined;
+  return source.slice(prefix.length, -suffix.length) || undefined;
 };
 
 const getDeleteUnavailableReason = (
@@ -170,8 +173,15 @@ const getDeleteUnavailableReason = (
   if (READ_ONLY_DELETE_PROVIDERS.has(session.providerId)) {
     return `${getProviderLabel(session.providerId)} 会话不支持在此删除，请前往对应工具内删除`;
   }
-  if (!session.sourcePath) {
+  if (!sessionSourceFile(session)) {
     return "此会话没有可删除的本地记录文件";
+  }
+  if (session.providerId === "agy") {
+    const path = session.sourcePath?.replaceAll("\\", "/");
+    const suffix = `/antigravity-cli/brain/${session.sessionId}/.system_generated/logs/transcript_full.jsonl`;
+    if (!/^[a-zA-Z0-9-]+$/.test(session.sessionId) || !path?.endsWith(suffix)) {
+      return "此处仅支持删除 Antigravity CLI 会话，其他会话请在原工具内删除";
+    }
   }
   return undefined;
 };
@@ -396,7 +406,7 @@ export function SessionManagerPage({
       initialGroupExpansionState?.expandedDirectoryKeys ?? new Set<string>(),
   );
 
-  // 使用 FlexSearch 全文搜索
+  // 搜索列表索引中的标题、摘要、目录和 ID，不加载会话正文。
   const { search: searchSessions } = useSessionSearch({
     sessions,
     providerFilter,
@@ -1632,8 +1642,9 @@ export function SessionManagerPage({
               <MessageSquare className="session-state-icon" aria-hidden />
               <h3>还没有会话记录</h3>
               <p>
-                在 Codex
-                或其他已接入的工具里开始对话后，会话会出现在这里，可以随时回看和继续。
+                {singleProvider
+                  ? `在 ${getProviderLabel(providerFilter)} 里开始对话后，可在这里查看会话记录。`
+                  : "在已接入的工具里开始对话后，可在这里查看会话记录。"}
               </p>
               <div className="session-state-actions">
                 <Button

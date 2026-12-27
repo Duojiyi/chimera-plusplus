@@ -130,6 +130,7 @@ fn sync_opencode_usage_from_path(
             files_scanned: 0,
             suspected_duplicates: 0,
             deferred_files: 0,
+            skipped_lines: 0,
             errors: vec![],
         });
     }
@@ -205,6 +206,7 @@ fn sync_opencode_usage_from_path(
             files_scanned: 1,
             suspected_duplicates: 0,
             deferred_files: 0,
+            skipped_lines: 0,
             errors: vec![],
         });
     }
@@ -215,6 +217,7 @@ fn sync_opencode_usage_from_path(
         files_scanned: 1,
         suspected_duplicates: 0,
         deferred_files: 0,
+        skipped_lines: 0,
         errors: vec![],
     };
     let mut has_sync_errors = false;

@@ -96,6 +96,17 @@ pub(crate) async fn update_global_proxy_config_state(
     // restores this complete snapshot while holding the same lifecycle lock, so
     // an overlapping settings save must not be overwritten by that rollback.
     let _lifecycle_guard = state.proxy_service.lock_lifecycle().await;
+    let previous = state
+        .db
+        .get_global_proxy_config()
+        .await
+        .map_err(|e| e.to_string())?;
+    if (previous.proxy_enabled && !config.proxy_enabled)
+        || config.listen_address != previous.listen_address
+        || config.listen_port != previous.listen_port
+    {
+        state.proxy_service.ensure_desktop_gateway_idle().await?;
+    }
     state
         .db
         .update_global_proxy_config(config)
@@ -127,8 +138,7 @@ pub async fn get_proxy_config_for_app(
 
 /// 更新指定应用的代理配置
 ///
-/// 更新应用级配置（自动故障转移、超时、熔断器等）。`enabled` 由专用的
-/// `set_proxy_takeover_for_app` 事务独占管理，普通设置表单不得覆盖它。
+/// 普通参数表单只更新重试、超时、熔断器等；接管和故障转移开关由专用事务管理。
 pub(crate) async fn update_proxy_config_for_app_state(
     state: &AppState,
     mut config: AppProxyConfig,
@@ -142,12 +152,13 @@ pub(crate) async fn update_proxy_config_for_app_state(
 
     // Frontend forms can remain open while automatic routing changes takeover.
     // Preserve the serialized DB truth instead of accepting a stale payload.
-    config.enabled = state
+    let current = state
         .db
         .get_proxy_config_for_app(&app_type)
         .await
-        .map_err(|e| e.to_string())?
-        .enabled;
+        .map_err(|e| e.to_string())?;
+    config.enabled = current.enabled;
+    config.auto_failover_enabled = current.auto_failover_enabled;
     let circuit_config = CircuitBreakerConfig::from(&config);
 
     state
@@ -512,10 +523,25 @@ mod config_write_tests {
             !stored.enabled,
             "ordinary settings save must preserve the serialized takeover state"
         );
-        assert!(stored.auto_failover_enabled);
+        assert!(!stored.auto_failover_enabled);
         assert_eq!(stored.max_retries, 9);
         assert_eq!(stored.streaming_first_byte_timeout, 17);
         assert_eq!(stored.circuit_failure_threshold, 8);
+    }
+
+    #[tokio::test]
+    async fn stale_parameters_cannot_disable_active_failover() {
+        let db = Arc::new(Database::memory().unwrap());
+        let state = AppState::new(db.clone());
+        let mut stale = db.get_proxy_config_for_app("codex").await.unwrap();
+        db.set_proxy_flags_sync("codex", true, true).unwrap();
+        stale.max_retries = 5;
+        update_proxy_config_for_app_state(&state, stale)
+            .await
+            .unwrap();
+        let stored = db.get_proxy_config_for_app("codex").await.unwrap();
+        assert!(stored.enabled && stored.auto_failover_enabled);
+        assert_eq!(stored.max_retries, 5);
     }
 
     #[tokio::test]

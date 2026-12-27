@@ -573,11 +573,12 @@ pub fn responses_to_chat_completions_with_reasoning(
 }
 
 pub fn responses_to_chat_completions_with_reasoning_for_upstream(
-    body: Value,
+    mut body: Value,
     reasoning_config: Option<&CodexChatReasoningConfig>,
     upstream_url: &str,
 ) -> Result<Value, ProxyError> {
     reject_codex_remote_compaction_items(&body)?;
+    super::codex::sync_configuration_effort(&mut body);
     let mut result = json!({});
     let tool_context = build_codex_tool_context_from_request(&body);
 

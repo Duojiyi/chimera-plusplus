@@ -644,8 +644,17 @@ export function SaveLabel({ busy, label }: { busy: boolean; label: string }) {
   );
 }
 
-/** Required fields still empty in a section, shown beside its heading. */
-export function SectionStatus({ missing }: { missing: number }) {
+/** Show validation problems before declaring a populated section complete. */
+export function SectionStatus({
+  missing,
+  issue,
+}: {
+  missing: number;
+  issue?: string;
+}) {
+  if (issue) {
+    return <span className="editor-section-status is-pending">{issue}</span>;
+  }
   return missing ? (
     <span className="editor-section-status is-pending">
       待填写 {missing} 项

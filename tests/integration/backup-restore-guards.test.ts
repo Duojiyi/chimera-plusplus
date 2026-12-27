@@ -75,7 +75,9 @@ describe("backup restore safety wiring", () => {
     expect(database).toContain(
       "FROM main.proxy_config WHERE enabled != 0 OR proxy_enabled != 0",
     );
-    expect(database).toContain("OR EXISTS(SELECT 1 FROM main.proxy_live_backup)");
+    expect(database).toContain(
+      "OR EXISTS(SELECT 1 FROM main.proxy_live_backup)",
+    );
   });
 
   it("validates final local and cloud SQL state after preservation and before commit", () => {
@@ -99,14 +101,33 @@ describe("backup restore safety wiring", () => {
   });
 
   it("rechecks restored state before provider sync and separates commit from post-sync warning", () => {
-    const sync = shared.slice(
-      shared.indexOf("pub(crate) fn run_post_import_sync"),
-      shared.indexOf("pub(crate) fn post_import_warning"),
-    );
-    ordered(sync, [
+    // Check execution order, not the order in which helpers are declared.
+    const body = (name: string) => {
+      const start = shared.indexOf(`fn ${name}(`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      return shared.slice(start).split(/\r?\n}/, 1)[0];
+    };
+    ordered(body("run_post_import_sync"), [
+      "review_imported_codex_config(state)?",
+      "run_live_sync(state)",
+    ]);
+    ordered(body("prepare_live_sync"), [
       "reload_settings()?",
       "ensure_no_takeover(state)?",
-      "ProviderService::sync_current_to_live",
+    ]);
+    ordered(body("run_live_sync"), [
+      "prepare_live_sync(state)?",
+      "pending_codex_import_review(state)?",
+      "then_some(AppType::Codex)",
+      "ProviderService::sync_current_to_live_except(state, skip.as_ref())",
+    ]);
+    ordered(body("confirm_codex_review"), [
+      "with_stopped_proxy(state",
+      "pending_codex_import_review(state)?",
+      "review.review_id != review_id",
+      "prepare_live_sync(state)?",
+      "sync_reviewed_codex_to_live(state)?",
+      "delete_setting(CODEX_IMPORT_REVIEW_KEY)",
     ]);
     const restore = commands.slice(
       commands.indexOf("pub async fn restore_db_backup"),

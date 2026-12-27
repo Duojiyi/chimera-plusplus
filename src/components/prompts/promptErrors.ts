@@ -6,6 +6,10 @@ export interface PromptErrorView {
   showFile: boolean;
 }
 
+export const MCODE_PROMPT_LIMIT = 32 * 1024;
+export const MCODE_PROMPT_TOO_LARGE =
+  "MiniMax Code 提示词不能超过 32 KiB（按 UTF-8 字节计算），请精简正文。";
+
 const GENERIC = "提示词操作未完成，请检查当前状态后重试。";
 
 // Coded backend errors. Their raw text may carry a file path, so only these
@@ -55,6 +59,10 @@ const CODED: Record<string, (file: string) => PromptErrorView> = {
   "prompt.managed.foreign_missing": () => ({
     message: "没有找到可接管的区块，文件可能已经变化。请刷新后再试。",
     showFile: true,
+  }),
+  "prompt.body.mcode_too_large": () => ({
+    message: MCODE_PROMPT_TOO_LARGE,
+    showFile: false,
   }),
   "prompt.body.reserved_marker": () => ({
     message:
